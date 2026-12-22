@@ -6,31 +6,31 @@
  * the engine's pmove for any edict.
  */
 
-import type { Edict } from "../vm/progs.ts";
 import {
+  type Edict,
   prEdictToProg,
   prGlobalEdict,
-  prGlobalVector,
   prNumForEdict,
-} from "../vm/progs.ts";
+} from "../vm/edict_mem.ts";
+import { prGlobalStruct, prGlobalVector, qcvm } from "../vm/progs.ts";
 import {
   DEF_SAVEGLOBAL,
   ev_float,
   ev_vector,
   OFS_PARM0,
 } from "../vm/opcodes.ts";
-import { edFindGlobal, prExtfields, prExtfuncs } from "../vm/edict.ts";
-import { prGlobalStruct, qcvm } from "../vm/progs_state.ts";
+import { edFindGlobal, prExtfields } from "../vm/edict.ts";
+import { prExtfuncs } from "../vm/progs_init.ts";
 import { prExecuteProgram } from "../vm/exec.ts";
 import {
   BUTTON_JUMP,
-  playerMove,
   PM_MOVETYPE_FLY,
   PM_MOVETYPE_WALK,
   PMF_JUMP_HELD,
   PMF_LADDER,
   pmGetOnLadder,
-} from "../sim/pmove/pmove.ts";
+} from "../sim/pmove/pmove_state.ts";
+import { playerMove, pmMoveRunning } from "../sim/pmove/pmove.ts";
 import {
   MOVETYPE_BOUNCE,
   MOVETYPE_FLY,
@@ -54,9 +54,10 @@ import {
   svPmoveSnapshotLock,
   svPmoveWriteBack,
 } from "./pmove_driver.ts";
-import { svFillMovevars, svPmoveTouch, svRunThink } from "./physics.ts";
+import { svFillMovevars } from "./movevars.ts";
+import { svPmoveTouch, svRunThink } from "./physics.ts";
 
-/** The longest #347 move, as a move's (player.ts SV_MOVE_MAX_MSEC) */
+/** The longest #347 move, as a move's (client_move.ts SV_MOVE_MAX_MSEC) */
 const MAX_MSEC = 1000;
 
 /**
@@ -269,8 +270,12 @@ export function pfRunstandardplayerphysics(): void {
   svRunStandardPlayerPhysics(prGlobalEdict(OFS_PARM0));
 }
 
-/** #347's move of ent */
+/**
+ * #347's move of ent. Nothing, called from QuakeC that a move runs (a
+ * portal's camera_transform): pmove's state is bound to the move under way.
+ */
 export function svRunStandardPlayerPhysics(ent: Edict): void {
+  if (pmMoveRunning()) return;
   const v = ent.v;
   const client = clientOf(ent);
   // a player with no health is dead, as on a pmove step; QSS reads no
@@ -331,11 +336,11 @@ export function svRunStandardPlayerPhysics(ent: Edict): void {
     v.teleport_time === _stepPreThinkLock;
   const lock = (preThinkLock ? _stepLock : v.teleport_time) - sv.time;
   if (client !== null) {
-    s.waterjumptime = client.waterJumpTime;
+    s.waterjumptime = client.pmove.waterJumpTime;
     s.teleporttime = lock > 0 ? lock : 0;
     s.oldbuttons = flagsField >= 0 ?
       ((pmoveFlags & PMF_JUMP_HELD) !== 0 ? BUTTON_JUMP : 0) :
-      client.jumpHeld;
+      client.pmove.jumpHeld;
   } else {
     s.waterjumptime = lock > 0 ? lock : 0;
     s.teleporttime = 0;

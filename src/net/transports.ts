@@ -39,7 +39,6 @@ interface NetRtcTransport {
   initLobby: (
     lobbyUrl: () => string | null,
     listening: () => boolean,
-    revision: number,
   ) => void;
   canHost: () => boolean;
   hostRoom: (
@@ -140,12 +139,6 @@ export function netSetRtcDriverLevel(level: number): void {
   netRtcDriverLevel = level;
 }
 
-export function _netPageParam(name: string): string | null {
-  const loc = globalThis.location;
-  if (loc == null || typeof loc.search !== "string") return null;
-  return new URLSearchParams(loc.search).get(name);
-}
-
 export function _netDriverReady(level: number): boolean {
   return level >= 0 && level < netState.netNumDrivers &&
     netDrivers[level].initialized === true;
@@ -153,12 +146,14 @@ export function _netDriverReady(level: number): boolean {
 
 /**
  * Web-only (no C counterpart). A send that fails is a lost connection only when
- * the driver has given up on it; a message too large fails without that.
+ * the socket's driver says it has given up on it (NetDriver.isDead); a message
+ * too large fails without that. A driver that can't say is dead once its
+ * driverdata is null.
  */
 export function netConnectionDead(sock: NetSocket): boolean {
-  const conn = sock.driverdata;
-  if (conn == null) return true;
-  if (typeof conn !== "object") return false;
-  return ("connected" in conn && conn.connected === false) ||
-    ("error" in conn && conn.error !== undefined && conn.error !== null);
+  const driver: NetDriver | undefined = netDrivers[sock.driver];
+  if (driver !== undefined && driver.isDead !== undefined) {
+    return driver.isDead(sock);
+  }
+  return sock.driverdata === null;
 }

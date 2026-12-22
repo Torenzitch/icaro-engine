@@ -16,22 +16,6 @@ import type { ConState } from "./console_state.ts";
 /** @see WinQuake/console.c con_cursorspeed */
 const conCursorSpeed = 4;
 
-interface GlobalWindowLike {
-  window?: { innerHeight?: number } | null;
-}
-
-/** Reads viewport CSS height from `globalThis.window` without requiring DOM lib types. */
-export function defaultViewportHeightCss(): number {
-  const win = (globalThis as unknown as GlobalWindowLike).window;
-  if (
-    typeof win === "object" && win !== null &&
-    typeof win.innerHeight === "number"
-  ) {
-    return win.innerHeight;
-  }
-  return 0;
-}
-
 /** Drawing callbacks read by `console_draw.ts` on each frame. */
 export interface ConDrawExternals {
   /** Returns the virtual 2D canvas height in Quake pixels. */
@@ -62,7 +46,6 @@ function conDrawInput(
   state: ConState,
   ext: ConDrawExternals,
   keyState: KeyState,
-  keyLines: readonly Uint8Array[],
 ): void {
   if (keyState.keyDest !== key_console && state.conForcedUp === false) {
     return; // don't draw anything
@@ -71,7 +54,7 @@ function conDrawInput(
   const drawChar = ext.drawCharacter;
   if (drawChar === null) return;
 
-  const text = keyLines[keyState.editLine];
+  const text = keyState.keyLines[keyState.editLine];
   const y = state.conVisLines - 16;
 
   // prestep if horizontally scrolling
@@ -265,7 +248,6 @@ export function conDrawConsole(
   lines: number,
   drawinput: boolean,
   keyState: KeyState,
-  keyLines: readonly Uint8Array[],
 ): void {
   if (lines <= 0) {
     return;
@@ -317,7 +299,7 @@ export function conDrawConsole(
 
   // draw the input prompt, user text, and cursor if desired
   if (drawinput === true) {
-    conDrawInput(state, ext, keyState, keyLines);
+    conDrawInput(state, ext, keyState);
   }
 }
 

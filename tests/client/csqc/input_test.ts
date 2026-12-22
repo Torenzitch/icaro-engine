@@ -6,7 +6,7 @@
 // runs headless.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
-import { assert, assertEqual } from "../../support/assert.ts";
+import { assert, assertEqual, assertJson } from "../../support/assert.ts";
 import {
   headlessInit,
   headlessMap,
@@ -41,13 +41,26 @@ import {
 } from "../../../src/client/predict/prediction.ts";
 import { PS_BOX } from "../../../src/net/protocol/protocol_defs.ts";
 import { CONTENTS_LADDER } from "../../../src/sim/model/bspfile.ts";
-import { prGlobalStruct } from "../../../src/vm/progs_state.ts";
+import {
+  clQcvm,
+  prGlobalFloat,
+  prGlobalInt,
+  prGlobalStruct,
+  prGlobalVector,
+  prSetGlobalFloat,
+  prSetGlobalInt,
+  prSwitchQCVM,
+} from "../../../src/vm/progs.ts";
+import { prAppendString } from "../../../src/vm/progs_strings.ts";
 import { cl, clEntities, cls } from "../../../src/client/session.ts";
 import { clIcaro } from "../../../src/client/net/parse/state.ts";
 import { PROTOCOL_VERSION } from "../../../src/net/protocol/protocol_defs.ts";
 import { drawGetVirtualWidth } from "../../../src/ui/canvas.ts";
 import { MAX_NET_DRIVERS, netDrivers } from "../../../src/net/socket.ts";
 import { inWebPort } from "../../../src/platform/ports/in_web_port.ts";
+import { touchPort } from "../../../src/platform/ports/touch_port.ts";
+import { keyState } from "../../../src/console/keys/key_state.ts";
+import { key_game, key_menu } from "../../../src/platform/key_codes.ts";
 import { PROGHEADER_CRC } from "../../../src/vm/progdefs.ts";
 import {
   FL_ONGROUND,
@@ -66,15 +79,6 @@ import {
   OP_STORE_F,
   OP_STORE_V,
 } from "../../../src/vm/opcodes.ts";
-import {
-  prAppendString,
-  prGlobalFloat,
-  prGlobalInt,
-  prGlobalVector,
-  prSetGlobalFloat,
-  prSetGlobalInt,
-} from "../../../src/vm/progs.ts";
-import { clQcvm, prSwitchQCVM } from "../../../src/vm/progs_state.ts";
 import { EntityState } from "../../../src/sim/entity_types.ts";
 
 await TD_WithBasePak((pak) =>
@@ -99,11 +103,12 @@ const N = {
 const PMOVE_FLAGS = 119; // the program's field, past the stock entvars
 
 /**
- * Loads a full program: CSQC_Input_Frame sets the move to forward 100, buttons
- * 5 and impulse 7 and takes note of what it was given; CSQC_InputEvent keeps
- * its arguments and answers 1.
+ * Loads a program, full unless full is false (then HUD-only: not the file the
+ * server named): CSQC_Input_Frame sets the move to forward 100, buttons 5 and
+ * impulse 7 and takes note of what it was given; CSQC_InputEvent keeps its
+ * arguments and answers 1.
  */
-function load() {
+function load({ full = true } = {}) {
   const w = new ProgsWriter();
   w.field("pmove_flags", ev_float, PMOVE_FLAGS);
   const vec = (a, b, c) => {
@@ -127,6 +132,7 @@ function load() {
   const clientframe = w.global("clientcommandframe", ev_float, 1);
   const eventType = w.global("event_type", ev_float, 1);
   const eventPos = w.global("event_pos", ev_vector, 3);
+  const eventDevice = w.global("event_device", ev_float, 1);
   const move = vec(100, 0, 0);
   const five = w.float(5);
   const seven = w.float(7);
@@ -145,14 +151,19 @@ function load() {
     [OP_STORE_F, OFS_PARM0, eventType],
     [OP_STORE_F, OFS_PARM0 + 3, eventPos],
     [OP_STORE_F, OFS_PARM0 + 6, eventPos + 1],
+    [OP_STORE_F, OFS_PARM0 + 9, eventDevice],
     [OP_RETURN, one],
   ]);
   const data = w.build({ crc: PROGHEADER_CRC });
   const saved = [clIcaro.csprogsHash, clIcaro.csprogsSize, cls.demoplayback];
   const protocol = cl.protocol;
-  // a demo's program is full
-  cls.demoplayback = true;
+  // a demo's program is full; otherwise the server named another file
+  cls.demoplayback = full;
   cl.protocol = PROTOCOL_VERSION;
+  if (full === false) {
+    clIcaro.csprogsHash = 1;
+    clIcaro.csprogsSize = data.byteLength;
+  }
   try {
     assert(
       clLoadCSProgsFrom((f) => f === "csprogs.dat" ? data : null),
@@ -169,8 +180,10 @@ function load() {
     viewAngles: () => inVM(() => Array.from(prGlobalVector(viewAngles))),
     eventType: () => g(eventType),
     eventPos: () => [g(eventPos), g(eventPos + 1)],
+    eventDevice: () => g(eventDevice),
     buttons: () => g(buttons),
     movevalues: () => g(movevalues),
+    angles: () => inVM(() => Array.from(prGlobalVector(angles))),
     /** the move runstandardplayerphysics runs */
     setInput: (move, buttonBits, view, seconds) =>
       inVM(() => {
@@ -210,8 +223,8 @@ function bi(num, ...parms) {
   });
 }
 
-function withProgram(fn) {
-  const program = load();
+function withProgram(fn, options = {}) {
+  const program = load(options);
   try {
     return fn(program);
   } finally {
@@ -231,7 +244,7 @@ function withSendMove(fn) {
     cls.netcon = { driver: DRIVER, disconnected: false, sendSequence: 0 };
     cls.demoplayback = false;
     cl.movemessages = 10;
-    fn();
+    return fn();
   } finally {
     netDrivers[DRIVER] = oldDriver;
     cls.netcon = oldNetcon;
@@ -293,6 +306,41 @@ Deno.test("getinputstate gives a move that was sent, the one in the making, and 
     })
   ));
 
+Deno.test("getinputstate gives a HUD-only program no input_* globals: not the player's aim", () => {
+  const saved = Float32Array.from(cl.viewangles);
+  // the move sent, then the one in the making, after the view has turned
+  // (angles the wire's 16 bits carry exactly)
+  const read = (program) => {
+    const seq = clGetOutgoingSequence();
+    cl.viewangles.set([22.5, 90, 0]);
+    clSendMove({ forwardmove: 200, sidemove: 0, upmove: 0 });
+    cl.viewangles.set([-45, 135, 0]);
+    const seen = [];
+    for (const s of [seq, clGetOutgoingSequence()]) {
+      program.setInput([1, 2, 3], 9, [7, 7, 7], 0);
+      assertEqual(bi(N.getinputstate, s).f, 1, `move ${s} is there`);
+      seen.push([...program.angles(), program.movevalues(), program.buttons()]);
+    }
+    return seen.map((v) => v.join(" "));
+  };
+  try {
+    assertJson(
+      withProgram((program) => withSendMove(() => read(program))),
+      ["22.5 90 0 100 5", "-45 135 0 100 5"],
+      "a full program reads the move and the aim",
+    );
+    assertJson(
+      withProgram((program) => withSendMove(() => read(program)), {
+        full: false,
+      }),
+      ["7 7 7 1 9", "7 7 7 1 9"],
+      "a HUD-only program's globals stay as it left them",
+    );
+  } finally {
+    cl.viewangles.set(saved);
+  }
+});
+
 Deno.test("setsensitivityscaler and setcursormode reach the platform, and go with the program", () => {
   withProgram(() => {
     assertEqual(inWebPort.csqcSensitivity(), 1);
@@ -322,7 +370,42 @@ Deno.test("the mouse's events reach CSQC_InputEvent: its move, its cursor in 2D 
     assertEqual(inWebPort.csqcMouse(3, 640, 360, 1280, 720), true);
     assertEqual(program.eventType(), 3);
     assertEqual(program.eventPos()[0], width / 2, "in the surface's units");
+    assertEqual(program.eventDevice(), 0, "the mouse");
   }));
+
+Deno.test("a finger reaches CSQC_InputEvent as a mouse of its own, for a full program that holds the cursor", () => {
+  withProgram((program) => {
+    const savedDest = keyState.keyDest;
+    try {
+      keyState.keyDest = key_game;
+      assertEqual(touchPort.csqcCursor(), false, "not asked for");
+      bi(N.setcursormode, 1);
+      assertEqual(touchPort.csqcCursor(), true);
+
+      touchPort.csqcPointer(2, 640, 360, 1280, 720);
+      assertEqual(program.eventType(), 3);
+      assertEqual(program.eventPos()[0], drawGetVirtualWidth() / 2);
+      assertEqual(program.eventDevice(), 2);
+      assertEqual(touchPort.csqcPress(true, 2), true, "swallowed");
+      assertEqual(program.eventType(), 0, "a key down");
+      assertEqual(program.eventPos()[0], 512, "K_MOUSE1");
+      assertEqual(program.eventDevice(), 2);
+
+      // outside the game only a release is offered, as for a key
+      keyState.keyDest = key_menu;
+      assertEqual(touchPort.csqcPress(true, 1), false);
+      assertEqual(program.eventDevice(), 2, "not told of the press");
+      touchPort.csqcPress(false, 2);
+      assertEqual(program.eventType(), 1, "a key up");
+    } finally {
+      keyState.keyDest = savedDest;
+    }
+  });
+  withProgram(() => {
+    bi(N.setcursormode, 1);
+    assertEqual(touchPort.csqcCursor(), false, "a HUD-only program");
+  }, { full: false });
+});
 
 Deno.test("runstandardplayerphysics runs the client's physics on the entity and puts the state back", () =>
   withProgram((program) => {

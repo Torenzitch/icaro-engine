@@ -1,4 +1,6 @@
 /**
+ * Origin: Quakespasm-Spiked Quake/pr_ext.c; FTEQW engine/client/pr_csqc.c
+ *
  * CSQC's view of the engine's own network entities: `deltalisten`, which lets
  * a program take over drawing the entities of a model, and `getentity`, which
  * reads one entity's lerped state.
@@ -16,8 +18,11 @@
  *
  * Deviations from FTEQW:
  * - The hook is where the client adds an entity to the scene, after the
- *   engine's own lights (and, for a player, trails): they are spawned for an
- *   entity the program takes, as for one it does not. The relink has no
+ *   engine's own lights (and, for a player sent in `svc_playerinfo`, its
+ *   trail and emit effects): they are spawned for an entity the program
+ *   takes, as for one it does not. FTEQW offers it before any of them and
+ *   spawns none, but draws the model's trail unless `RSES_NOTRAILS`; Icaro
+ *   draws no other trail for a taken entity. The relink has no
  *   `RSES_NOLIGHTS` or `RSES_NOTRAILS` to honour, so those two flags are kept
  *   and ignored; `RSES_NOLERP` and `RSES_NOROTATE` are honoured.
  * - A mirror holds the entity's number, model, origin, angles, frame, skin,
@@ -32,8 +37,6 @@
  *   colours; any other entity has none (Icaro keeps no colormap byte for
  *   them). `GE_MINS` to `GE_LIGHT`, `GE_MODELINDEX2`, `GE_FATNESS` to
  *   `GE_RTRADIUS` and `GE_GRAVITYDIR` return zero, as in QSS.
- *
- * Origin: Quakespasm-Spiked Quake/pr_ext.c; FTEQW engine/client/pr_csqc.c
  *
  * @module
  */
@@ -56,13 +59,15 @@ import {
 } from "../../vm/opcodes.ts";
 import { edAlloc, edFree } from "../../vm/edict.ts";
 import {
-  prEdictNum,
+  type Builtin,
   prGlobalFloat,
   prGlobalInt,
-  prGlobalString,
+  prGlobalStruct,
   prSetGlobalFloat,
+  qcvm,
 } from "../../vm/progs.ts";
-import { type Builtin, prGlobalStruct, qcvm } from "../../vm/progs_state.ts";
+import { prEdictNum } from "../../vm/edict_mem.ts";
+import { prGlobalString } from "../../vm/progs_strings.ts";
 import { d8to24table } from "../../platform/vid_state.ts";
 import { cl, clEntities } from "../session.ts";
 import { csqcNet } from "./net.ts";

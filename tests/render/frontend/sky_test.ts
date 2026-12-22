@@ -1,15 +1,17 @@
 // sky.ts: sky textures, skyboxes and drawing the sky.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
-import { assert, assertEqual } from "../../support/assert.ts";
+import { assert, assertEqual, assertJson } from "../../support/assert.ts";
 import { makeBrushModel } from "../../support/brush_model.ts";
 import { imageLoadExternal, imageLoadTGA } from "../../../src/fs/image.ts";
 import {
   skyBind,
   skyClearAll,
+  skyInit,
   skyLoadSkyBox,
   skyLoadSkyBoxFaces,
   skyNewMap,
+  skySetupFrame,
   skySkyCommandF,
 } from "../../../src/render/frontend/sky.ts";
 import {
@@ -25,13 +27,16 @@ import {
 } from "../../../src/fs/game_files.ts";
 import { conSetPrintFunctions } from "../../../src/console/print.ts";
 import { cmdTokenizeString } from "../../../src/console/cmd.ts";
+import { cmdExecuteString } from "../../../src/console/cmd_system.ts";
 import { frontState } from "../../../src/render/frontend/state.ts";
+import { handPack } from "../../support/hand_pack.ts";
 
 const gl_rsurf = await import("../../../src/render/world_surfaces.ts");
-const { rSkyBox, rSkyGeometry, worldSky } = await import(
-  "../../../src/render/sky_chain.ts"
-);
-const { _skySurfaces } = await import("../../../src/render/surface_state.ts");
+// a namespace: rBuildWorldSky replaces worldSkySlot and worldSkyFirst
+const skyChain = await import("../../../src/render/sky_chain.ts");
+const { rBuildWorldSky, rSkyBox, rWorldSkyGeometry } = skyChain;
+// a namespace: clearWorld replaces _skyMeshesInScene
+const surfaceState = await import("../../../src/render/surface_state.ts");
 await import("../../../src/render/brush_draw.ts");
 const { drawCache } = await import("../../../src/render/draw_cache.ts");
 const { drawBrush, loadBrushModels } = await import(
@@ -43,10 +48,13 @@ const { instanceKey } = await import(
 /** The render key record scene_passes.ts draws a brush entity with. */
 const brushCache = (e) => drawCache(instanceKey(e));
 await import("../../../src/render/scene_passes.ts");
+const { r_skywind, rRefdef } = await import(
+  "../../../src/render/frontend/refdef.ts"
+);
 const { gl_texsort } = await import("../../../src/render/frontend/refdef.ts");
 const { cl } = await import("../../../src/client/session.ts");
 const { SURF_DRAWSKY, SURF_DRAWTILED, SURF_PLANEBACK } = await import(
-  "../../../src/sim/model/types.ts"
+  "../../../src/sim/model/types_brush.ts"
 );
 const { ENTSCALE_DEFAULT, entScaleEncode } = await import(
   "../../../src/sim/limits.ts"
@@ -327,7 +335,7 @@ function addSkyBox(name, size, { skip = [], sizes = {} } = {}) {
     o += b.length;
   }
 
-  comAddPack({ files, data: data.buffer });
+  comAddPack(handPack({ files, data: data.buffer }));
 }
 
 function worldspawn(keys) {
@@ -591,17 +599,26 @@ function makeSkyModel(dist = 0, both = true) {
   });
 }
 
-/** A world sky surface with its two layers' geometries (rBuildWorldSky). */
-function makeWorldSky() {
-  const layer = () => ({
-    geometry: rSkyGeometry(
-      new Float32Array([0, 0, 0, 64, 0, 0, 0, 64, 0]),
-    ),
-    vertexCount: 3,
-  });
-  const surface = { _skyGeoCache: layer(), _skyGeoCache2: layer() };
-  _skySurfaces.add(surface);
-  return surface;
+/**
+ * Builds the world's sky batch of `n` surfaces, of which those in `sky` are
+ * sky, a triangle each (rBuildWorldSky).
+ */
+function makeWorldSky(n, sky) {
+  const desc = {
+    numSurfaces: n,
+    flags: new Uint32Array(n),
+    order: new Int32Array(n),
+    vertexCount: new Uint32Array(n),
+    firstVertex: new Uint32Array(n),
+    position: new Float32Array(n * 9),
+  };
+  for (const k of sky) {
+    desc.flags[k] = 1; // WORLD_SURF_SKY
+    desc.vertexCount[k] = 3;
+    desc.firstVertex[k] = k * 3;
+    desc.position.set([0, 0, 0, 64, 0, 0, 0, 64, 0], k * 9);
+  }
+  rBuildWorldSky(desc);
 }
 
 /** Runs fn with a world of nothing but the given textures. */
@@ -634,13 +651,8 @@ Deno.test("the sky surfaces in the walk's list are drawn, and no others", () => 
   const { sky } = threeTables.world;
   const oldSky = sky.count;
   withWorld([], () => {
-    const oldSurfaces = worldSky.slice();
-    const surfaces = [0, 1, 2].map(makeWorldSky);
     try {
-      worldSky.length = 0;
-      worldSky[1] = surfaces[0];
-      worldSky[4] = surfaces[1];
-      worldSky[5] = surfaces[2];
+      makeWorldSky(6, [1, 4, 5]);
       threeTables.world = {
         ...threeTables.world,
         sky: { index: Int32Array.of(4, 2, 1, 5), count: 3 },
@@ -648,27 +660,30 @@ Deno.test("the sky surfaces in the walk's list are drawn, and no others", () => 
 
       gl_rsurf.rDrawWorld();
 
-      for (const s of surfaces.slice(0, 2)) {
-        assert(
-          s._skyMesh != null && s._skyMesh.parent !== null,
-          "a listed surface is not drawn",
-        );
-      }
-      assert(surfaces[2]._skyMesh === undefined, "past the list's count");
-      // one cloud layer pair per map (QuakeSpasm Sky_LoadTexture)
+      const geometry = rWorldSkyGeometry();
+      const slot = (k) => skyChain.worldSkyFirst[skyChain.worldSkySlot[k]];
+      const listed = (k) => [slot(k), slot(k) + 1, slot(k) + 2];
+      // 2 is no sky, and 5 is past the list's count
+      assertJson(
+        Array.from(geometry.index.array.slice(0, geometry.drawRange.count)),
+        [...listed(4), ...listed(1)],
+        "the batch holds the listed sky surfaces, and only them",
+      );
+      const meshes = [...surfaceState._skyMeshesInScene].filter((m) =>
+        m.geometry === geometry
+      );
       assert(
-        surfaces[0]._skyMesh.material === surfaces[1]._skyMesh.material,
-        "sky surfaces do not share the map's sky material",
+        meshes.length > 0 && meshes.every((m) => m.parent !== null),
+        "the batch is not drawn",
       );
 
       // a view that reaches no sky takes it out of the scene
       threeTables.world.sky.count = 0;
       gl_rsurf.rDrawWorld();
       gl_rsurf.rCleanupSkyMeshes();
-      assert(surfaces[0]._skyMesh.parent === null, "unlisted sky stayed");
+      assert(meshes.every((m) => m.parent === null), "unlisted sky stayed");
     } finally {
-      worldSky.length = 0;
-      worldSky.push(...oldSurfaces);
+      makeWorldSky(0, []); // frees the batch
       threeTables.world = { ...threeTables.world, sky };
       sky.count = oldSky;
     }
@@ -819,4 +834,169 @@ Deno.test("skyTurnView turns a view about an axis, a zero axis being up, and lea
   assertEqual([...angles].map(Math.round).join(), "20,120,40", "about z");
   skyTurnView(angles, 0, 0, 5, -90);
   assertEqual([...angles].map(Math.round).join(), "20,30,40", "any length");
+});
+
+/** A pak of loose text files, by name */
+function addTextFiles(texts) {
+  const encoder = new TextEncoder();
+  const blobs = Object.values(texts).map((text) => encoder.encode(text));
+  const files = [];
+  let pos = 0;
+  Object.keys(texts).forEach((name, i) => {
+    files.push({ name, filepos: pos, filelen: blobs[i].length });
+    pos += blobs[i].length;
+  });
+  const data = new Uint8Array(pos);
+  blobs.forEach((b, i) => data.set(b, files[i].filepos));
+  comAddPack(handPack({ files, data: data.buffer }));
+}
+
+for (const name of ["w", "n", "x", "p"]) addSkyBox("__wind_" + name + "/s_", 2);
+addTextFiles({
+  "gfx/env/__wind_w/s_wind.cfg":
+    "// distance yaw period pitch\nskywind 3 450 10 100",
+  "gfx/env/__wind_x/s_wind.cfg": "wind 1 2 3 4\n",
+  "gfx/env/__wind_p/s_wind.cfg": "skywind 0.5\n",
+});
+
+skyInit();
+
+/** Runs a console command; what it printed */
+function command(line) {
+  const printed = [];
+  conSetPrintFunctions(
+    (fmt, ...args) =>
+      printed.push(fmt.replace("%s", () => String(args.shift()))),
+    () => {},
+  );
+  try {
+    cmdExecuteString(line);
+  } finally {
+    conSetPrintFunctions(null, null);
+  }
+  return printed.join("");
+}
+
+/** skywind's "current values", as [distance, yaw, period, pitch] */
+function windValues() {
+  return [...command("skywind").matchAll(/is "([^"]*)"/g)].map((m) => m[1])
+    .join(" ");
+}
+
+/** Runs `test` with a backend for boxes, and puts the wind back after */
+async function withWind(test) {
+  const loosePaths = comGetLooseFileBasePaths();
+  comSetLooseFileBasePaths([]); // a box without a wind file asks no disk
+  skyBind(threeResources);
+  try {
+    await test();
+  } finally {
+    r_skywind.value = 1;
+    skyClearAll();
+    comSetLooseFileBasePaths(loosePaths);
+  }
+}
+
+Deno.test("a box's wind file: values clamped and wrapped, defaults for what it leaves out", async () => {
+  await withWind(async () => {
+    await skyLoadSkyBox("__wind_w/s_");
+    assertEqual(windValues(), "2 90 10 -80", "whole file");
+    await skyLoadSkyBox("__wind_p/s_");
+    assertEqual(windValues(), "0.5 45 30 0", "distance only");
+    await skyLoadSkyBox("__wind_n/s_");
+    assertEqual(windValues(), "0 0 0 0", "no file");
+    await skyLoadSkyBox("__wind_x/s_");
+    assertEqual(windValues(), "0 0 0 0", "not a skywind file");
+  });
+});
+
+Deno.test("the skywind commands change the shown box's wind", async () => {
+  await withWind(async () => {
+    skyClearAll();
+    assertEqual(command("skywind 1"), "No skybox loaded\n", "no box");
+
+    await skyLoadSkyBox("__wind_n/s_");
+    rRefdef.viewangles[0] = 20;
+    rRefdef.viewangles[1] = 270;
+    command("skywind_lookdir");
+    assertEqual(windValues(), "1 90 30 -20", "against the view");
+    command("skywind_lookdir 12 -5");
+    assertEqual(windValues(), "-2 90 12 -20", "period and distance");
+    command("skywind_rotate 300 -80");
+    assertEqual(windValues(), "-2 30 12 -100", "rotated");
+    command("skywind 1.5 -400");
+    assertEqual(windValues(), "1.5 -40 12 -100", "set in part");
+    rRefdef.viewangles[0] = 0;
+    rRefdef.viewangles[1] = 0;
+  });
+});
+
+Deno.test("a pak's box asks no disk for a wind file it lacks", async () => {
+  await withWind(async () => {
+    const read = [];
+    const readFile = Deno.readFile;
+    comSetLooseFileBasePaths(["static/__sky/"]);
+    Deno.readFile = (url) => {
+      read.push(url);
+      return Promise.reject(new Deno.errors.NotFound());
+    };
+    try {
+      await skyLoadSkyBox("__wind_n/s_");
+    } finally {
+      Deno.readFile = readFile;
+    }
+    assertEqual(read.join(), "", "nothing read");
+  });
+});
+
+Deno.test("a map change and skywind_load read the wind file again", async () => {
+  await withWind(async () => {
+    await skyNewMap(worldspawn('"sky" "__wind_w/s_"'));
+    command("skywind 1 30 20 5");
+    await skyNewMap(worldspawn('"sky" "__wind_w/s_"'));
+    assertEqual(windValues(), "2 90 10 -80", "a new map reads the file");
+
+    command("skywind 1 30 20 0.000001");
+    assertEqual(windValues(), "1 30 20 1e-06", "printed as %g");
+    command("skywind_load");
+    await settle();
+    assertEqual(windValues(), "2 90 10 -80", "read back");
+  });
+});
+
+Deno.test("skywind reads a number that isn't finite as 0", async () => {
+  await withWind(async () => {
+    await skyLoadSkyBox("__wind_n/s_");
+    command("skywind Infinity -Infinity 1e999 nan");
+    assertEqual(windValues(), "0 0 0 0", "set");
+    command("skywind 1 90 10 0");
+    command("skywind_rotate Infinity 1e999");
+    command("skywind_lookdir Infinity Infinity");
+    assertEqual(windValues(), "0 180 0 -0", "rotated and turned");
+  });
+});
+
+Deno.test("skySetupFrame: the direction and a phase over half a period, still with no wind", async () => {
+  await withWind(async () => {
+    const out = new Float32Array(4).fill(9);
+    await skyLoadSkyBox("__wind_n/s_");
+    skySetupFrame(5, out);
+    assertEqual(out.join(), "0,0,0,0", "no wind");
+
+    // yaw 90: along the cube's x; one cycle every 2 * 10 seconds
+    command("skywind 1 90 10 0");
+    skySetupFrame(5, out);
+    assertEqual(out[0], 1, "x");
+    assert(Math.abs(out[2]) < 1e-6, "z");
+    assertEqual(out[3], -0.25, "phase");
+    r_skywind.value = 2;
+    skySetupFrame(5, out);
+    assertEqual(out[3], 0, "twice as fast");
+    command("skywind 1 90 1e-320");
+    skySetupFrame(5, out);
+    assertEqual(out[3], 0, "a period that overflows");
+    r_skywind.value = 0;
+    skySetupFrame(5, out);
+    assertEqual(out.join(), "0,0,0,0", "r_skywind 0");
+  });
 });

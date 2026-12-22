@@ -49,11 +49,11 @@ import { cbufInsertText } from "../console/cmd.ts";
 import {
   clc_disconnect,
   clc_stringcmd,
-  type PacketEntities,
   PROTOCOL_ICARO,
   PS_NOLERP,
   SV_RATE_DEFAULT,
 } from "../net/protocol/protocol_defs.ts";
+import type { PacketEntities } from "../net/protocol/packet_entities.ts";
 import {
   clClearSignons,
   clGetMessage,
@@ -73,6 +73,14 @@ import {
 } from "./net/parse/message.ts";
 import { clEntityLerpFinish, clEntityScale } from "./net/parse/entity_ext.ts";
 import { clClearStuffText } from "./net/parse/stufftext.ts";
+import { colorValue } from "../console/player_args.ts";
+import {
+  cl_bottomcolor,
+  cl_topcolor,
+  clClearPlayerColors,
+  clInitPlayerColors,
+  clSendPlayerColors,
+} from "./player_colors.ts";
 import {
   Beam,
   cl,
@@ -165,7 +173,12 @@ import {
   vResetPunchAngles,
   vUsePrediction,
 } from "./view/view.ts";
-import { sysFloatTime, sysLeaveGameURL, sysPageURL } from "../platform/sys.ts";
+import {
+  sysFloatTime,
+  sysLeaveGameURL,
+  sysPageReplaceURL,
+  sysPageURL,
+} from "../platform/sys.ts";
 import {
   clGetEntityFrame,
   clGetPredictedPlayer,
@@ -183,13 +196,30 @@ import {
 import { clientHostCalls } from "./host_calls.ts";
 import { clientEffects } from "./effect_calls.ts";
 import { clientScreen } from "./screen_calls.ts";
+import {
+  cl_alwaysrun,
+  cl_anglespeedkey,
+  cl_backspeed,
+  cl_movespeedkey,
+  cl_pitchspeed,
+  cl_sidespeed,
+  cl_upspeed,
+  cl_yawspeed,
+  clBaseMove,
+  clInitInput,
+  clSendMove,
+} from "./input.ts";
+import { inMove } from "../platform/ports/input_port.ts";
+import { key_menu } from "../platform/key_codes.ts";
+import { hostTiming } from "../sim/frame_clock.ts";
+import { keyState } from "../console/keys/key_state.ts";
+import { cfg_unbindall } from "../console/keys/keys.ts";
 
 // we need to declare some mouse variables here, because the menu system
 // references them even when on a unix system.
 
-// these two are not intended to be set directly
+// not intended to be set directly; the colours are player_colors.ts's
 export const cl_name = new Cvar("_cl_name", "player", true);
-export const cl_color = new Cvar("_cl_color", "0", true);
 // QW's rate, as NetQuake keeps name and color (host/commands/client.ts hostRateF)
 export const cl_rate = new Cvar("_cl_rate", String(SV_RATE_DEFAULT), true);
 
@@ -230,6 +260,7 @@ export function clClearState(): void {
   cl.statsf.fill(0);
   cl.statss.fill("");
   cl.serverPing = 0;
+  cl.serverinfo = "";
   cl.items = 0;
   cl.itemGettime.fill(0);
   cl.faceanimtime = 0;
@@ -570,12 +601,12 @@ export async function clEstablishConnection(
   conDPrintf("CL_EstablishConnection: connected to %s\n", host);
 
   // Update browser URL with room ID for sharing
-  if (typeof window !== "undefined" && host.includes("?room=")) {
+  if (host.includes("?room=")) {
     try {
       const url = new URL(host);
       const roomId = url.searchParams.get("room");
-      if (roomId) {
-        history.replaceState(null, "", sysPageURL(roomId));
+      if (roomId !== null && roomId !== "") {
+        sysPageReplaceURL(sysPageURL(roomId));
       }
     } catch {
       // Ignore URL parsing errors
@@ -657,10 +688,14 @@ export function clSignonReply(): void {
       msgWriteString(cls.message, 'name "' + cl_name.string + '"\n');
 
       msgWriteByte(cls.message, clc_stringcmd);
+      // Quakespasm-Spiked sends (int) of topcolor's and bottomcolor's values.
+      // Deviation: they are read in decimal, as `color`, the menu and the
+      // server read them, where QSS's atof reads `0x5` as 5 here only.
+      clClearPlayerColors();
       msgWriteString(
         cls.message,
-        "color " + ((cl_color.value | 0) >> 4) + " " +
-          ((cl_color.value | 0) & 15) + "\n",
+        "color " + colorValue(cl_topcolor.string) + " " +
+          colorValue(cl_bottomcolor.string) + "\n",
       );
 
       // Not in C: QW sends rate in the userinfo. Only an Icaro server has the
@@ -786,6 +821,64 @@ export function clColorEffectLights(
     dl.color[1] = 0.25;
     dl.color[2] = 0.25;
   }
+}
+
+const _elFv = new Float32Array(3);
+const _elRv = new Float32Array(3);
+const _elUv = new Float32Array(3);
+
+/**
+ * An entity's effect lights, in NetQuake's order: the muzzle flash, the
+ * bright light, the dim light, then the coloured glows. Each takes the
+ * entity's light slot, so the last one set wins: a dim light over a bright
+ * one, and either over the muzzle flash (whose no-lerp still applies).
+ *
+ * The packet and player loops use it too. Their entities come from a
+ * NetQuake server running NetQuake progs, which set `EF_MUZZLEFLASH`; QW's
+ * CL_LinkPacketEntities and CL_LinkPlayers have no such bit (QW sends
+ * svc_muzzleflash, QW/client/cl_parse.c CL_MuzzleFlash) and light only one
+ * of bright and dim, for 0.1s, so they give no order to keep.
+ * @see WinQuake/cl_main.c CL_RelinkEntities
+ * @see Ironwail Quake/cl_main.c CL_RelinkEntities
+ */
+function clEffectLights(
+  effects: number,
+  key: number,
+  origin: Float32Array,
+  angles: Float32Array,
+): void {
+  if ((effects & 0x0002) !== 0) { // EF_MUZZLEFLASH
+    const dl = clAllocDlight(key);
+    vectorCopy(origin, dl.origin);
+    dl.origin[2] += 16;
+    angleVectors(angles, _elFv, _elRv, _elUv);
+    vectorMA(dl.origin, 18, _elFv, dl.origin);
+    dl.radius = 200 + (Math.random() * 32 | 0);
+    dl.minlight = 32;
+    dl.die = cl.time + 0.1;
+
+    //johnfitz -- assume muzzle flash accompanied by muzzle flare, which looks bad when lerped
+    if (r_lerpmodels.value !== 2) {
+      clNoLerpMuzzleFlash(key);
+    }
+  }
+
+  if ((effects & 0x0004) !== 0) { // EF_BRIGHTLIGHT
+    const dl = clAllocDlight(key);
+    vectorCopy(origin, dl.origin);
+    dl.origin[2] += 16;
+    dl.radius = 400 + (Math.random() * 32 | 0);
+    dl.die = cl.time + 0.001;
+  }
+
+  if ((effects & 0x0008) !== 0) { // EF_DIMLIGHT
+    const dl = clAllocDlight(key);
+    vectorCopy(origin, dl.origin);
+    dl.radius = 200 + (Math.random() * 32 | 0);
+    dl.die = cl.time + 0.001;
+  }
+
+  clColorEffectLights(effects, key, origin);
 }
 
 /** @see WinQuake/cl_main.c CL_DecayLights */
@@ -1011,9 +1104,6 @@ function clEmitStatics(): void {
 
 const _peOldorg = new Float32Array(3);
 const _peDelta = new Float32Array(3);
-const _peFv = new Float32Array(3);
-const _peRv = new Float32Array(3);
-const _peUv = new Float32Array(3);
 
 /**
  * QuakeSpasm cl_parse.c CL_ParseUpdate's U_LERPFINISH branch, for the
@@ -1308,43 +1398,7 @@ function clLinkPacketEntities(frac: number): boolean {
       clParticles.entityParticles(ent);
     }
 
-    if (s1.effects & 0x0004) { // EF_BRIGHTLIGHT
-      const dl = clAllocDlight(s1.number);
-      dl.origin[0] = ent.origin[0];
-      dl.origin[1] = ent.origin[1];
-      dl.origin[2] = ent.origin[2] + 16;
-      dl.radius = 400 + (Math.random() * 32 | 0);
-      dl.die = cl.time + 0.001;
-    }
-
-    if (s1.effects & 0x0008) { // EF_DIMLIGHT
-      const dl = clAllocDlight(s1.number);
-      dl.origin[0] = ent.origin[0];
-      dl.origin[1] = ent.origin[1];
-      dl.origin[2] = ent.origin[2];
-      dl.radius = 200 + (Math.random() * 32 | 0);
-      dl.die = cl.time + 0.001;
-    }
-
-    if (s1.effects & 0x0002) { // EF_MUZZLEFLASH
-      const dl = clAllocDlight(s1.number);
-      dl.origin[0] = ent.origin[0];
-      dl.origin[1] = ent.origin[1];
-      dl.origin[2] = ent.origin[2] + 16;
-      angleVectors(s1.angles, _peFv, _peRv, _peUv);
-      vectorMA(dl.origin, 18, _peFv, dl.origin);
-      dl.radius = 200 + (Math.random() * 32 | 0);
-      dl.minlight = 32;
-      dl.die = cl.time + 0.1;
-
-      //johnfitz -- assume muzzle flash accompanied by muzzle flare, which looks bad when lerped
-      if (r_lerpmodels.value !== 2) {
-        clNoLerpMuzzleFlash(s1.number);
-      }
-    }
-
-    // after the muzzle flash, which would take the slot (Ironwail's order)
-    clColorEffectLights(s1.effects, s1.number, ent.origin);
+    clEffectLights(s1.effects, s1.number, ent.origin, s1.angles);
 
     // the program's deltalisten listener draws it instead (delta.ts)
     if (
@@ -1430,9 +1484,6 @@ function clLinkPacketEntities(frac: number): boolean {
 
 // Cached vectors for clLinkPlayers (avoid per-frame allocations)
 const _lpAngles = new Float32Array(3);
-const _lpFv = new Float32Array(3);
-const _lpRv = new Float32Array(3);
-const _lpUv = new Float32Array(3);
 /** Where each player was last frame, for its trail effect */
 const _lpTrailOrg = Array.from(
   { length: MAX_SCOREBOARD },
@@ -1551,41 +1602,7 @@ function clLinkPlayers(frac: number): void {
     // spawn light flashes, even ones coming from invisible objects
     // (WinQuake cl_main.c CL_RelinkEntities, which does this for every
     // entity including cl.viewentity)
-    if ((pplayer.effects & 0x0002) !== 0) { // EF_MUZZLEFLASH
-      const dl = clAllocDlight(j + 1);
-      vectorCopy(origin, dl.origin);
-      dl.origin[2] += 16;
-      angleVectors(_lpAngles, _lpFv, _lpRv, _lpUv);
-      vectorMA(dl.origin, 18, _lpFv, dl.origin);
-      dl.radius = 200 + (Math.random() * 32 | 0);
-      dl.minlight = 32;
-      dl.die = cl.time + 0.1;
-
-      //johnfitz -- assume muzzle flash accompanied by muzzle flare, which looks bad when lerped
-      if (r_lerpmodels.value !== 2) {
-        clNoLerpMuzzleFlash(j + 1);
-      }
-    }
-
-    if ((pplayer.effects & 0x0004) !== 0) { // EF_BRIGHTLIGHT
-      const dl = clAllocDlight(j + 1);
-      dl.origin[0] = origin[0];
-      dl.origin[1] = origin[1];
-      dl.origin[2] = origin[2] + 16;
-      dl.radius = 400 + (Math.random() * 32 | 0);
-      dl.die = cl.time + 0.001;
-    }
-
-    if ((pplayer.effects & 0x0008) !== 0) { // EF_DIMLIGHT
-      const dl = clAllocDlight(j + 1);
-      dl.origin[0] = origin[0];
-      dl.origin[1] = origin[1];
-      dl.origin[2] = origin[2];
-      dl.radius = 200 + (Math.random() * 32 | 0);
-      dl.die = cl.time + 0.001;
-    }
-
-    clColorEffectLights(pplayer.effects, j + 1, origin);
+    clEffectLights(pplayer.effects, j + 1, origin, _lpAngles);
 
     if (pplayer.modelindex <= 0) {
       if (isView) {
@@ -1670,9 +1687,6 @@ function clLinkPlayers(frac: number): void {
 // Cached vectors for clRelinkEntities (avoid per-frame allocations)
 const _relinkOldorg = new Float32Array(3);
 const _relinkDelta = new Float32Array(3);
-const _relinkFv = new Float32Array(3);
-const _relinkRv = new Float32Array(3);
-const _relinkUv = new Float32Array(3);
 
 /** @see WinQuake/cl_main.c CL_RelinkEntities */
 export function clRelinkEntities(): void {
@@ -1801,7 +1815,14 @@ export function clRelinkEntities(): void {
       ent.angles[1] = bobjrotate;
     }
 
-    // the program's deltalisten listener draws it instead (delta.ts)
+    if (ent.effects & 0x0001) { // EF_BRIGHTFIELD
+      clParticles.entityParticles(ent);
+    }
+
+    clEffectLights(ent.effects, i, ent.origin, ent.angles);
+
+    // the program's deltalisten listener draws it instead (delta.ts), after
+    // the lights as in clLinkPacketEntities
     if (
       clState.csqcDeltaUpdate !== null && i !== cl.viewentity &&
       clState.csqcDeltaUpdate(ent, i)
@@ -1809,44 +1830,6 @@ export function clRelinkEntities(): void {
       ent.forcelink = false;
       continue;
     }
-
-    if (ent.effects & 0x0001) { // EF_BRIGHTFIELD
-      clParticles.entityParticles(ent);
-    }
-
-    if (ent.effects & 0x0002) { // EF_MUZZLEFLASH
-      const dl = clAllocDlight(i);
-      vectorCopy(ent.origin, dl.origin);
-      dl.origin[2] += 16;
-      angleVectors(ent.angles, _relinkFv, _relinkRv, _relinkUv);
-
-      vectorMA(dl.origin, 18, _relinkFv, dl.origin);
-      dl.radius = 200 + (Math.random() * 32 | 0);
-      dl.minlight = 32;
-      dl.die = cl.time + 0.1;
-
-      //johnfitz -- assume muzzle flash accompanied by muzzle flare, which looks bad when lerped
-      if (r_lerpmodels.value !== 2) {
-        clNoLerpMuzzleFlash(i);
-      }
-    }
-
-    if (ent.effects & 0x0004) { // EF_BRIGHTLIGHT
-      const dl = clAllocDlight(i);
-      vectorCopy(ent.origin, dl.origin);
-      dl.origin[2] += 16;
-      dl.radius = 400 + (Math.random() * 32 | 0);
-      dl.die = cl.time + 0.001;
-    }
-
-    if (ent.effects & 0x0008) { // EF_DIMLIGHT
-      const dl = clAllocDlight(i);
-      vectorCopy(ent.origin, dl.origin);
-      dl.radius = 200 + (Math.random() * 32 | 0);
-      dl.die = cl.time + 0.001;
-    }
-
-    clColorEffectLights(ent.effects, i, ent.origin);
 
     // Deliberate deviation, from QuakeSpasm/Ironwail (cl_main.c
     // CL_RelinkEntities, LERP_RESETMOVE resets the trail): no trail from
@@ -1856,10 +1839,13 @@ export function clRelinkEntities(): void {
       vectorCopy(ent.origin, _relinkOldorg);
     }
 
-    // Particle trails based on model flags
-    // Ported from WinQuake/cl_main.c:587-606
+    // Particle trails: the entity's own (an FTE delta's traileffect, as in
+    // QSS), else its model's. Ported from WinQuake/cl_main.c:587-606
+    const trailEffect = clEntityTrailEffect(i);
     if (ent.model != null) {
-      if (modelTrail(ent.model.name, i, _relinkOldorg, ent.origin)) {
+      if (trailEffect !== 0) {
+        ownTrail(trailEffect, i, _relinkOldorg, ent.origin);
+      } else if (modelTrail(ent.model.name, i, _relinkOldorg, ent.origin)) {
         // r_trail's, drawn in place of id's
       } else if (ent.model.flags & 0x04) { // EF_GIB
         trail("tr_blood", 2, i, _relinkOldorg, ent.origin);
@@ -1884,7 +1870,11 @@ export function clRelinkEntities(): void {
 
     ent.forcelink = false;
 
-    if (ent.model != null && modelEmit(i, ent)) continue;
+    const emitEffect = clEntityEmitEffect(i);
+    if (ent.model != null) {
+      if (emitEffect !== 0) emit(emitEffect, i, ent);
+      else if (modelEmit(i, ent)) continue;
+    }
 
     if (i === cl.viewentity && cvarVariableValue("chase_active") === 0) {
       continue;
@@ -2009,15 +1999,21 @@ export function clReadFromServer(): number {
   return 0;
 }
 
+// CL_SendCmd's usercmd_t, a local in C: clBaseMove clears every field, and
+// clSendMove keeps it as cl.cmd until the next send
+const _sendCmd = new Usercmd();
+
 /** @see WinQuake/cl_main.c CL_SendCmd */
 export function clSendCmd(): void {
   if (cls.state !== ca_connected) {
     return;
   }
 
+  clSendPlayerColors();
+
   if (cls.signon === SIGNONS) {
     // get basic movement from keyboard
-    const cmd = new Usercmd();
+    const cmd = _sendCmd;
     clBaseMove(cmd);
 
     // allow mice or other external controllers to add to the move
@@ -2141,7 +2137,7 @@ export function clInit(): void {
 
   // register our commands
   cvarRegisterVariable(cl_name);
-  cvarRegisterVariable(cl_color);
+  clInitPlayerColors(); // topcolor, bottomcolor, _cl_color
   cvarRegisterVariable(cl_rate);
   cvarRegisterVariable(cl_nocsqc); // host.c's
   cvarRegisterVariable(cl_download_csprogs); // FTEQW's
@@ -2186,12 +2182,6 @@ export function clInit(): void {
   cmdAddCommand("timedemo", clTimeDemoF);
 }
 
-// These are imported from input.ts -- declared as stubs for now
-// to avoid circular dependency issues. They will be replaced when input.ts is loaded.
-function clInitInput() {
-  clInitInputImpl();
-}
-
 // The game's temp entities (protocol.tempEntities; Quake: temp_entities.ts) and
 // menus (its GameClient; Quake: menu.ts). None before clHostRegister.
 
@@ -2226,23 +2216,3 @@ function mConnectionError(reason: string): void {
 }
 
 // clStopPlayback and clStopF: imported from demo.ts
-
-// Forward declarations for cvars and functions defined in input.ts
-import {
-  cl_alwaysrun,
-  cl_anglespeedkey,
-  cl_backspeed,
-  cl_movespeedkey,
-  cl_pitchspeed,
-  cl_sidespeed,
-  cl_upspeed,
-  cl_yawspeed,
-  clBaseMove,
-  clInitInput as clInitInputImpl,
-  clSendMove,
-} from "./input.ts";
-import { inMove } from "../platform/ports/input_port.ts";
-import { key_menu } from "../platform/key_codes.ts";
-import { hostTiming } from "../sim/frame_clock.ts";
-import { keyState } from "../console/keys/key_state.ts";
-import { cfg_unbindall } from "../console/keys/keys.ts";

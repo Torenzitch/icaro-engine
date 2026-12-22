@@ -21,7 +21,6 @@ import { cl, clEntities, cls } from "../../../src/client/session.ts";
 import {
   MAX_EDICTS,
   PITCH,
-  SOLID_BSP,
   STAT_AMMO,
   STAT_HEALTH,
   YAW,
@@ -29,12 +28,23 @@ import {
 import { type Entity } from "../../../src/sim/entity_types.ts";
 import { gameClientState } from "../../../src/host/game_client.ts";
 import {
+  localServer,
+  localServerLink,
+  localServerOnlyRan,
+} from "../../../src/host/local_server.ts";
+import {
   cbufAddText,
   cbufExecute,
   cmdExecuteString,
 } from "../../../src/console/cmd.ts";
 import { srcCommand } from "../../../src/console/cmd_state.ts";
 import { netCanSendMessage } from "../../../src/net/driver.ts";
+import { msgWriteByte, msgWriteString } from "../../../src/net/msg_write.ts";
+import { clc_stringcmd } from "../../../src/net/protocol/protocol_defs.ts";
+import {
+  clGetIncomingSequence,
+  clGetOutgoingSequence,
+} from "../../../src/client/predict/prediction.ts";
 import { keyEvent } from "../../../src/console/keys/keys.ts";
 import {
   K_DOWNARROW,
@@ -43,6 +53,11 @@ import {
 } from "../../../src/platform/key_codes.ts";
 import { FL_MONSTER } from "../../../src/sim/edict_constants.ts";
 import { clClampPitch } from "../../../src/client/input.ts";
+import {
+  sv_accelerate,
+  sv_friction,
+  sv_maxspeed,
+} from "../../../src/sim/server_cvars.ts";
 import { comEnsureFile } from "../../../src/fs/game_files.ts";
 import {
   NAV_LINK_DOOR,
@@ -54,14 +69,15 @@ import {
   navFindPath,
 } from "./walk_grid.ts";
 import { hostTiming } from "../../../src/sim/frame_clock.ts";
-import type { Vec3Read } from "../../../src/sim/mathlib.ts";
 import {
   AGENT_BUTTONS,
   AGENT_KEYS,
   type AgentAttackOpts,
+  type AgentEnding,
   type AgentGotoOpts,
   agentMapName,
   type AgentObserveOpts,
+  agentRateAsked,
   agentStore,
   type AgentXYZ,
   BRUSH_KINDS,
@@ -80,9 +96,11 @@ import {
   agentAngleDiff,
   agentAngleMod,
   agentAttach,
+  agentCheckRemote,
   agentLoading,
   agentReady,
   agentReleaseButtons,
+  agentRequireLockstep,
   agentSerial,
   agentSettle,
   agentTic,
@@ -91,6 +109,7 @@ import {
   heldButtons,
 } from "./clock.ts";
 import {
+  agentBrushBlocks,
   agentDescribe,
   agentEntityLine,
   agentLineOfSight,
@@ -102,12 +121,67 @@ import {
 } from "./text.ts";
 import { agentEventsSince, agentObserve } from "./observe.ts";
 
+// HOW A MACRO ENDS
+
+type Ending = { ended: AgentEnding; reason: string };
+
+// An ending and the text's words for it
+function ends(
+  ended: AgentEnding,
+  reason: string = ended.replaceAll("_", " "),
+): Ending {
+  return { ended, reason };
+}
+
+function agentReportOutcome(
+  call: string,
+  target: string,
+  { ended, reason }: Ending,
+  tics: number,
+  opts: AgentObserveOpts,
+): void {
+  if (opts.report === undefined) return;
+  opts.report.outcome = { call, target, ended, reason, tics };
+}
+
+// A macro's text, and its report: how it ended, then the observation. kind is
+// what use calls its target.
+function agentFinish(
+  call: string,
+  target: string,
+  why: Ending,
+  tics: number,
+  opts: AgentObserveOpts,
+  kind = "",
+): string {
+  agentReportOutcome(call, target, why, tics, opts);
+  return call + " " + target + (kind !== "" ? " " + kind : "") + ": " +
+    why.reason + " (" + tics + " tics)\n" + agentObserve(opts);
+}
+
 // NAVIGATION AND MACROS
+
+// A macro's error with no game, as text.ts's disconnected state words it
+const AGENT_NO_GAME =
+  ': no game running (start a game: icaro.new_game("lq_e1m1", 1))';
 
 const GOTO_RADIUS = 20; // a waypoint counts as reached within this, flat
 const GOTO_STUCK_TICS = 36; // no progress for this long is stuck
 const GOTO_STUCK_DIST = 8;
 const GOTO_DOOR_WAIT = 108; // extra patience on door and plat links
+const GOTO_REMAP_TICS = 54; // off course this long in a row: remapped keys
+const GOTO_REMAP_MIN = 18; // or this often, mostly, in a walk that got stuck
+const GOTO_REMAP_WHY = "movement doesn't follow the yaw it sets: this game " +
+  "seems to remap movement, so use step instead";
+const GOTO_NO_PATH = "no path from here (try another target)";
+const GOTO_REMAP_STEP = 1.5; // units a tic: slower is pushing on something
+const GOTO_REMAP_JUMP = 32; // units a tic: farther is a teleport
+const GOTO_STEER_GAIN = 0.2; // the newest tic's share of the offset
+const GOTO_STEER_DEADBAND = 3; // degrees: a smaller offset is left alone
+const GOTO_STEER_PUSH = 0.02; // units a tic: a smaller push has no direction
+const GOTO_STEER_TRUST = 0.02; // farther off what was asked isn't a push
+const GOTO_STEER_STEADY = 0.01; // of full speed: the most it changes walking
+const GOTO_STEER_SWAYED = 8; // pushes off the offset that a rotation wouldn't
 
 // Path being followed (Golden Rule #4: grown, never shrunk)
 let gotoPos = new Float32Array(0);
@@ -121,6 +195,141 @@ const gotoMe = new Float32Array(3);
 const gotoMins = new Float32Array(3);
 const gotoMaxs = new Float32Array(3);
 let gotoHasbox = false;
+
+/**
+ * Judges a tic that moved (mx, my) while steering along the unit vector
+ * (ax, ay): -1 across or against it, 1 on course, 0 when it moved too little
+ * (pushing on something) or too far (a teleport) to tell. A wall slide can
+ * turn the player far off, but one near a right angle is too slow to judge.
+ */
+export function agentGotoCourse(
+  ax: number,
+  ay: number,
+  mx: number,
+  my: number,
+): number {
+  const step = Math.hypot(mx, my);
+  if (step < GOTO_REMAP_STEP || step > GOTO_REMAP_JUMP) return 0;
+  return mx * ax + my * ay < step * 0.1 ? -1 : 1;
+}
+
+/**
+ * goto's steering. It turns the view and holds forward, and a game may turn
+ * that key into movement its own way (relative to its camera, say). This keeps
+ * a smoothed angle from the yaw set to the way the game pushes the player, to
+ * aim with it taken off, and tells when no such angle works.
+ *
+ * The push is what a tic added to the velocity friction left: SV_Accelerate
+ * adds it along the wish direction, so momentum and turns don't blur it. A
+ * push is trusted only when it fits the speed the move asked for, which one
+ * off a wall, a ledge or a blow doesn't.
+ */
+export const agentSteer = {
+  offset: 0, // degrees
+  cos: 0, // decayed sums of the measured angle
+  sin: 0,
+  // trusted pushes that landed where the offset said, and far from it
+  held: 0,
+  swayed: 0,
+  // tics moving another way than the path: in a row, in all, and on course
+  offRun: 0,
+  offTics: 0,
+  onTics: 0,
+};
+
+export function agentSteerReset() {
+  agentSteer.held = agentSteer.swayed = 0;
+  agentSteer.offRun = agentSteer.offTics = agentSteer.onTics = 0;
+  agentSteerRelearn();
+}
+
+// Drops the offset, in case a wall taught a wrong one
+function agentSteerRelearn() {
+  agentSteer.offset = agentSteer.cos = agentSteer.sin = 0;
+}
+
+/** The yaw to set to walk toward bearing (degrees). */
+export function agentSteerYaw(bearing: number): number {
+  return agentAngleMod(bearing - agentSteer.offset);
+}
+
+/**
+ * After a tic walking on the ground with yaw set: (px, py) is the velocity
+ * before it and (vx, vy) after, and full the speed the move asked for, all in
+ * units a tic. friction and accel are sv_friction and sv_accelerate.
+ */
+export function agentSteerLearn(
+  yaw: number,
+  px: number,
+  py: number,
+  vx: number,
+  vy: number,
+  full: number,
+  friction: number,
+  accel: number,
+) {
+  const keep = Math.max(0, 1 - friction / 72);
+  const x = vx - keep * px, y = vy - keep * py;
+  const push = Math.hypot(x, y);
+  if (push < GOTO_STEER_PUSH) return;
+  // SV_Accelerate adds up to accel / 72 of full speed. Less than that, the
+  // push ends at full speed along itself, and the speed holds; off a wall
+  // the player speeds up or slows down first, or settles at another speed
+  const most = full * accel / 72;
+  if (Math.abs(push - most) > most * GOTO_STEER_TRUST) {
+    const heading = push + keep * (px * x + py * y) / push;
+    const change = Math.hypot(vx, vy) - Math.hypot(px, py);
+    if (
+      Math.abs(heading - full) > full * GOTO_STEER_TRUST ||
+      Math.abs(change) > full * GOTO_STEER_STEADY
+    ) return;
+  }
+  const angle = Math.atan2(y, x) - yaw * Math.PI / 180;
+  // A rotation lands where the last pushes did. Movement that ignores the yaw,
+  // or mirrors it, moves off whenever the offset moves the yaw
+  if (agentSteer.cos !== 0 || agentSteer.sin !== 0) {
+    const off = angle - agentSteer.offset * Math.PI / 180;
+    if (Math.cos(off) < Math.SQRT1_2) agentSteer.swayed++;
+    else agentSteer.held++;
+  }
+  agentSteer.cos += (Math.cos(angle) - agentSteer.cos) * GOTO_STEER_GAIN;
+  agentSteer.sin += (Math.sin(angle) - agentSteer.sin) * GOTO_STEER_GAIN;
+  const offset = Math.atan2(agentSteer.sin, agentSteer.cos) * 180 / Math.PI;
+  agentSteer.offset = Math.abs(offset) < GOTO_STEER_DEADBAND ? 0 : offset;
+}
+
+/**
+ * Judges a steered tic that moved (mx, my) against the path's direction
+ * (ax, ay), a unit vector. True to give up: off course for too long, so no
+ * offset is working.
+ */
+export function agentSteerJudge(
+  ax: number,
+  ay: number,
+  mx: number,
+  my: number,
+): boolean {
+  const course = agentGotoCourse(ax, ay, mx, my);
+  if (course > 0) {
+    agentSteer.offRun = 0;
+    agentSteer.onTics++;
+  } else if (course < 0) {
+    agentSteer.offTics++;
+    return ++agentSteer.offRun >= GOTO_REMAP_TICS;
+  }
+  return false;
+}
+
+/**
+ * For a walk that got stuck or timed out: mostly off course, or with pushes
+ * mostly not where the offset said? A wall can stop the player before either
+ * the course or the run of it says so.
+ */
+export function agentSteerFailed(): boolean {
+  const { held, swayed, offTics, onTics } = agentSteer;
+  return (offTics >= GOTO_REMAP_MIN && offTics > onTics) ||
+    (swayed >= GOTO_STEER_SWAYED && swayed > held);
+}
 
 // Holds or releases one agent button, issuing the command only on a change
 function agentHoldButton(name: string, on: boolean) {
@@ -483,11 +692,9 @@ async function agentGotoNow(
   target: number | number[] | Float32Array | AgentXYZ,
   opts: AgentGotoOpts,
 ) {
-  if (agentStore.mode !== "lockstep") {
-    throw new Error('goto needs lockstep mode: attach("lockstep") first');
-  }
+  agentRequireLockstep("goto");
   if (agentLoading()) await agentSettle();
-  if (agentReady() === false) throw new Error("goto: no game running");
+  if (agentReady() === false) throw new Error("goto" + AGENT_NO_GAME);
 
   const max_tics = Math.max(
     1,
@@ -506,11 +713,11 @@ async function agentGotoNow(
   const hadModel = targetEd !== null &&
     targetEd.v.model !== "";
   const map = agentMapName();
-  const name = using ?
-    "use " + label + " " + agentUseKind(agentEdict(useNum)!) :
-    "goto " + label;
-  const finish = (why: string, tics: number) =>
-    name + ": " + why + " (" + tics + " tics)\n" + agentObserve(opts);
+  const kind = using ? agentUseKind(agentEdict(useNum)!) : "";
+  const finish = (why: Ending, tics: number) =>
+    using ?
+      agentFinish("use", label, why, tics, opts, kind) :
+      agentFinish("goto", label, why, tics, opts);
 
   agentPlayerOrigin(gotoMe);
   gotoFrom.set(gotoMe);
@@ -519,7 +726,7 @@ async function agentGotoNow(
     agentGotoApplyAvoid();
   }
 
-  if (using === false && agentGotoArrived()) return finish("arrived", 0);
+  if (using === false && agentGotoArrived()) return finish(ends("arrived"), 0);
   // Monsters already in sight aren't news
   if (stop_on_enemy) agentEnemyScan(true, targetNum, truth);
 
@@ -528,7 +735,7 @@ async function agentGotoNow(
   if (
     plannedOk === false && (using === false || agentUseShootable() === false)
   ) {
-    return finish("no path from here (try another target)", 0);
+    return finish(ends("no_path", GOTO_NO_PATH), 0);
   }
 
   let touchTics = 0; // use: tics spent against the target without it firing
@@ -539,7 +746,9 @@ async function agentGotoNow(
   let stuck = 0, stuckX = 0, stuckY = 0; // escalation, and where it began
   let replans = 0; // stuck replans this call: a loop of them is blocked too
   let jumpTic = -1;
-  let why = "timeout";
+  agentSteerReset();
+  let gotStuck = false;
+  let why = ends("timeout");
   let tics = 0;
 
   try {
@@ -549,7 +758,7 @@ async function agentGotoNow(
       if (using && agentUseShootable()) {
         shooting = await agentUseAim();
         if (shooting === false && plannedOk === false) {
-          why = "no path from here to a shot at it";
+          why = ends("no_path", "no path from here to a shot at it");
           break;
         }
         if (
@@ -557,7 +766,7 @@ async function agentGotoNow(
           gameClientState.agent.weaponLimit() === "ammo" &&
           cl.stats[STAT_AMMO] <= 0
         ) {
-          why = "out of ammo (it has to be shot)";
+          why = ends("out_of_ammo", "out of ammo (it has to be shot)");
           break;
         }
         agentHoldButton("attack", shooting);
@@ -578,7 +787,7 @@ async function agentGotoNow(
       const dx = wx - gotoMe[0], dy = wy - gotoMe[1], dz = wz - gotoMe[2];
       const flat = Math.hypot(dx, dy);
       if (flat > 1 && shooting === false) {
-        cl.viewangles[YAW] = agentAngleMod(Math.atan2(dy, dx) * 180 / Math.PI);
+        cl.viewangles[YAW] = agentSteerYaw(Math.atan2(dy, dx) * 180 / Math.PI);
       }
       // In water, swim at it (Quake pitch is positive looking down);
       // on land, look level
@@ -599,6 +808,15 @@ async function agentGotoNow(
         heldButtons.has("jump") === false
       ) jump = true;
       agentHoldButton("jump", jump && shooting === false);
+      // Walking where the yaw says: not swimming, carried or standing
+      const steered = riding === false && shooting === false && flat > 1 &&
+        cl.inwater === false && cl.onground &&
+        (flags & (NAV_LINK_PLAT | NAV_LINK_MOVER)) === 0;
+      const fromX = gotoMe[0], fromY = gotoMe[1];
+      const before = agentEdict(1); // the server's, as agentPlayerOrigin's
+      const vx = before === null ? 0 : before.v.velocity[0] / 72;
+      const vy = before === null ? 0 : before.v.velocity[1] / 72;
+      const yaw = cl.viewangles[YAW];
 
       await agentTic();
       tics++;
@@ -606,35 +824,38 @@ async function agentGotoNow(
       // Interrupts, before the path is touched again
       if (agentLoading() || agentMapName() !== map) {
         if (agentLoading()) await agentSettle();
-        why = "level changed";
+        why = ends("level_changed");
         break;
       }
 
       const hp = cl.stats[STAT_HEALTH];
       if (hp <= 0) {
-        why = "died";
+        why = ends("died");
         break;
       }
       if (cl.intermission !== 0) {
-        why = "level done (intermission)";
+        why = ends("level_done", "level done (intermission)");
         break;
       }
       // Before the interrupts: what fired it counts even if it also hurt
       if (using && agentUseFired()) {
-        why = "fired";
+        why = ends("fired");
         break;
       }
       const hit = cl.faceanimtime !== face;
       face = cl.faceanimtime;
       if (stop_on_damage && hit && hp < health) {
-        why = "took damage (" + (hp - health) + " hp), stopped";
+        why = ends(
+          "took_damage",
+          "took damage (" + (hp - health) + " hp), stopped",
+        );
         break;
       }
       health = hp;
       if (stop_on_enemy) {
         const foe = agentEnemyScan(false, targetNum, truth);
         if (foe !== 0) {
-          why = agentEnemyReason(foe, truth);
+          why = ends("new_enemy", agentEnemyReason(foe, truth));
           break;
         }
       }
@@ -643,7 +864,10 @@ async function agentGotoNow(
       if (gotoAvoid.length > 0) agentGotoAvoidUpdate(); // a door opening while we walk counts
       if (targetNum > 0) {
         if (agentGotoTargetGone(targetNum, hadModel)) {
-          why = "arrived (#" + targetNum + " is gone: picked up or killed)";
+          why = ends(
+            "arrived",
+            "arrived (#" + targetNum + " is gone: picked up or killed)",
+          );
           break;
         }
         agentGotoEntityPos(targetNum);
@@ -658,9 +882,37 @@ async function agentGotoNow(
           planned.set(gotoGoal);
           gotoFrom.set(gotoMe);
           if (agentGotoPlan() === false) {
-            why = "no path to where #" + targetNum + " went";
+            why = ends(
+              "no_path",
+              "no path to where #" + targetNum + " went",
+            );
             break;
           }
+        }
+      }
+
+      if (steered) {
+        const mx = gotoMe[0] - fromX, my = gotoMe[1] - fromY;
+        const after = agentEdict(1);
+        if (before !== null && after !== null && cl.onground) {
+          agentSteerLearn(
+            yaw,
+            vx,
+            vy,
+            after.v.velocity[0] / 72,
+            after.v.velocity[1] / 72,
+            // SV_AirMove's wish speed; a rotating remap keeps its length
+            Math.min(
+              Math.hypot(cl.cmd.forwardmove, cl.cmd.sidemove),
+              sv_maxspeed.value,
+            ) / 72,
+            sv_friction.value,
+            sv_accelerate.value,
+          );
+        }
+        if (agentSteerJudge(dx / flat, dy / flat, mx, my)) {
+          why = ends("remapped_movement", GOTO_REMAP_WHY);
+          break;
         }
       }
 
@@ -668,12 +920,12 @@ async function agentGotoNow(
         if (shooting) continue; // standing still on purpose: not stuck
         if (agentGotoArrived()) {
           if (++touchTics < USE_PUSH_TICS) continue;
-          why = "didn't fire" + agentUseWhyNot();
+          why = ends("not_fired", "didn't fire" + agentUseWhyNot());
           break;
         }
         if (plannedOk === false) continue;
       } else if (agentGotoArrived()) {
-        why = "arrived";
+        why = ends("arrived");
         break;
       }
 
@@ -683,7 +935,7 @@ async function agentGotoNow(
         (flags & NAV_LINK_MOVER) !== 0 && (flags & NAV_LINK_PLAT) === 0 &&
         wz - gotoMe[2] > 48
       ) {
-        why = agentGotoBlocked(gotoK);
+        why = ends("blocked", agentGotoBlocked(gotoK));
         break;
       }
 
@@ -715,13 +967,18 @@ async function agentGotoNow(
         if (stuck === 1) {
           jumpTic = tics; // hop: a lip or a step the walk caught on
         } else if (stuck === 2 && ++replans <= 3) {
+          agentSteerRelearn();
           gotoFrom.set(gotoMe);
           if (agentGotoPlan() === false) {
-            why = "no path from here (try another target)";
+            why = ends("no_path", GOTO_NO_PATH);
             break;
           }
         } else {
-          why = agentGotoBlocked(Math.min(gotoK, gotoCount - 1));
+          why = ends(
+            "blocked",
+            agentGotoBlocked(Math.min(gotoK, gotoCount - 1)),
+          );
+          gotStuck = true;
           break;
         }
       }
@@ -730,6 +987,10 @@ async function agentGotoNow(
     agentReleaseButtons();
   }
 
+  // Remapped keys often end against a wall before they are off for long
+  if ((gotStuck || why.ended === "timeout") && agentSteerFailed()) {
+    why = ends("remapped_movement", GOTO_REMAP_WHY);
+  }
   return finish(why, tics);
 }
 
@@ -892,11 +1153,9 @@ export function agentUse(
   return agentSerial(() => agentUseNow(target, opts));
 }
 async function agentUseNow(target: number | null, opts: AgentGotoOpts) {
-  if (agentStore.mode !== "lockstep") {
-    throw new Error('use needs lockstep mode: attach("lockstep") first');
-  }
+  agentRequireLockstep("use");
   if (agentLoading()) await agentSettle();
-  if (agentReady() === false) throw new Error("use: no game running");
+  if (agentReady() === false) throw new Error("use" + AGENT_NO_GAME);
   if (agentServerActive() === false) {
     throw new Error("use: needs this game's own server (goto, then step)");
   }
@@ -911,15 +1170,16 @@ async function agentUseNow(target: number | null, opts: AgentGotoOpts) {
   const ed = Number.isInteger(num) && num > 0 ? agentUseEdict(num) : null;
   if (ed === null) throw new Error("use: #" + num + " is not a button or door");
 
-  const done = (why: string) =>
-    "use #" + num + " " + agentUseKind(ed) + ": " + why + " (0 tics)\n" +
-    agentObserve(opts);
-  if (agentUsePressed(ed)) return done("already pressed");
-  if (agentUseMoving(ed)) return done("already moving");
+  const done = (why: Ending) =>
+    agentFinish("use", "#" + num, why, 0, opts, agentUseKind(ed));
+  if (agentUsePressed(ed)) return done(ends("already_pressed"));
+  if (agentUseMoving(ed)) return done(ends("already_moving"));
   // A door only a button or trigger opens: walking into it does nothing
   const rec = agentUseRecord(num);
   if (rec !== null && rec.opens === "trigger" && ed.v.takedamage === 0) {
-    return done("doesn't open by touch" + agentOpensText(rec));
+    return done(
+      ends("needs_trigger", "doesn't open by touch" + agentOpensText(rec)),
+    );
   }
 
   useNum = num;
@@ -948,46 +1208,6 @@ function agentIsMonsterModel(ent: Entity): boolean {
     enemyModel.set(name, is);
   }
   return is;
-}
-
-// Whether the segment from a to b crosses the box of a brush entity in the
-// latest update (a closed door, a lift, a func_wall). agentLineOfSight traces
-// only the world. With a local server, brush entities that aren't solid
-// (func_illusionary) don't block. A box holding either end doesn't block, so
-// a player standing inside a door's or lift's box sees through it.
-function agentBrushBlocks(a: Vec3Read, b: Vec3Read, truth: boolean): boolean {
-  for (let i = 1; i < cl.numEntities; i++) {
-    const ent = clEntities[i];
-    if (ent === undefined || ent === null || ent.model === null) continue;
-    if (ent.msgtime !== cl.mtime[0]) continue;
-    const m = ent.model;
-    if (m.name.charCodeAt(0) !== 42) continue; // '*': brush model
-    if (truth) {
-      const ed = agentEdict(i);
-      if (ed !== null && ed.v.solid !== SOLID_BSP) continue;
-    }
-    let t0 = 0, t1 = 1, insideA = true, insideB = true;
-    for (let k = 0; k < 3 && t0 <= t1; k++) {
-      const lo = ent.origin[k] + m.mins[k], hi = ent.origin[k] + m.maxs[k];
-      if (a[k] < lo || a[k] > hi) insideA = false;
-      if (b[k] < lo || b[k] > hi) insideB = false;
-      const d = b[k] - a[k];
-      if (Math.abs(d) < 1e-6) {
-        if (a[k] < lo || a[k] > hi) t1 = -1; // parallel and outside the slab
-        continue;
-      }
-      let n = (lo - a[k]) / d, f = (hi - a[k]) / d;
-      if (n > f) {
-        const s = n;
-        n = f;
-        f = s;
-      }
-      if (n > t0) t0 = n;
-      if (f < t1) t1 = f;
-    }
-    if (t0 <= t1 && insideA === false && insideB === false) return true;
-  }
-  return false;
 }
 
 /**
@@ -1114,7 +1334,7 @@ export function agentTurnTo(
   target: number | { yaw: number },
   opts: AgentObserveOpts = {},
 ): string {
-  if (agentReady() === false) throw new Error("turn_to: no game running");
+  if (agentReady() === false) throw new Error("turn_to" + AGENT_NO_GAME);
   let label;
   if (typeof target === "number" && Number.isInteger(target) && target > 0) {
     if (agentAimPoint(target) === false) {
@@ -1132,9 +1352,10 @@ export function agentTurnTo(
   } else {
     throw new Error("turn_to: target must be an entity id (#N) or { yaw }");
   }
-  return "turn_to " + label + ": yaw " +
-    Math.round(cl.viewangles[YAW]) + " pitch " +
-    Math.round(cl.viewangles[PITCH]) + "\n" + agentObserve(opts);
+  const reason = "yaw " + Math.round(cl.viewangles[YAW]) + " pitch " +
+    Math.round(cl.viewangles[PITCH]);
+  agentReportOutcome("turn_to", label, ends("facing", reason), 0, opts);
+  return "turn_to " + label + ": " + reason + "\n" + agentObserve(opts);
 }
 
 /**
@@ -1154,11 +1375,9 @@ export function agentAttack(
   return agentSerial(() => agentAttackNow(target, opts));
 }
 async function agentAttackNow(target: number, opts: AgentAttackOpts) {
-  if (agentStore.mode !== "lockstep") {
-    throw new Error('attack needs lockstep mode: attach("lockstep") first');
-  }
+  agentRequireLockstep("attack");
   if (agentLoading()) await agentSettle();
-  if (agentReady() === false) throw new Error("attack: no game running");
+  if (agentReady() === false) throw new Error("attack" + AGENT_NO_GAME);
   if (Number.isInteger(target) === false || target <= 0) {
     throw new Error("attack: target must be an entity id (#N)");
   }
@@ -1177,11 +1396,10 @@ async function agentAttackNow(target: number, opts: AgentAttackOpts) {
   const stop_on_enemy = opts.stop_on_enemy !== false;
   const truth = opts.truth !== false;
   if (stop_on_enemy) agentEnemyScan(true, target, truth);
-  const finish = (why: string, tics: number) =>
-    "attack #" + target + ": " + why + " (" + tics + " tics)\n" +
-    agentObserve(opts);
+  const finish = (why: Ending, tics: number) =>
+    agentFinish("attack", "#" + target, why, tics, opts);
 
-  let why = "timeout";
+  let why = ends("timeout");
   let tics = 0;
   let unseen = 0;
 
@@ -1194,7 +1412,7 @@ async function agentAttackNow(target: number, opts: AgentAttackOpts) {
           ed === null || ed.v.model === "" ||
           ((ed.v.flags & FL_MONSTER) !== 0 && ed.v.health <= 0)
         ) {
-          why = "killed";
+          why = ends("killed");
           break;
         }
       }
@@ -1202,7 +1420,7 @@ async function agentAttackNow(target: number, opts: AgentAttackOpts) {
       if (stop_on_enemy && tics > 0) {
         const foe = agentEnemyScan(false, target, truth);
         if (foe !== 0) {
-          why = agentEnemyReason(foe, truth);
+          why = ends("new_enemy", agentEnemyReason(foe, truth));
           break;
         }
       }
@@ -1212,7 +1430,7 @@ async function agentAttackNow(target: number, opts: AgentAttackOpts) {
         ent.msgtime !== cl.mtime[0]
       ) {
         if (++unseen > ATTACK_LOST_TICS) {
-          why = "gone (not in view)";
+          why = ends("gone", "gone (not in view)");
           break;
         }
         agentHoldButton("attack", false);
@@ -1222,18 +1440,21 @@ async function agentAttackNow(target: number, opts: AgentAttackOpts) {
         const visible = agentLineOfSight(aimEye, aimAt);
         unseen = visible ? 0 : unseen + 1;
         if (unseen > ATTACK_LOST_TICS) {
-          why = "out of sight";
+          why = ends("out_of_sight");
           break;
         }
 
         if (gameClientState.agent.weaponLimit() === "melee") {
           if (dist > ATTACK_AXE_REACH) {
-            why = "out of reach (axe only: get within " + ATTACK_AXE_REACH +
-              " units)";
+            why = ends(
+              "out_of_reach",
+              "out of reach (axe only: get within " + ATTACK_AXE_REACH +
+                " units)",
+            );
             break;
           }
         } else if (cl.stats[STAT_AMMO] <= 0) {
-          why = "out of ammo";
+          why = ends("out_of_ammo");
           break;
         }
         agentHoldButton("attack", visible);
@@ -1244,15 +1465,15 @@ async function agentAttackNow(target: number, opts: AgentAttackOpts) {
 
       if (agentLoading() || agentMapName() !== map) {
         if (agentLoading()) await agentSettle();
-        why = "level changed";
+        why = ends("level_changed");
         break;
       }
       if (cl.stats[STAT_HEALTH] <= 0) {
-        why = "died";
+        why = ends("died");
         break;
       }
       if (cl.intermission !== 0) {
-        why = "level done (intermission)";
+        why = ends("level_done", "level done (intermission)");
         break;
       }
     }
@@ -1277,14 +1498,33 @@ export function agentStartsLoad(text: string): boolean {
 export function agentCommand(text: unknown): Promise<string> {
   return agentSerial(() => agentCommandNow(text));
 }
-async function agentCommandNow(input: unknown) {
+async function agentCommandNow(input: unknown): Promise<string> {
   if (agentStore.mode === "off") agentAttach("realtime");
-  const first = agentStore.eventSeq;
+  const said = agentStore.said = agentEventsSince(agentStore.eventRead);
+  try {
+    return await agentCommandRun(input, said);
+  } finally {
+    agentStore.said = null;
+  }
+}
+// lines: the unread events, to which the command's own are added as they come
+async function agentCommandRun(
+  input: unknown,
+  lines: string[],
+): Promise<string> {
   const text = String(input);
+  if (agentStore.mode === "lockstep") agentCheckRemote();
+  localServerOnlyRan.clear();
+  const unsent = cls.message.cursize; // what was queued before this command
   cbufAddText(text + "\n");
   // Run it now in both modes: in realtime, leaving it to the next frame
   // returned before it had run
   cbufExecute();
+  agentNoteOwnRate(unsent);
+  const worker = localServerLink();
+  // lockstep: asked ahead of the tic, which then brings the answer
+  const ran = agentStore.mode === "lockstep" ? worker?.ran() : undefined;
+  let answered = true; // false once a wait for the server gives up
   if (agentReady()) {
     const forwarded = agentForwarding();
     // One frame lets it take effect (an impulse rides on the next move)
@@ -1293,7 +1533,7 @@ async function agentCommandNow(input: unknown) {
       const frame = hostTiming.hostFramecount;
       await agentWaitFor(() => hostTiming.hostFramecount !== frame, 1000);
     }
-    if (forwarded) await agentWaitReply();
+    if (forwarded) answered = await agentWaitReply();
   }
 
   // Map loads fetch files before the server spawns: let those settle
@@ -1312,11 +1552,65 @@ async function agentCommandNow(input: unknown) {
   }
 
   await agentSettle();
-  // Return the unread events too, and mark them read, so the next
+  if (worker !== null && !await agentWaitWorker(ran ?? worker.ran())) {
+    answered = false;
+  }
+  // The unread events are in lines too: mark them read, so the next
   // observation doesn't repeat them
-  const lines = agentEventsSince(Math.min(first, agentStore.eventRead));
   agentStore.eventRead = agentStore.eventSeq;
+  // said to the caller only: the console prints nothing of the agent's
+  if (answered === false) lines.push(AGENT_NO_REPLY);
+  // edict and its kin print nothing without one, which reads as no such edict
+  if (localServer().active === false) {
+    for (const name of localServerOnlyRan) {
+      lines.push(name + ": needs a local server");
+    }
+  }
   return lines.join("\n");
+}
+
+// The connection agentRateAsked's questions went over
+let rateConnection: typeof cls.netcon = null;
+
+// A `rate` with no argument as cls.message carries it, which the server answers
+// with its rate
+const AGENT_ASKS_RATE = new RegExp(
+  String.fromCharCode(clc_stringcmd) + '"?rate"?\\s*\\0',
+  "gi",
+);
+const _latin1 = new TextDecoder("latin1");
+
+// The command's own `rate` (cmd rate) is answered ahead of cmd's question,
+// maybe before cmd gets to ask that: note it as soon as it is queued
+function agentNoteOwnRate(from: number) {
+  // the questions of an earlier connection get no answer
+  if (cls.netcon !== rateConnection) agentRateAsked.length = 0;
+  rateConnection = cls.netcon;
+  if (localServer().active || agentReady() === false) return;
+  const queued = _latin1.decode(
+    cls.message.data.subarray(from, cls.message.cursize),
+  );
+  const own = queued.match(AGENT_ASKS_RATE)?.length ?? 0;
+  for (let i = 0; i < own; i++) agentRateAsked.push(false);
+}
+
+const AGENT_NO_REPLY =
+  "agent: no answer from the server yet; its reply may come with the next call";
+
+// A server in its Worker runs what the page posted (edict) on a later frame
+// of its own, and its prints are messages that arrive after that. Lockstep
+// runs tics only if none has run it yet (no map, a room's own clock). False
+// if the Worker never got to it.
+async function agentWaitWorker(ran: Promise<void>): Promise<boolean> {
+  let done = false;
+  ran.then(() => done = true);
+  await null; // so that an answer already in counts: no tic for it
+  if (!await agentWaitFor(() => done)) return false;
+  if (agentStore.mode === "lockstep") return true;
+  // the client reads the server's messages (god's reply) in a later frame
+  const frame = hostTiming.hostFramecount;
+  await agentWaitFor(() => hostTiming.hostFramecount !== frame, 1000);
+  return true;
 }
 
 // True while console text forwarded to the server (god, give, kill) is
@@ -1332,41 +1626,75 @@ function agentForwarding() {
 // queued messages only up to an unreliable one, as in C), so a local server
 // replies in the frame after the one that sends it; the client reads the
 // reply at the end of that frame. The server runs a move as it reads it
-// (player.ts svRunCmd), so the player's QuakeC (PlayerPostThink's weapon
-// switch, say) sees the command with the next move: one more frame. A remote
-// server replies after its ack: allow two more frames, and that one. Lockstep
-// runs the frames; realtime waits for them.
-async function agentWaitReply() {
-  await agentWaitFor(() => agentForwarding() === false, 1000);
+// (client_move.ts svRunCmd), so the player's QuakeC (PlayerPostThink's weapon
+// switch, say) sees the command with the next move: one more frame. A server
+// the agent has no link to gets two more, for its ack. Lockstep runs the
+// frames; realtime waits for them. False if the server never answered.
+async function agentWaitReply(): Promise<boolean> {
+  if (!await agentWaitFor(() => agentForwarding() === false)) return false;
+  if (!localServer().active) return await agentWaitRemote();
   const frames = agentServerActive() ? 1 : 3;
   const frame = hostTiming.hostFramecount;
   await agentWaitFor(
     () => hostTiming.hostFramecount - frame >= frames,
     1000,
   );
+  return true;
+}
+
+// A remote server is any time away, and over WebRTC moves and their
+// acknowledgements (svc_moveack) go unordered, so they can pass a command or
+// its print. So send `rate` after the command on the reliable channel: the
+// server answers there, behind the command's print. Its `Current rate is N`
+// shows in the player's console, and a mod's SV_ParseClientCommand can swallow
+// it. Then wait for the server to acknowledge a move sent after that, so that
+// the game state has the command's effect too.
+async function agentWaitRemote(): Promise<boolean> {
+  if (agentReady() === false) return true;
+  agentRateAsked.push(true);
+  msgWriteByte(cls.message, clc_stringcmd);
+  msgWriteString(cls.message, "rate");
+  const sent = clGetOutgoingSequence();
+  // a new level or connection starts the moves again
+  const gone = () => clGetOutgoingSequence() < sent || agentReady() === false;
+  // Answers come in order, so those a call gave up on come first: they stay
+  // asked until they are in, or a new level or connection drops them
+  const replied = await agentWaitFor(() =>
+    gone() || agentRateAsked.length === 0
+  );
+  if (replied === false) return false;
+  const mark = clGetOutgoingSequence(); // the next move to be sent
+  return await agentWaitFor(() => gone() || clGetIncomingSequence() >= mark);
 }
 
 /**
  * Starts a single-player map at a skill (0 easy to 3 nightmare). hostMapF
  * closes the console and menu, as in C. With listen (?listen beside ?map=)
  * the game keeps the maxplayers, deathmatch and coop it has, as
- * `-listen <n> +map` does.
+ * `-listen <n> +map` does. observe is the options of the observation it
+ * returns (agentObserve's).
  */
 export function agentNewGame(
   map = "start",
   skill = 1,
   listen = false,
+  observe: AgentObserveOpts & { format?: "text" } = {},
 ): Promise<string> {
-  return agentSerial(() => agentNewGameNow(map, skill, listen));
+  return agentSerial(() => agentNewGameNow(map, skill, listen, observe));
 }
-async function agentNewGameNow(map: string, skill: number, listen: boolean) {
+async function agentNewGameNow(
+  map: string,
+  skill: number,
+  listen: boolean,
+  observe: AgentObserveOpts & { format?: "text" },
+) {
   if (/^[A-Za-z0-9_]+$/.test(map) === false) throw new Error("bad map name");
   skill = Math.max(0, Math.min(3, Math.floor(Number(skill) || 0)));
   if (agentStore.mode === "off") agentAttach("realtime");
   // A missing map leaves the running game alone (and fails at once, not
   // after the load timeout)
   if (await comEnsureFile("maps/" + map + ".bsp") !== true) {
-    return 'no map "' + map + '"\n' + agentObserve();
+    return 'no map "' + map + '"\n' + agentObserve(observe);
   }
   agentReleaseButtons(); // a held step's buttons don't carry into the new game
   const first = Math.min(agentStore.eventSeq, agentStore.eventRead);
@@ -1379,8 +1707,12 @@ async function agentNewGameNow(map: string, skill: number, listen: boolean) {
     agentReady() && agentMapName() === map.toLowerCase()
   );
   agentStore.eventRead = first; // the load's events (level, intro text) come with the observation
-  if (ok === false) return "failed to load " + map + "\n" + agentObserve();
-  return agentObserve();
+  if (ok === false) {
+    const why = "failed to load " + map;
+    agentReportOutcome("start", map, ends("load_failed", why), 0, observe);
+    return why + "\n" + agentObserve(observe);
+  }
+  return agentObserve(observe);
 }
 
 /**

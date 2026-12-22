@@ -10,12 +10,13 @@ import {
   assertJson,
   assertThrows,
 } from "../../tests/support/assert.ts";
-import { dev_backend } from "../dev/session.ts";
+import { dev_backend } from "../../apps/headless/mcp/sessions.ts";
 import {
   Dev_BrowserOptions,
   Dev_CheckMounted,
   Dev_ContentFiles,
   Dev_LoopbackOrigin,
+  Dev_OffLoopback,
   Dev_RequirePaks,
   Dev_ShotPath,
 } from "../dev/browser_backend.js";
@@ -125,6 +126,96 @@ Deno.test("dev browser: a relative shot stays in tools/dev/out/", () => {
   assertThrows(() => Dev_ShotPath("door.jpg"), /\.png/, "not a png");
 });
 
+Deno.test("dev browser: what leaves this machine", () => {
+  for (
+    const url of [
+      "http://example.com/",
+      "https://lobby.example.org/rooms",
+      "ws://192.168.1.2:8137/",
+      "wss://[2001:db8::1]/",
+      "http://127.0.0.2/",
+      "http://localhost.example.com/",
+    ]
+  ) {
+    assert(Dev_OffLoopback(url) === true, url + " is off this machine");
+  }
+  for (
+    const url of [
+      "http://127.0.0.1:5173/src/main.ts",
+      "ws://localhost:5173/",
+      "https://[::1]:8000/",
+      "data:text/plain,a",
+      "blob:http://127.0.0.1:5173/0",
+    ]
+  ) {
+    assert(Dev_OffLoopback(url) === false, url + " stays here");
+  }
+});
+
+// A page and its Worker reach a host that resolves here, until the block is
+// on: then only loopback. In its own process, as Chromium needs -A; CI has no
+// Chromium, so there it is skipped.
+Deno.test("dev browser: a session's page can't reach a host off this machine", async () => {
+  const out = await new Deno.Command("deno", {
+    args: [
+      "run",
+      "-A",
+      fileURLToPath(
+        new URL("fixtures/loopback_block_probe.js", import.meta.url),
+      ),
+    ],
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  const decoder = new TextDecoder();
+  assert(out.success, decoder.decode(out.stderr));
+  const result = JSON.parse(decoder.decode(out.stdout));
+  if (result.skip !== undefined) {
+    console.log("skipped: " + result.skip);
+    return;
+  }
+  const reached = { fetched: "reached", socket: "reached" };
+  const both = { page: reached, worker: reached };
+  assertJson(result.open, { outside: both, loopback: both }, "without it");
+  assertJson(result.blocked.loopback, both, "loopback, with it");
+  for (const where of ["page", "worker"]) {
+    const { fetched, socket } = result.blocked.outside[where];
+    assert(fetched !== "reached", where + "'s fetch got out");
+    assert(socket !== "reached", where + "'s WebSocket got out");
+  }
+});
+
+// The probe opens a browser session and ends it once Vite runs: by the
+// open's signal (a cancelled MCP open, which kills the child) and by SIGKILL
+// to the child (a crash). Neither may leave Vite, Chromium or its folder.
+Deno.test("dev browser: a session ended in open leaves no process or folder", async () => {
+  for (const mode of ["abort", "kill"]) {
+    const out = await new Deno.Command("deno", {
+      args: [
+        "run",
+        "-A",
+        fileURLToPath(
+          new URL("fixtures/browser_end_probe.js", import.meta.url),
+        ),
+        mode,
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const decoder = new TextDecoder();
+    assert(out.success, decoder.decode(out.stderr));
+    const result = JSON.parse(decoder.decode(out.stdout));
+    if (result.skip !== undefined) {
+      console.log("skipped: " + result.skip);
+      return;
+    }
+    assert(result.left !== null, mode + ": Vite never ran: " + result.open);
+    assert(result.open.startsWith("failed"), mode + ": " + result.open);
+    assertJson(result.left, [], mode + ": processes left");
+    assert(result.folder === false, mode + ": its folder is left");
+  }
+});
+
 Deno.test("dev-run: flags are open's defaults", () => {
   const parsed = dev_args([
     "--backend",
@@ -205,7 +296,7 @@ async function startsServer(ref, timeout) {
   const dir = await Deno.makeTempDir({ prefix: "icaro-dev-browser-" });
   try {
     const { command, args } = dev_backend("browser", dir, root);
-    assert(command === Deno.execPath(), command);
+    assert(command === "deno", command);
     assert(args[0] === "run" && args[1] === "-A", args.join(" "));
     assert(
       args[2].replaceAll("\\", "/").endsWith("/tools/dev/browser_backend.js"),

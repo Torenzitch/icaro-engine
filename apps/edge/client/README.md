@@ -107,6 +107,10 @@ Without one, the page keeps Icaro's title, address and share card. With
   "description": "Hold out with your friends, wave after wave.",
   "url": "https://swarm.example/",
   "contact": "mailto:someone@swarm.example",
+  "firstMap": "arena",
+  "players": { "default": 4, "max": 8 },
+  "rooms": { "type": "coop", "hide": ["teamplay", "fraglimit", "timelimit"] },
+  "lobby": "wss://swarm.example/mp/lobby",
   "icon": "icon.png",
   "shareImage": "share.png"
 }
@@ -115,21 +119,39 @@ Without one, the page keeps Icaro's title, address and share card. With
 | Setting | Changes |
 | --- | --- |
 | `id` (required) | nothing; it must be `<game>` |
-| `name` (required) | the title, share card, installed app, loading screen and privacy page |
+| `name` (required) | the title, share card, installed app, launcher, loading screen and privacy page |
 | `shortName` | the installed app's short name; else `name` |
-| `description` (required) | the page's description, share card, installed app and loading screen |
+| `description` (required) | the page's description, share card, installed app, launcher and loading screen |
 | `url` (required) | the canonical address and the share card. `https:`, the folder the page is served from, with no `?` or `#` |
 | `contact` | the privacy page's Contact section (`https:` or `mailto:`); left out, the section goes |
 | `icon` | the page's, app's and loading screen's icon: a PNG, 512 pixels square. Left out, Icaro's mark stays |
 | `shareImage` | the share card's picture, a PNG. Left out, the icon; with neither, no picture |
+| `firstMap` | New Game, the page's first map, the room menu's first level and a dedicated server's map without `-map`: letters, digits and `_`, at most 32. Left out, `start`. The build stops unless the game's paks or Icaro's have `maps/<firstMap>.bsp`; it looks nowhere else |
+| `players` | the room menu's first Max players (`default`) and its limit (`max`), 1 to 16; the menu always offers at least 2. `default` is also a dedicated server's `-maxclients`, unless one is given, and `max` caps the server's count then too, so `{"max": 2}` gives 2 |
+| `rooms` | the room menu's first Game Type (`type`: `coop` or `deathmatch`) and the rows it leaves out (`hide`: `teamplay`, `fraglimit`, `timelimit`), which it sets to 0. `coop` is also a dedicated server's `-coop 1` unless `-coop` is given or `-map` lists several |
+| `lobby` | where the page finds rooms: a `wss:` address ending in `/lobby`, with no user name, `?` or `#`. Left out, `/mp/lobby` on the page's own host |
 
 `icon` and `shareImage` name files beside `icaro.json`, not paths. Icaro's iOS
-launch images are left out, so an installed game has none. The launcher's heading
-and text are still Icaro's, and its engine source and licence links always stay.
+launch images are left out, so an installed game has none. The launcher's engine
+source and licence links always stay.
 
-`source`, `firstMap`, `players`, `rooms`, `lobby` and `touch`
-([the design](../../../docs/design/shipping-a-game.md#the-settings-file)) are
-checked, but nothing reads them yet, and the build says so. A setting that isn't
+The build writes `name` and `lobby` into `<meta name="icaro-name">` and
+`<meta name="icaro-lobby">` (without its `/lobby`, as `?server=` takes it), which the engine reads from the page only, never
+from a pak (`src/platform/page_settings.ts`). The player isn't asked about the
+`lobby`; a `?server=` link that names another still is. The lobby is the maker's
+to run: Icaro's deployed lobby refuses other sites' pages, through its
+`LOBBY_ORIGINS` ([wrangler.jsonc](../../lobby/worker/wrangler.jsonc)).
+
+The build also adds the file itself to the game's last pak, in place of any
+`icaro.json` there, and the engine reads `firstMap`, `players` and `rooms`
+from it (`src/platform/game_settings.ts`), so a room server run on the built
+paks reads it too. Where no pak holds it, the room server reads a loose `icaro.json`
+in the game's folder. A bad value there is ignored.
+
+The engine also reads `touch`, the game's own touch buttons
+([mobile](../../../docs/wiki/mobile.md#a-games-buttons)). `source`
+([the design](../../../docs/design/shipping-a-game.md#the-settings-file)) is
+checked, but nothing reads it yet, and the build says so. A setting that isn't
 listed, a missing required one or a bad value stops the build.
 
 The privacy page's other words stay, with the game's name for Icaro's. They
@@ -225,7 +247,7 @@ data live in the player's browser storage.
 
 LibreQuake's release zips are too big for static assets (25 MiB a file) and
 aren't deployed here: `../librequake/` serves `/static/librequake/v0.09-beta/`
-from R2 on a route in front of this Worker (see `docs/librequake-content.md`,
+from R2 on a route in front of this Worker (see `docs/wiki/games.md#librequake`,
 Hosting). Until it is deployed the intro page's download button reports the
 download isn't available, and only a player's own Quake files (Options, Game
 data) can be played.
@@ -281,7 +303,7 @@ preview in `.claude/launch.json`), while the client still shipped id's shareware
 pak: E1M1 loaded and rendered, the service worker registered and cached, and the
 Turnstile widget rendered, with no policy violations. It hasn't been repeated
 with LibreQuake, whose download was checked separately
-(`docs/librequake-content.md`). `connect-src` refuses `ws://` lobbies, so this
+(`docs/wiki/games.md#librequake`). `connect-src` refuses `ws://` lobbies, so this
 page (deployed or under `wrangler dev`) can't reach a local lobby, neither the
 `ws://127.0.0.1:4433` that a `localhost` page uses nor one `?server=` names. Use
 `deno task serve` for local multiplayer work.

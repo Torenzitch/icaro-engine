@@ -20,6 +20,11 @@ nothing.
 
 - `src/platform/`: `sys.ts`, `ports/`, `browser/` (`video.ts`, `web_input.ts` and
   touch) and `deno/`.
+- The page's address (`sysPageParam`, `sysPageURL`, `sysPageReplaceURL`,
+  `sysPageOpenURL`) goes through hooks in `sys.ts` that only a page fills
+  (`browser/page.ts`, installed by `apps/web/src/main.ts`); on a server or a
+  headless run they find no query and do nothing. `src/net` and the rest of core
+  use them and touch no `location` or `history`.
 - `src/fs/`: the search path, paks and game directories.
 - `src/console/loc.ts` (translated text) and `src/sim/mathlib.ts`.
 - `src/games/quake/default_cfg.ts`: the built-in `default.cfg`.
@@ -50,9 +55,23 @@ gets paths from `src/platform/deno/game_data.ts` and needs
 LibreQuake, which the tests use.
 
 In a browser, the same folders are at `/static/<game>/`. The development server
-reads them from the data folder and builds Icaro's paks in memory. A game
-directory must have a `pak0.pak`, a `progs.dat`, or an `icaro-files.json`, the list
-of its loose files that Icaro's servers and `deno task client-build` write.
+reads them from the data folder, then `apps/web/static/`, and builds Icaro's
+paks in memory. A game directory must have a `pak0.pak`, a `progs.dat`, or an
+`icaro-files.json`, the list of its files that Icaro's servers and `deno task
+client-build` write. A listing with `"allPaks": true`, as the development
+server's has, names every pak too, so no other `pakN.pak` is asked for (Icaro's
+base pak always is). A pak that is a link clears it.
+Without a listing, a file is looked for by name, and a reply that is empty, typed
+`text/html`, or starts with `<` is the host's fallback page, not the file. Files a
+listing, the disk or the player's storage names are not checked this way.
+A listed game directory is asked for no music it doesn't name (stored tracks
+play all the same), so music added by hand beside a built client goes in its
+listing. The development server's lists no links, so a linked track or
+`music/` folder isn't played.
+
+`src/fs/byte_source.ts` is the one place that tells the player's storage, the disk and
+HTTP apart: reads, the top-level names of a disk folder, and stat. `virtual_fs.ts`
+keeps the rules (listing, probes, search order).
 
 ## Features
 
@@ -97,6 +116,10 @@ of its loose files that Icaro's servers and `deno task client-build` write.
 - File names in paks ignore case; in id's and QuakeSpasm's they don't.
 - A pak entry that points outside its pak is skipped with a warning, and the rest
   still load.
+- A `pak0.pak` that the server answers with an error other than 404 (403, 5xx) is a
+  fatal error saying so; in C a pak that won't open is skipped. A pak that is
+  itself wrong (not a pak, a bad directory, too many files) is fatal as in C,
+  whatever its number and whether it is read whole or lazily.
 - `vid_vsync` is 1; QuakeSpasm and Ironwail use 0.
 - The number pad has QuakeSpasm's `KP_*` keys. While one is unbound, and always
   outside the game, it sends the key WinQuake gave it (the arrows, Enter, Ins,

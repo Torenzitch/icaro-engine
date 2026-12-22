@@ -4,9 +4,9 @@
 import { OFS_RETURN } from "../vm/opcodes.ts";
 import { sv, svs } from "./state.ts";
 import { prExtfields } from "../vm/edict.ts";
-import { type Edict, prEdictNum, prEdictToProg } from "../vm/progs.ts";
+import { type Edict, prEdictNum, prEdictToProg } from "../vm/edict_mem.ts";
+import { prGlobalStruct, qcvm } from "../vm/progs.ts";
 import { prExecuteProgram } from "../vm/exec.ts";
-import { prGlobalStruct, qcvm } from "../vm/progs_state.ts";
 
 /**
  * Not in C. PR_GetString( ofs ) === '' without building the string: the

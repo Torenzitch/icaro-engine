@@ -50,6 +50,7 @@ import {
   cl_nopred,
   clGetPredictedPlayer,
   clGetValidSequence,
+  clPortalRoll,
   clServerInStep,
   clSimangles,
   clSimorg,
@@ -60,9 +61,7 @@ import { PF_NOCLIP } from "../../net/protocol/protocol_defs.ts";
 import { isXRActive } from "../../platform/vid_state.ts";
 import { clFrame, vBlend } from "../frame.ts";
 import { clState } from "../client_state.ts";
-
-// Lazy-loaded chaseUpdate (avoids circular dependency: web_input.ts → view.ts → chase.ts → client.ts)
-let _chaseUpdate: (() => void) | null = null;
+import { chaseUpdate } from "./chase.ts";
 
 // The view is allowed to move slightly from it's true position for bobbing,
 // but if it exceeds 8 pixels linear distance (spherical, not box), the list of
@@ -825,6 +824,8 @@ function vCalcViewRoll(): void {
       vCalcRoll(clSimangles, clSimvel) :
       vCalcRoll(clEntities[cl.viewentity].angles, cl.velocity);
     rRefdef.viewangles[ROLL] += side;
+    // a portal crossing's roll, easing back to level (prediction.ts)
+    rRefdef.viewangles[ROLL] += clPortalRoll(hostTiming.hostFrametime);
   }
 
   if (vDmgTime > 0) {
@@ -1000,7 +1001,9 @@ export function vCalcRefdef(): void {
     view.lerpflags &= ~LERP_FINISH;
   }
 
-  view.model = cl.modelPrecache[cl.stats[STAT_WEAPON]];
+  // Deliberate deviation: a stat is the server's to set (svc_updatestat), and
+  // one past the precache list is no model here, where C reads past the end
+  view.model = cl.modelPrecache[cl.stats[STAT_WEAPON]] ?? null;
   view.frame = cl.stats[STAT_WEAPONFRAME];
   view.colormap = 0; // vid.colormap
 
@@ -1035,8 +1038,8 @@ export function vCalcRefdef(): void {
     _oldz = playerorg[2];
   }
 
-  if (cvarVariableValue("chase_active") !== 0 && _chaseUpdate != null) {
-    _chaseUpdate();
+  if (cvarVariableValue("chase_active") !== 0) {
+    chaseUpdate();
   }
 }
 
@@ -1174,9 +1177,4 @@ export function vInit(): void {
   buildGammaTable(1.0); // no gamma yet
   cvarRegisterVariable(v_gamma);
   cvarRegisterVariable(v_contrast);
-
-  // Lazy-load chaseUpdate to avoid circular dependency
-  import("./chase.ts").then((mod) => {
-    _chaseUpdate = mod.chaseUpdate;
-  });
 }

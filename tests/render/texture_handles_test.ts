@@ -5,6 +5,7 @@
 
 import { assertEquals, assertNotEquals } from "@std/assert";
 import * as THREE from "three";
+import { handPack } from "../support/hand_pack.ts";
 
 const handles = await import("../../src/render/texture_handles.ts");
 const { rTexture, rTextureAdd, rTextureDispose, rTextureFullbright } = handles;
@@ -94,13 +95,13 @@ Deno.test("handle 0 is a texture to the alias, brush and sky readers", () => {
 
   // sky_chain.ts: both sky layers
   try {
-    sky.rSetSkyLayers(0, 0);
+    sky.rSetSkyLayers(0, 0, [0, 0, 0]);
     sky.rEnsureSkyMaterials();
     // not the fallback colour, which has no map
     assertEquals(sky.solidSkyMaterial?.map, skin, "solid sky layer");
     assertEquals(sky.alphaSkyMaterial?.map, skin, "alpha sky layer");
   } finally {
-    sky.rSetSkyLayers(-1, -1);
+    sky.rSetSkyLayers(-1, -1, [0, 0, 0]);
     sky.rDisposeSkyMaterials();
   }
 });
@@ -347,11 +348,11 @@ function withBrushMap(
   map.faces[0].lightofs = 0;
   const bytes = writeMap(false, map);
   const name = "maps/__handle0_brush" + (brushSerial++) + ".bsp";
-  comAddPack({
+  comAddPack(handPack({
     files: [{ name, filepos: 0, filelen: bytes.length }],
     data: new Uint8Array(bytes).buffer,
     // deno-lint-ignore no-explicit-any
-  } as any);
+  }) as any);
   const mod = modForName(name, true)!;
   const oldWorldmodel = cl.worldmodel;
   const oldModels = cl.modelPrecache.slice();
@@ -439,9 +440,9 @@ Deno.test("the world's warm-up takes a water texture at handle 0", () => {
   }
 });
 
-Deno.test("the world's warm-up takes both sky layers of a map with a sky", () => {
+Deno.test("the world's warm-up takes the sky's materials for a map with a sky", () => {
   sky.rDisposeSkyMaterials();
-  sky.rSetSkyLayers(0, 0);
+  sky.rSetSkyLayers(0, 0, [0, 0, 0]);
   try {
     // the models' stand-ins are always there
     const aliasOnly = (meshes: THREE.Mesh[]) =>
@@ -453,11 +454,12 @@ Deno.test("the world's warm-up takes both sky layers of a map with a sky", () =>
     const materials = aliasOnly(
       rWarmupMeshes({ waterTexture: -1, hasSky: true }),
     ).map((mesh) => mesh.material);
-    assertEquals(materials.length, 2);
+    assertEquals(materials.length, 3);
+    assertEquals(materials[2] === sky.rFastSkyMaterial(), true);
     assertEquals(materials[0] === sky.solidSkyMaterial, true);
     assertEquals(materials[1] === sky.alphaSkyMaterial, true);
   } finally {
-    sky.rSetSkyLayers(-1, -1);
+    sky.rSetSkyLayers(-1, -1, [0, 0, 0]);
     sky.rDisposeSkyMaterials();
   }
 });

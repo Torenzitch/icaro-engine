@@ -12,21 +12,20 @@ import {
   type QSocket,
 } from "../../src/net/framing.ts";
 import {
-  netChannelEnsureSequencer,
   type NetChannelSequencer,
   netSecretPending,
-  type PendingPacket,
 } from "../../src/net/channel.ts";
 import { createSessionSlots } from "../../src/platform/session_slots.ts";
 
 /** The part of a driver's connection the accept path reads and writes. */
 export interface ServerConnection {
   address: string;
+  /** The transport is gone: a pending socket of it claims no place. */
+  dead?: boolean;
   /** Game-facing state: false once the connection is dead or closing. */
   connected: boolean;
   sock: QSocket | null;
-  sequencer?: NetChannelSequencer;
-  pendingMessages?: PendingPacket[];
+  sequencer: NetChannelSequencer;
   pendingAcceptTimer: ReturnType<typeof setTimeout> | null;
   oversizedInboundLogged: boolean;
 }
@@ -78,6 +77,16 @@ export interface SessionReservation {
   release(): void;
 }
 
+/** sock's connection (C: void *driverdata), null once it has closed */
+function _connOf<C extends ServerConnection>(sock: QSocket): C | null {
+  return sock.driverdata as C | null;
+}
+
+/** A pending socket whose transport has died claims no place. */
+function _pendingLive(sock: QSocket): boolean {
+  return _connOf(sock)?.dead !== true;
+}
+
 /**
  * One driver's accept state: its socket allocator, the sockets handed out
  * and not yet accepted, and its session limits.
@@ -107,7 +116,16 @@ export class ServerAccept<C extends ServerConnection> {
 
   /** The driver's connection behind sock, or null. */
   conn(sock: QSocket): C | null {
-    return sock.driverdata as C | null;
+    return _connOf<C>(sock);
+  }
+
+  /**
+   * Whether sock's connection is gone (NetDriver.isDead): closed, or its
+   * transport dead, or no longer connected.
+   */
+  isDead(sock: QSocket): boolean {
+    const conn = this.conn(sock);
+    return conn === null || conn.connected === false || conn.dead === true;
   }
 
   /**
@@ -147,7 +165,10 @@ export class ServerAccept<C extends ServerConnection> {
 
   /** A socket from the engine for a new session, or null when full. */
   newSocket(secret: Uint8Array | null = null): QSocket | null {
-    if (this.allocator === null || netSecretPending(this.pending, secret)) {
+    if (
+      this.allocator === null ||
+      netSecretPending(this.pending, secret, _pendingLive)
+    ) {
       return null; // or a second claim on a place already waiting
     }
     return this.allocator(this.pending.length, secret);
@@ -222,7 +243,7 @@ export class ServerAccept<C extends ServerConnection> {
     const conn = this.conn(sock);
     if (conn === null) return -1;
 
-    const seq = netChannelEnsureSequencer(conn);
+    const seq = conn.sequencer;
     if (!conn.connected && seq.pendingCount === 0) return -1;
 
     for (;;) {

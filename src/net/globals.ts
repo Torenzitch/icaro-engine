@@ -10,6 +10,7 @@
 // order and none behind an accessor: netGetMessage, netCheckNewConnections
 // and the drivers read these fields every frame.
 
+import type { Server, ServerStatic } from "../server/state.ts";
 import type { NetSocket } from "./socket.ts";
 
 interface NetState {
@@ -55,6 +56,26 @@ interface NetState {
    * ("listen", -listen, a dedicated server)
    */
   listening: boolean;
+  /**
+   * The local server (server/state.ts), or null in a realm without one (a
+   * page). wireHostPorts sets it; only core reads it, so it is not on netPort.
+   */
+  sv: Server | null;
+  svs: ServerStatic | null;
+  /**
+   * Whether the server holds, or still has connected, the place a hello
+   * secret names (svHoldsPlace); false without a server. A full room asks it
+   * (netNewQSocket).
+   */
+  holdsPlace: (secret: Uint8Array | null) => boolean;
+  /**
+   * Web-only: sends the command being run to the server in a Worker, as
+   * host/local_server.ts's localServerForward does (wireHostPorts sets it);
+   * false, sending nothing, when the server runs in this thread.
+   */
+  forwardToLocalServer: () => boolean;
+  /** Whether the server in a Worker has a game running (false without one) */
+  localServerActive: () => boolean;
 }
 
 /** The network layer (WinQuake net.h / net_main.c globals). */
@@ -71,4 +92,9 @@ export const netState: NetState = {
   hostCacheCount: 0,
   slistInProgress: false,
   listening: false,
+  sv: null,
+  svs: null,
+  holdsPlace: () => false,
+  forwardToLocalServer: () => false,
+  localServerActive: () => false,
 };

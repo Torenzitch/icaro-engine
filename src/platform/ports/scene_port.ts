@@ -74,6 +74,11 @@ export const INSTANCE_DECAL = 16;
 export const INSTANCE_HOLEY = 32;
 /** Alias: a model gl_doubleeyes draws at double size (the eyes). */
 export const INSTANCE_DOUBLESIZE = 64;
+/**
+ * Sprite: a portal's surface, which shows the portal view in the target
+ * `portal` names (frontend/portal_views.ts) where its texels are opaque.
+ */
+export const INSTANCE_PORTAL = 128;
 
 /**
  * The entities a view draws, as parallel columns of MAX_VISEDICTS + 2 rows
@@ -165,6 +170,14 @@ export interface InstanceTable {
   readonly up: Float32Array; // sprite, 3 per row
   /** Sprite: the frame's left, right, up and down edges, unscaled. */
   readonly extents: Float32Array;
+  /** INSTANCE_PORTAL: the portal target its surface shows; -1 for none. */
+  readonly portal: Int8Array;
+  /**
+   * INSTANCE_PORTAL: how far behind its plane the surface reaches, a box
+   * (render/shared/portal_box.ts), while the view's eye is in its hole; 0 for
+   * the flat quad.
+   */
+  readonly portalDepth: Float32Array;
 }
 
 /**
@@ -270,6 +283,11 @@ export interface ViewRecord {
   fullLight: number;
   /** This view's dynamic lights are in the lightmaps' dlight plane. */
   dynamicLightmaps: boolean;
+  /**
+   * r_dlightpixel: the map was built for dynamic lights per pixel, so the
+   * dlight plane holds a mask of lights and the world's shader adds them.
+   */
+  dlightPixel: boolean;
   /** Screen views already drawn this frame. 0 clears colour. */
   viewsdrawn: number;
   /** A 2D target page id (VF_RT_DESTCOLOUR0), or -1 for the screen. */
@@ -285,6 +303,19 @@ export interface ViewRecord {
    * 1): its normal and dist. Left from the last one when it saw none.
    */
   readonly mirrorPlane: Float32Array; // 4
+  /**
+   * A "portal" pass: the target it draws into (frontend/portal_views.ts),
+   * else -1. Set by the passes, as the camera behind the portal in origin and
+   * angles.
+   */
+  portalTarget: number;
+  /**
+   * A "portal" pass: the far portal's plane (normal and dist, the open side
+   * in front), which clips what is behind it.
+   */
+  readonly portalPlane: Float32Array; // 4
+  /** A "portal" pass: its target's size, as a share of the view's. */
+  portalScale: number;
   /** Signed on to a map; written at the end of each frame too. */
   signon: boolean;
   /**
@@ -320,6 +351,17 @@ export interface ViewRecord {
   fogDensity: number; // 0 = off
   readonly fogColor: Float32Array; // 4: r, g, b, 1
   skyfog: number;
+  /** r_fastsky: the sky is one flat colour. */
+  fastSky: boolean;
+  /** r_skyalpha: the cloud layer's opacity. */
+  skyAlpha: number;
+  /** 4: the skybox wind's direction and phase (skySetupFrame), all 0 if still */
+  readonly skyWind: Float32Array;
+  /**
+   * r_oldwater 1's wave, in radians per texel; 0 is r_oldwater 0's warp, per
+   * pixel.
+   */
+  oldWaterWave: number;
 }
 
 /** gl_flashblend's dynamic lights, one entry a light (MAX_DLIGHTS at most). */
@@ -328,6 +370,27 @@ export interface CoronaList {
   readonly radius: Float32Array;
   readonly color: Float32Array; // sRGB, 3 per entry
   count: number;
+}
+
+/**
+ * The dynamic lights the world's shader lights per pixel, packed one after the
+ * other (a `data` entry per light, MAX_DLIGHTS at most), and the clusters of
+ * the view's frustum they reach (shared/dlight_clusters.ts).
+ */
+export interface DlightList {
+  /** The number of lights listed; 0 when none is lit (r_dynamic 0, flashblend). */
+  count: number;
+  /**
+   * 8 floats a light: origin, radius, then colour and minlight. The places
+   * from `count` on have radius 0.
+   */
+  readonly data: Float32Array;
+  /**
+   * 32 * 16 * 32 clusters (x fastest), two words each: bit n of word w is
+   * the light at place w * 32 + n of `data`. Empty until a view's clusters are first built
+   * (r_dlightpixel off never makes it).
+   */
+  clusters: Uint32Array;
 }
 
 /**
@@ -390,6 +453,8 @@ export interface SceneTables {
   readonly styles: Int32Array;
   /** gl_flashblend's, filled by the front-end (render/frontend/coronas.ts). */
   readonly coronas: CoronaList;
+  /** The lit dynamic lights (render/frontend/dynamic_light.ts dlightsFill). */
+  readonly dlights: DlightList;
   /** Core's one list (render/frontend/scene_poly.ts), which the CSQC builtins fill. */
   readonly polys: ScenePolyList;
   /** r_showbboxes' boxes (render/frontend/debug_view.ts); empty while it is off. */
@@ -725,7 +790,11 @@ export interface SceneResources {
    * warm-up after clearWorld. Disposing a layer leaves the sky without it, so
    * a map with no sky needs no call.
    */
-  setSkyLayers(solid: number, alpha: number): void;
+  setSkyLayers(
+    solid: number,
+    alpha: number,
+    flat: readonly [number, number, number],
+  ): void;
   /**
    * The box (createCubeTexture) drawn in place of both sky layers, or -1 for
    * the scrolling sky.
@@ -747,10 +816,10 @@ export interface ViewBuffers {
 }
 
 /**
- * One pass of a view: the skyroom behind its sky, or the view itself
- * (frontend/view_passes.ts).
+ * One pass of a view: the view behind a portal, into a target of its own;
+ * the skyroom behind its sky; or the view itself (frontend/view_passes.ts).
  */
-export type ScenePass = "skyroom" | "view";
+export type ScenePass = "portal" | "skyroom" | "view";
 
 /** Eyes Scene.readHeadPose may give: stereo and quad-view headsets. */
 export const XR_MAX_VIEWS = 4;
@@ -770,7 +839,9 @@ export interface Scene {
   /**
    * Draws the tables now, as one pass. A view's first pass presents the view
    * before it, when there is one this frame, and draws the 2D since under
-   * itself; a "view" pass over a skyroom (view.skyMask) goes on from it.
+   * itself; a "view" pass over a skyroom (view.skyMask) goes on from it. A
+   * "portal" pass draws into its own target (view.portalTarget) before them,
+   * and presents nothing.
    */
   draw(pass: ScenePass): void;
   /**

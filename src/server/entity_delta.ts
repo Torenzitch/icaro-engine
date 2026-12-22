@@ -14,7 +14,6 @@ import { MAX_EDICTS } from "../sim/limits.ts";
 import { EntityState } from "../sim/entity_types.ts";
 import {
   MAX_PACKET_ENTITIES,
-  type PacketEntities,
   PE_ALPHA,
   PE_ANGLE1,
   PE_ANGLE2,
@@ -45,10 +44,28 @@ import {
   svc_deltapacketentities,
   svc_packetentities,
 } from "../net/protocol/protocol_defs.ts";
+import type { PacketEntities } from "../net/protocol/packet_entities.ts";
 import { Client } from "./state.ts";
 import { MOVETYPE_STEP } from "../sim/edict_constants.ts";
-import { type Edict, prEdictNum } from "../vm/progs.ts";
+import { type Edict, prEdictNum } from "../vm/edict_mem.ts";
 import { physentSolid } from "../sim/pmove/physents.ts";
+
+/** The most bytes svWriteDeltaFields writes: every PE_* field */
+export const SV_DELTA_MAX_BYTES = 60;
+
+/**
+ * Writes `state` as a delta from an empty one, without its number: a baseline
+ * (svc_icaro_baseline) or a static (svc_icaro_static).
+ * @see FTEQW engine/server/sv_ents.c SVFTE_EmitBaseline
+ */
+export function svWriteDeltaFromNull(
+  state: EntityState,
+  msg: SizeBufLike,
+): void {
+  svWriteDeltaFields(state, svDeltaBits(_nullState, state), msg);
+}
+
+const _nullState = new EntityState();
 
 /**
  * Writes part of a packetentities message.
@@ -62,6 +79,27 @@ function svWriteDelta(
   msg: SizeBufLike,
   force: boolean,
 ): void {
+  const bits = svDeltaBits(from, to);
+
+  // write the message
+  if (to.number === 0) {
+    sysError("SV_WriteDelta: unset entity number");
+  }
+  if (to.number > PE_ENT_MASK) {
+    sysError("SV_WriteDelta: entity number > " + PE_ENT_MASK);
+  }
+
+  if (bits === 0 && !force) {
+    return; // nothing to send!
+  }
+
+  // the entity number, then the bits (see PE_* in protocol.ts)
+  msgWriteShort(msg, to.number);
+  svWriteDeltaFields(to, bits, msg);
+}
+
+/** The PE_* bits of the fields of `to` that differ from `from` */
+function svDeltaBits(from: EntityState, to: EntityState): number {
   // send an update
   let bits = 0;
 
@@ -146,20 +184,15 @@ function svWriteDelta(
     bits |= PE_MOREBITS;
   }
 
-  // write the message
-  if (to.number === 0) {
-    sysError("SV_WriteDelta: unset entity number");
-  }
-  if (to.number > PE_ENT_MASK) {
-    sysError("SV_WriteDelta: entity number > " + PE_ENT_MASK);
-  }
+  return bits;
+}
 
-  if (bits === 0 && !force) {
-    return; // nothing to send!
-  }
-
-  // the entity number, then the bits (see PE_* in protocol.ts)
-  msgWriteShort(msg, to.number);
+/** The bits, then the fields they name (see PE_* in protocol.ts) */
+function svWriteDeltaFields(
+  to: EntityState,
+  bits: number,
+  msg: SizeBufLike,
+): void {
   msgWriteByte(msg, bits & 0xFF);
   if (bits & PE_MOREBITS) {
     msgWriteByte(msg, (bits >> 8) & 0xFF);
@@ -295,11 +328,12 @@ const MAX_PACKETENTITY_BYTES = 2 + 2 + 2 + 4 + 3 * 4 + 3 + 1 + 6 * 4 + 1 + 1 +
   1 + 1 + 4 * 2;
 
 // Largest svc_playerinfo svWritePlayersToClient can write: svc + num + flags
-// + origin + frame short + msec + usercmd (bits, 3 angle16, 3 moves, buttons,
-// impulse) + velocity + model short + weaponframe short + skin, effects,
-// teleport time, alpha + PF_EXTEND's byte, scale and three shorts
-export const MAX_PLAYERINFO_BYTES = 1 + 1 + 2 + 3 * 4 + 2 + 1 +
-  (1 + 3 * 2 + 3 * 2 + 1 + 1) + 3 * 2 + 2 + 2 + 4 + 1 + 1 + 3 * 2;
+// + PF_EXTEND's and PF_EXTEND2's bytes + origin + frame short + usercmd (bits,
+// 3 angle16, 3 moves, buttons, impulse) + msec + velocity + weaponframe short
+// + effects + model short + skin + alpha + teleport time + scale + three
+// shorts
+export const MAX_PLAYERINFO_BYTES = 1 + 1 + 2 + 2 + 3 * 4 + 2 +
+  (1 + 3 * 2 + 3 * 2 + 1 + 1) + 1 + 3 * 2 + 2 + 1 + 2 + 1 + 1 + 1 + 1 + 3 * 2;
 
 // An empty packetentities: svc_deltapacketentities + sequence + terminator
 export const MIN_PACKETENTITIES_BYTES = 2 + 2;
@@ -311,6 +345,23 @@ const _to = new EntityState();
 // Past the last entity number, for the merges in svEmitPacketEntities
 // (QW uses 9999, below MAX_EDICTS here)
 const PE_NUM_END = MAX_EDICTS;
+
+/**
+ * The age of the snapshot the datagram being built is a delta from: 0 for
+ * none, else 1 to PE_UPDATE_BACKUP - 2. svc_serversequence sends it, and its
+ * players, client data and packet entities all use it; it depends only on
+ * the acknowledgement and the sequence, which don't change while a datagram
+ * is built. QW SV_EmitPacketEntities: the frame to delta from must still be
+ * in the client's backup. clc_delta carries the sequence as one byte, so
+ * compare modulo 256 (as clParsePacketEntities does).
+ */
+export function svSnapshotBaseAge(client: Client): number {
+  if (client.deltaSequence === -1) return 0;
+  const age = ((client.outgoingSequence & 255) - (client.deltaSequence & 255)) &
+    255;
+  // 0: the frame being built; too old: a full update
+  return age === 0 || age >= PE_UPDATE_BACKUP - 1 ? 0 : age;
+}
 
 /**
  * Writes a delta update of a PacketEntities to the message.
@@ -325,21 +376,14 @@ export function svEmitPacketEntities(
   let from: PacketEntities | null;
   let oldmax;
 
-  // QW SV_EmitPacketEntities: the frame to delta from must still be in the
-  // client's backup. clc_delta carries the sequence as one byte, so compare
-  // modulo 256 (as clParsePacketEntities does); too old means a full update.
-  let useDelta = client.deltaSequence !== -1;
-  if (useDelta) {
-    const age =
-      ((client.outgoingSequence & 255) - (client.deltaSequence & 255)) & 255;
-    if (age === 0 || age >= PE_UPDATE_BACKUP - 1) { // 0: the frame being built
-      useDelta = false;
-    }
-  }
+  // the base svc_serversequence named
+  const age = svSnapshotBaseAge(client);
+  const useDelta = age !== 0;
 
   // this is the frame that we are going to delta update from
   if (useDelta) {
-    const fromframe = client.frames[client.deltaSequence & PE_UPDATE_MASK];
+    const fromframe =
+      client.frames[(client.outgoingSequence - age) & PE_UPDATE_MASK];
     from = fromframe.entities;
     oldmax = from.numEntities;
 

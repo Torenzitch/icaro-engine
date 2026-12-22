@@ -14,7 +14,7 @@ import {
   m_yaw,
   sensitivity,
 } from "../client/connection.ts";
-import { csqcMouseEvent } from "../client/csqc/program.ts";
+import { clCSQCIsFull, csqcMouseEvent } from "../client/csqc/program.ts";
 import { csqcInput } from "../client/csqc/input.ts";
 import {
   cl_alwaysrun,
@@ -51,8 +51,9 @@ import {
   keyClearStates,
   keyEvent,
   keyModalActive,
+  keyOfferTouch,
 } from "../console/keys/keys.ts";
-import { keybindings } from "../console/keys/tables.ts";
+import { CSIE_MOUSEABS } from "../platform/key_codes.ts";
 import type { ClientHost } from "../host/client_port.ts";
 import { hostState } from "../host/host_state.ts";
 import { hostTiming } from "../sim/frame_clock.ts";
@@ -68,11 +69,10 @@ import {
   hostAutoSave,
   hostAutosaveVisible,
 } from "../host/commands/save_page.ts";
-import {
-  clientMovevars,
-  clViewFliesOrClimbs,
-} from "../client/predict/prediction.ts";
+import { clViewFliesOrClimbs } from "../client/predict/prediction.ts";
+import { clientMovevars } from "../client/predict/movevars.ts";
 import { scrFovScale } from "../ui/screen/view_size.ts";
+import { comGameSettings } from "../fs/game_settings.ts";
 
 // GameClient.downOnlyDives, asked once a map: it reads the search path
 let diveWorld: object | null = null;
@@ -115,7 +115,7 @@ export function wireInput(menu: InWebMenuPort | null): void {
     keyClearStates,
     keyModalActive,
     getKeyDest: () => keyState.keyDest,
-    getKeybindings: () => keybindings,
+    getKeybindings: () => keyState.keybindings,
     checkParm: comCheckParm,
     cbufAddText,
     cmdAddCommand,
@@ -172,8 +172,14 @@ export function wireInput(menu: InWebMenuPort | null): void {
     hasWeapons: () =>
       gameClientState.client?.hasWeapons(cl.items, cl.stats) ?? true,
     canDescend: touchCanDescend,
+    gameButtons: () => comGameSettings().touch,
     wheelCovers: () => gameClientState.client?.wheelCoversWeapons() ?? false,
     hudBottom: () => conState.conHudTop,
+    // the mouse's position goes only to a full program (csqcMouseEvent)
+    csqcCursor: () => csqcInput.cursor && clCSQCIsFull(),
+    csqcPointer: (device, x, y, width, height) =>
+      csqcMouseEvent(CSIE_MOUSEABS, x, y, width, height, device),
+    csqcPress: keyOfferTouch,
     inAttack,
     inDown,
     inJump,

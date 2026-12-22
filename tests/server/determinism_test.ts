@@ -21,7 +21,8 @@ import {
 } from "../../src/sim/rules_cvars.ts";
 import { cvarRegisterVariable } from "../../src/console/cvar.ts";
 import { memoryInit } from "../../src/console/flush_command.ts";
-import { edFindFunction, prInit } from "../../src/vm/edict.ts";
+import { edFindFunction } from "../../src/vm/edict.ts";
+import { prInit } from "../../src/vm/progs_init.ts";
 import { prExecuteProgram } from "../../src/vm/exec.ts";
 import {
   OFS_PARM0,
@@ -29,7 +30,8 @@ import {
   OFS_PARM2,
   OFS_PARM3,
 } from "../../src/vm/opcodes.ts";
-import { prEdictToProg } from "../../src/vm/progs.ts";
+import { prEdictToProg } from "../../src/vm/edict_mem.ts";
+import { qcvm } from "../../src/vm/progs.ts";
 import { svClearDatagram } from "../../src/server/datagram.ts";
 import { svInit } from "../../src/server/server_init.ts";
 import { svSpawnServer } from "../../src/server/spawn.ts";
@@ -50,7 +52,6 @@ import {
   GD_MAPS,
 } from "../../src/platform/deno/game_data.ts";
 import { TD_Mount } from "../support/test_data.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
 import { hostTiming } from "../../src/sim/frame_clock.ts";
 await import("../support/model_bind.ts");
 await import("../support/server_calls.ts");

@@ -90,8 +90,12 @@ it), and only `apps/` give the engine a renderer.
   tests see.
 - Put a module's state in a typed object whose fields have TypeScript names and
   cite their C name with `@see`. Add a class only when the game needs more than
-  one, not for easier tests. Keep the `*_state.ts` files that import nothing: they
-  stop cycles.
+  one, not for easier tests. Keep the object in its module. It goes in a
+  `*_state.ts` of its own, importing nothing or close to it, only when helpers
+  the module imports also read it (`cmd_state.ts`, read by `cmd.ts`,
+  `cmd_system.ts` and `cmd_cmds.ts`), when modules in several folders write
+  it (`host_state.ts`), or when other folders import it as a header of types and
+  constants (`world_state.ts`).
 - An `export let` is assigned only by its own module; others call a function.
 - Take a constant from the file that stands for its C header: `bspfile.ts`,
   `types.ts`, `protocol_defs.ts`, `src/server/state.ts`,
@@ -121,41 +125,16 @@ For netplay, use a script with `runs: 8` and compare the medians in `stable`
 
 ## Three.js
 
-`three` 0.187.0 comes from npm through the root `deno.json`. `batched_mesh.ts` is
-the only file that touches the private parts of its `BatchedMesh`, which the
-liquids still use: it replaces a method so that neighbouring surfaces are drawn
-in one call. If a new version changes them, `tests/render/batched_mesh_test.ts`
-fails and the game warns, draws correctly but slower, so fix the adapter first.
-The world's walls are plain meshes (`WorldBatch`).
+`three` 0.188.0 comes from npm through the root `deno.json`. The world's walls
+and liquids are plain meshes (`WorldBatch`), not `BatchedMesh`es, whose private
+members change between releases.
 
 Swapping a node that the whole scene uses, such as fog's, makes Three.js rebuild
 every render pipeline, which stalls the game. So the scene keeps one fog node, with
 density 0 when fog is off, and only its values change. The warm-up before a map's
 first frame must be given that frame's fog for the same reason.
 
-### Upgrading to r188
-
-These come from reading three's dev branch before r188 was released, so check them
-again against the release.
-
-- r188 removes `trackTimestamp` and `resolveTimestampsAsync`, which
-  `src/render/gpu_time.ts` uses. `r_gputime` would get no more samples, with only a
-  one-time warning in the browser console. The replacement, `GPUTimer`, works on
-  both backends. On WebGPU it measures from the start of the first pass to the end
-  of the last, gaps included; on WebGL2 it adds up the passes.
-- `BatchedMesh._updateDrawParameters`, which `batched_mesh.ts` replaces, gains a
-  fifth argument, `indirectTexture`; `batched_mesh.ts` already forwards it.
-- Bump together: the `three` entries in `deno.json`, the `@ts-types` pragmas
-  in `src/render/materials.ts` and `view_buffers.ts`, `deno.lock`,
-  `THIRD_PARTY.md`, the version in the path in
-  `apps/web/tests/client_build_test.js`, and the r187 text in `batched_mesh.ts`,
-  `world_batch.ts`, `materials.ts` and `warmup.ts` (`rg 'r187|0\.187'` finds the
-  rest).
-- Check what makes `needsFrameBufferTarget` true ([renderer](renderer.md)); r188
-  adds dithering.
-- Check `Info.beginRender`, new in r188, which allocates on every `render()`.
-- Read the Migration Guide in three's GitHub wiki, compare its `warnOnce`
-  deprecation messages, and run `deno task smoke` on both backends.
+What to check when upgrading to r188 is in [renderer](renderer.md#upgrading-threejs-to-r188).
 
 ## In flight and planned
 
@@ -168,9 +147,6 @@ again against the release.
   holds one world.
 - The browser, the headless host and the game server each build their own list of
   paks.
-- Five files in `src/server/` still import each other in a circle
-  (`client_data.ts`, `entity_send.ts`, `physics.ts`, `player.ts` and
-  `qc_overrides.ts`).
 - Finding the nearest node of a navigation graph is written twice, in
   `src/server/nav_graph.ts` and `apps/headless/agent/walk_grid.ts`. They answer
   differently, so sharing one would change behaviour.

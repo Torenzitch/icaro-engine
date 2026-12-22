@@ -1,4 +1,4 @@
-// The base's maps (docs/base-content.md, step 5): `start` and `next` are in
+// The base's maps (docs/wiki/base-content.md): `start` and `next` are in
 // the pak, load as the engine's BSP29 loader reads them, and play: the player
 // spawns inside the room, stands on the floor under physics, can't leave it
 // through a wall with any of the three hulls, and `next` has no exit. The server is the stub game's (tests/game-api/stub_game_test.ts: a
@@ -23,8 +23,9 @@ import { campaign, horde, sv_cheats } from "../../../src/sim/rules_cvars.ts";
 import { cvarRegisterVariable } from "../../../src/console/cvar.ts";
 import { serverState } from "../../../tests/support/server_state.ts";
 import { memoryInit } from "../../../src/console/flush_command.ts";
-import { prInit } from "../../../src/vm/edict.ts";
-import { prGetString } from "../../../src/vm/progs.ts";
+import { prInit } from "../../../src/vm/progs_init.ts";
+import { prGetString } from "../../../src/vm/progs_strings.ts";
+import { qcvm } from "../../../src/vm/progs.ts";
 import {
   prInitBuiltins,
   prInitProgsBuiltins,
@@ -32,8 +33,8 @@ import {
 import { svInit } from "../../../src/server/server_init.ts";
 import { svSpawnServer } from "../../../src/server/spawn.ts";
 import { svPhysics } from "../../../src/server/physics.ts";
+import { svHullPointContents } from "../../../src/sim/world_hull.ts";
 import {
-  svHullPointContents,
   svLinkEdict,
   svPointContents,
   svTestEntityPosition,
@@ -45,11 +46,8 @@ import {
   MOVETYPE_FLY,
   MOVETYPE_WALK,
 } from "../../../src/sim/edict_constants.ts";
-import {
-  ENTVARS_COUNT,
-  entVarsFields,
-  globalVarsFields,
-} from "../../../src/vm/progdefs.ts";
+import { ENTVARS_COUNT, entVarsFields } from "../../../src/vm/entvars.ts";
+import { globalVarsFields } from "../../../src/vm/progdefs.ts";
 import {
   ev_entity,
   ev_float,
@@ -80,10 +78,10 @@ import {
   rInitTextures,
 } from "../../../src/sim/model/load.ts";
 import { modSetLoadClientAssets } from "../../../src/sim/model/known.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
 import { hostTiming } from "../../../src/sim/frame_clock.ts";
 import * as bspfile from "../../../src/sim/model/bspfile.ts";
-import { SURF_PLANEBACK, surfaceVertex } from "../../../src/sim/model/types.ts";
+import { SURF_PLANEBACK } from "../../../src/sim/model/types_brush.ts";
+import { surfaceVertex } from "../../../src/sim/model/types.ts";
 import { Base_Build } from "../gen/build.js";
 import {
   BASE_COMPILED_MAP,
@@ -94,6 +92,7 @@ import {
 import { Room_Build, ROOM_HULLS, Room_Parse, ROOM_TILE } from "../gen/room.js";
 import { Base_ReadSources } from "../gen/sources.js";
 import { MAPTEX_FLOOR, MAPTEX_WALL } from "../gen/maptex.js";
+import { handPack } from "../../../tests/support/hand_pack.ts";
 await import("../../../tests/support/model_bind.ts");
 await import("../../../tests/support/server_calls.ts");
 
@@ -318,8 +317,8 @@ function buildProgs() {
 
 /**
  * A one-triangle, one-frame alias model (modelgen.h), for the progs' precache:
- * the server needs progs/player.mdl for every client slot, and the base has no
- * model until step 6.
+ * the server needs progs/player.mdl for every client slot, and the pak these
+ * tests build has none.
  */
 function buildPlayerModel() {
   const verts = 3;
@@ -397,7 +396,7 @@ try {
   const both = new Uint8Array(progs.length + model.length);
   both.set(progs, 0);
   both.set(model, progs.length);
-  comAddPack({
+  comAddPack(handPack({
     files: [
       { name: "progs.dat", filepos: 0, filelen: progs.length },
       {
@@ -407,7 +406,7 @@ try {
       },
     ],
     data: both.buffer,
-  });
+  }));
   comAddPack(comLoadPackFile("base.pak", pakBytes.buffer.slice(0)));
   hostTiming.hostFrametime = 0.05;
 } finally {

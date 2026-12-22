@@ -33,11 +33,6 @@ let fpSecondsdead = 10;
 /** @see QW/server/sv_ccmds.c fp_msg */
 let fpMsg = "";
 
-/** sv.paused starts false and pause toggles it to a number (sv.paused ^ 1). */
-function hostServerPaused(): boolean {
-  return sv.paused !== false && sv.paused !== 0;
-}
-
 /**
  * QW/server/sv_ccmds.c SV_Floodprot_f.
  * @see QW/server/sv_ccmds.c SV_Floodprot_f
@@ -110,9 +105,9 @@ export function hostChatFlooded(client: Client): boolean {
     return false;
   }
 
-  if (hostServerPaused() === false && netState.netTime < client.lockedtill) {
+  if (!sv.paused && netState.netTime < client.flood.lockedtill) {
     // host.ts svClientPrintf formats only %s
-    const left = (client.lockedtill - netState.netTime) | 0;
+    const left = (client.flood.lockedtill - netState.netTime) | 0;
     svClientPrintf(
       client,
       "You can't talk for %s more seconds\n",
@@ -121,13 +116,13 @@ export function hostChatFlooded(client: Client): boolean {
     return true;
   }
 
-  let tmp = client.whensaidhead - fpMessages + 1;
+  let tmp = client.flood.whensaidhead - fpMessages + 1;
   if (tmp < 0) tmp = 10 + tmp;
   if (
-    hostServerPaused() === false && client.whensaid[tmp] !== 0 &&
-    netState.netTime - client.whensaid[tmp] < fpPersecond
+    !sv.paused && client.flood.whensaid[tmp] !== 0 &&
+    netState.netTime - client.flood.whensaid[tmp] < fpPersecond
   ) {
-    client.lockedtill = netState.netTime + fpSecondsdead;
+    client.flood.lockedtill = netState.netTime + fpSecondsdead;
     if (fpMsg !== "") {
       svClientPrintf(client, "FloodProt: %s\n", fpMsg);
     } else {
@@ -140,9 +135,42 @@ export function hostChatFlooded(client: Client): boolean {
     return true;
   }
 
-  client.whensaidhead++;
-  if (client.whensaidhead > 9) client.whensaidhead = 0;
-  client.whensaid[client.whensaidhead] = netState.netTime;
+  client.flood.whensaidhead++;
+  if (client.flood.whensaidhead > 9) client.flood.whensaidhead = 0;
+  client.flood.whensaid[client.flood.whensaidhead] = netState.netTime;
+  return false;
+}
+
+/**
+ * The count a guest's name or color changes: true, with a message, on the
+ * sixth within five seconds. A paused server doesn't count, which is QW's
+ * behaviour (SV_ExtractFromUserinfo). Name and color are counted apart: a
+ * client sends both at every signon.
+ */
+function hostChangeFlooded(client: Client, color: boolean): boolean {
+  if (sv.paused || hostClientIsGuest(client) === false) return false;
+
+  const time = color ? client.flood.lastcolortime : client.flood.lastnametime;
+  if (time === 0 || netState.netTime - time > 5) {
+    if (color) {
+      client.flood.lastcolorcount = 0;
+      client.flood.lastcolortime = netState.netTime;
+    } else {
+      client.flood.lastnamecount = 0;
+      client.flood.lastnametime = netState.netTime;
+    }
+  } else if (
+    color ? client.flood.lastcolorcount++ > 4 : client.flood.lastnamecount++ > 4
+  ) {
+    svClientPrintf(
+      client,
+      color ?
+        "You can't change your color that often.\n" :
+        "You can't change your name that often.\n",
+    );
+    return true;
+  }
+
   return false;
 }
 
@@ -154,45 +182,12 @@ export function hostChatFlooded(client: Client): boolean {
  * @see QW/server/sv_main.c SV_ExtractFromUserinfo
  */
 export function hostNameFlooded(client: Client): boolean {
-  if (hostServerPaused() || hostClientIsGuest(client) === false) return false;
-
-  if (
-    client.lastnametime === 0 || netState.netTime - client.lastnametime > 5
-  ) {
-    client.lastnamecount = 0;
-    client.lastnametime = netState.netTime;
-  } else if (client.lastnamecount++ > 4) {
-    svClientPrintf(
-      client,
-      "You can't change your name that often.\n",
-    );
-    return true;
-  }
-
-  return false;
+  return hostChangeFlooded(client, false);
 }
 
-/**
- * hostNameFlooded's limit for color commands, which QW doesn't limit. Counted
- * apart from names: a client sends both at every signon.
- */
+/** hostNameFlooded's limit for color commands, which QW doesn't limit. */
 export function hostColorFlooded(client: Client): boolean {
-  if (hostServerPaused() || hostClientIsGuest(client) === false) return false;
-
-  if (
-    client.lastcolortime === 0 || netState.netTime - client.lastcolortime > 5
-  ) {
-    client.lastcolorcount = 0;
-    client.lastcolortime = netState.netTime;
-  } else if (client.lastcolorcount++ > 4) {
-    svClientPrintf(
-      client,
-      "You can't change your color that often.\n",
-    );
-    return true;
-  }
-
-  return false;
+  return hostChangeFlooded(client, true);
 }
 
 /**

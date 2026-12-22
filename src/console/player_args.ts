@@ -13,7 +13,9 @@ export function nameArg(): string {
   if (cmdArgc() === 2) {
     newName = cmdArgv(1);
   } else {
-    newName = cmdArgs()!; // three or more tokens
+    // Three or more tokens, so there are args; empty if a caller breaks that.
+    const args = cmdArgs();
+    newName = args !== null ? args : "";
   }
 
   // Max 15 chars. Bytes 128 to 255 are Quake's gold and red glyphs, which C
@@ -52,15 +54,35 @@ export function rateArg(): number {
   return Math.min(SV_RATE_MAX, Math.max(SV_RATE_MIN, qAtoi(cmdArgv(1))));
 }
 
+/**
+ * C `atoi` as `Host_Color_f` calls it: decimal only (`0x1F` is 0, not 31), and
+ * 0 when there are no digits.
+ * @see WinQuake/host_cmd.c Host_Color_f
+ */
+export function colorValue(text: string): number {
+  const value = parseInt(text, 10);
+  return Number.isNaN(value) ? 0 : value;
+}
+
+/**
+ * A `topcolor` or `bottomcolor` value as one of the 16 colour rows; "" is 0.
+ * Deviation: decimal only, as is the signon's `color` (clSignonReply). QSS's
+ * `0xRRGGBB` colours aren't ported.
+ * @see Quakespasm-Spiked Quake/cl_main.c CL_PLColours_Parse
+ */
+export function colorCvarValue(text: string): number {
+  return colorValue(text) & 15;
+}
+
 /** The colours `color` asks for, as top * 16 + bottom. */
 export function colorArg(): number {
   let top, bottom;
 
   if (cmdArgc() === 2) {
-    top = bottom = parseInt(cmdArgv(1)) || 0;
+    top = bottom = colorValue(cmdArgv(1));
   } else {
-    top = parseInt(cmdArgv(1)) || 0;
-    bottom = parseInt(cmdArgv(2)) || 0;
+    top = colorValue(cmdArgv(1));
+    bottom = colorValue(cmdArgv(2));
   }
 
   top &= 15;

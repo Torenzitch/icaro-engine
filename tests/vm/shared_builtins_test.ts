@@ -15,14 +15,14 @@ import {
   OFS_PARM2,
   OFS_RETURN,
 } from "../../src/vm/opcodes.ts";
+import { prClearProgs, qcvm } from "../../src/vm/progs.ts";
 import {
   prGetString,
   prSetStringsData,
   prZoneString,
   STRINGTEMP_BUFFERS,
   STRINGTEMP_LENGTH,
-} from "../../src/vm/progs.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
+} from "../../src/vm/progs_strings.ts";
 import {
   pfArgescape,
   pfArgvEndIndex,
@@ -39,7 +39,6 @@ import {
   pfUriEscape,
   pfUriUnescape,
   pfUtof,
-  prCommonClear,
 } from "../../src/vm/shared_builtins.ts";
 import {
   pfBufCopy,
@@ -74,9 +73,18 @@ import {
   pfJsonGetValueType,
   pfJsonParse,
 } from "../../src/vm/json.ts";
-import { pfTokenize } from "../../src/vm/builtins/core.ts";
+import { pfTokenize } from "../../src/vm/builtins/tokenize.ts";
 import { Cvar } from "../../src/console/cvar_registry.ts";
 import { cvarRegisterVariable } from "../../src/console/cvar.ts";
+
+// Gives the active VM globals and a string table, as a loaded progs would
+function prepare() {
+  const buffer = new ArrayBuffer(128 * 4);
+  qcvm.prGlobalsFloat = new Float32Array(buffer);
+  qcvm.prGlobalsInt = new Int32Array(buffer);
+  prSetStringsData(new Uint8Array(1 + STRINGTEMP_BUFFERS * STRINGTEMP_LENGTH));
+  qcvm.prStringTempOfs = 1;
+}
 
 // Fresh globals, strings and tables for fn; the VM is put back after it
 function withVM(fn) {
@@ -89,16 +97,12 @@ function withVM(fn) {
     argc: qcvm.prArgc,
     struct: qcvm.prGlobalStruct,
   };
-  const buffer = new ArrayBuffer(128 * 4);
-  qcvm.prGlobalsFloat = new Float32Array(buffer);
-  qcvm.prGlobalsInt = new Int32Array(buffer);
-  prSetStringsData(new Uint8Array(1 + STRINGTEMP_BUFFERS * STRINGTEMP_LENGTH));
-  qcvm.prStringTempOfs = 1;
-  prCommonClear();
+  prClearProgs(qcvm);
+  prepare();
   try {
     return fn();
   } finally {
-    prCommonClear();
+    prClearProgs(qcvm);
     qcvm.prGlobalsFloat = saved.float;
     qcvm.prGlobalsInt = saved.int;
     qcvm.prStringsData = saved.strings;
@@ -364,7 +368,8 @@ Deno.test("string buffers: a program holds only so many, and they go with it", (
     const buf = 1;
     call(pfBufstrSet, buf, 70000, "x");
     assertEqual(run(pfBufGetsize, buf), 0, "an index past the cap is dropped");
-    prCommonClear();
+    prClearProgs(qcvm);
+    prepare();
     assertEqual(run(pfBufGetsize, buf), 0, "freed with the VM");
     assertEqual(run(pfBufCreate), 1, "a clean table");
   }));
@@ -432,6 +437,80 @@ Deno.test("hash tables: strings and vectors, delete, getkey and handle 0", () =>
     call(pfHashGet, tab, "a", [4, 0, 0]);
     assertEqual(num(), 4, "a destroyed table holds nothing");
     assertEqual(run(pfHashCreatetab, 4), tab, "its handle is reused");
+  }));
+
+Deno.test("hash tables: ints that are signalling NaNs come back bit for bit", () =>
+  withVM(() => {
+    const tab = run(pfHashCreatetab, 4, 2);
+    // -5000000 is 0xFF... a float NaN with the quiet bit clear; so is 0x7F800001
+    const words = [-5000000, 0x7f800001, 0x7fbfffff];
+    for (const w of words) {
+      qcvm.prGlobalsInt[OFS_PARM2 + 1] = w;
+      qcvm.prGlobalsInt[OFS_PARM2 + 2] = ~w;
+      call(pfHashAdd, tab, "k", { i: w }, 2);
+      call(pfHashGet, tab, "k");
+      assertEqual(int(), w, `word 0 of ${w}`);
+      assertEqual(qcvm.prGlobalsInt[OFS_RETURN + 1], w, `word 1 of ${w}`);
+      assertEqual(qcvm.prGlobalsInt[OFS_RETURN + 2], ~w, `word 2 of ${w}`);
+    }
+    call(pfHashAdd, tab, "k", { i: -5000000 }, 2);
+    call(pfHashDelete, tab, "k");
+    assertEqual(int(), -5000000, "hash_delete returns the raw int too");
+  }));
+
+Deno.test("hash tables: a replace the caps refuse keeps the old value", () =>
+  withVM(() => {
+    const tab = run(pfHashCreatetab, 4);
+    const big = "x".repeat(1_000_000);
+    for (let i = 0; i < 8; i++) call(pfHashAdd, tab, `big${i}`, big, 1);
+    call(pfHashAdd, tab, "a", "old", 1);
+    call(pfHashAdd, tab, "a", "x".repeat(500_000), 1);
+    call(pfHashGet, tab, "a", "gone", 1);
+    assertEqual(str(), "old", "refused for size: the old value stays");
+    call(pfHashGetkey, tab, 8);
+    assertEqual(str(), "a", "and its place in the table");
+  }));
+
+Deno.test("hash tables: a replace at the entry cap still fits", () =>
+  withVM(() => {
+    const tab = run(pfHashCreatetab, 4, 2);
+    for (let i = 0; i < 65536; i++) call(pfHashAdd, tab, `k${i}`, [i, 0, 0]);
+    call(pfHashAdd, tab, "extra", [1, 0, 0]);
+    call(pfHashGet, tab, "extra", [7, 0, 0]);
+    assertEqual(num(), 7, "a new key past the cap is refused");
+    call(pfHashAdd, tab, "k5", [-1, 0, 0]);
+    call(pfHashGet, tab, "k5");
+    assertEqual(num(), -1, "replacing an existing key is not");
+  }));
+
+Deno.test("hash tables: delete keeps every other key listed once", () =>
+  withVM(() => {
+    const tab = run(pfHashCreatetab, 4, 2);
+    const n = 5000;
+    for (let i = 0; i < n; i++) call(pfHashAdd, tab, `k${i}`, [i, 0, 0]);
+    for (let i = 0; i < n; i += 2) call(pfHashDelete, tab, `k${i}`);
+    const seen = new Set();
+    for (let i = 0; i < n / 2; i++) {
+      call(pfHashGetkey, tab, i);
+      seen.add(str());
+    }
+    call(pfHashGetkey, tab, n / 2);
+    assertEqual(str(), null, "half are left");
+    assertEqual(seen.size, n / 2, "each once");
+    for (let i = 1; i < n; i += 2) {
+      call(pfHashGet, tab, `k${i}`, [-1, 0, 0]);
+      assertEqual(num(), i, `k${i} kept its value`);
+    }
+  }));
+
+Deno.test("hash tables: out of tables is not handle 0, the game's table", () =>
+  withVM(() => {
+    for (let i = 1; i <= 64; i++) assertEqual(run(pfHashCreatetab, 4), i);
+    const none = run(pfHashCreatetab, 4);
+    assert(none !== 0, "0 would be the persistent table");
+    call(pfHashAdd, none, "k", "v", 1);
+    call(pfHashGet, 0, "k", "absent", 1);
+    assertEqual(str(), "absent", "the add did not land in table 0");
   }));
 
 // JSON

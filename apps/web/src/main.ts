@@ -13,7 +13,9 @@ import {
   sysInit,
   sysIsFatalError,
   sysPrintf,
+  sysSetPage,
 } from "../../../src/platform/sys.ts";
+import { browserPageHooks } from "../../../src/platform/browser/page.ts";
 import {
   crashNote,
   crashPageStarted,
@@ -33,8 +35,13 @@ import {
 } from "../../../src/platform/pak_prefetch.ts";
 import { productsSet } from "../../../src/platform/ports/products_port.ts";
 import { quakeProducts } from "../../../src/games/quake/products.ts";
+import {
+  PAGE_GAME_META,
+  pageSetting,
+} from "../../../src/platform/page_settings.ts";
 
 productsSet(quakeProducts);
+sysSetPage(browserPageHooks);
 
 // what the page was opened with, before defaultGameApply rewrites it
 const loadedURL = location.href;
@@ -45,10 +52,9 @@ const loadedURL = location.href;
 // (urlCfgDefaultGameSearch), so the launcher, a reload and a shared link all
 // see the game
 function defaultGameApply() {
-  const meta = document.querySelector('meta[name="icaro-game"]');
   const search = urlCfgDefaultGameSearch(
     location.search,
-    meta !== null ? meta.getAttribute("content") : null,
+    pageSetting(PAGE_GAME_META),
   );
   if (search === null) return;
   history.replaceState(
@@ -69,6 +75,14 @@ enginePromise.then((module) => {
   engine = module;
 }, () => {});
 
+// The games this page ships, which main() hands to the engine. Asked for after
+// engine_start.ts has run, so a dev server can't run the client halves ahead of
+// the engine's own modules
+const gamesPromise = enginePromise.then(() =>
+  import("../../../src/games/client_registry.ts")
+);
+gamesPromise.catch(() => {});
+
 // web-only. No game runs until the engine has loaded.
 pwaInitLaunchQueue(
   window,
@@ -76,11 +90,20 @@ pwaInitLaunchQueue(
   loadedURL,
 );
 
+declare global {
+  interface ImportMeta {
+    /** Set by Vite; absent when the source is served any other way */
+    env?: { DEV: boolean };
+  }
+}
+
 // Web-only: sw.js caches the game for offline play and instant repeat
 // launches. Once the page has loaded, it is told which files the page
 // fetched before the worker was in control, and which of Icaro's paks the
 // launcher has fetched: those may arrive before the worker is in control, and
-// the engine then doesn't ask for them again. ?sw=off unregisters it.
+// the engine then doesn't ask for them again. ?sw=off unregisters it. The
+// Vite dev server registers none: fetching sw.js again after a restart or a
+// port change fails, and logs an error that hides real ones.
 function swRegister() {
   if (
     typeof navigator === "undefined" ||
@@ -95,6 +118,7 @@ function swRegister() {
     );
     return;
   }
+  if (import.meta.env?.DEV === true) return;
   const register = () => {
     navigator.serviceWorker.register("sw.js")
       .then(() => navigator.serviceWorker.ready)
@@ -138,6 +162,7 @@ async function main() {
     // what it ignored. The engine chunk parses them (engineParseURL), as the
     // ?cfg. allowlist is complete only once it has loaded
     const { engineStart, engineParseURL } = await enginePromise;
+    const { contentGame } = await gamesPromise;
     const urlCfg = engineParseURL(urlParams);
     for (const message of urlCfg.messages) sysPrintf("%s\n", message);
 
@@ -149,6 +174,7 @@ async function main() {
     const argv = urlCfgArgv(urlCfg, base);
 
     await engineStart({
+      choice: contentGame,
       urlCfg,
       urlParams,
       base,

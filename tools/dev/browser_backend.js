@@ -1,5 +1,5 @@
 /**
- * The browser backend's child (session.ts): the game in a Playwright Chromium
+ * The browser backend's child (apps/headless/mcp/sessions.ts): the game in a Playwright Chromium
  * with a fresh profile, served by a Vite dev server on 127.0.0.1, in lockstep,
  * answering the session protocol on its pipes. Engine modules are imported
  * from that server (/src/...), which gives the running game's own instances.
@@ -14,7 +14,7 @@
 import { Console } from "node:console";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,12 @@ import { comGameDirIsValid } from "../../src/platform/sys.ts";
 import { Dev_Checkout } from "./checkout.js";
 import { Dev_DecodePng } from "./diff.js";
 import { Dev_SessionOps } from "./session_ops.js";
+import { SESSION_PROTOCOL } from "../../apps/headless/mcp/sessions.ts";
+import { dev_call_check } from "../../apps/headless/mcp/dev_calls.ts";
+import {
+  agent_mcp_content_names,
+  MISSION_PACK_FLAGS,
+} from "../../apps/headless/mcp/content.ts";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const SHOT_DIR = join(ROOT, "tools", "dev", "out");
@@ -78,7 +84,7 @@ export function Dev_ContentOptions(base = "librequake", game, who = "open") {
 }
 
 /**
- * session.ts DevOpenOptions checked for the browser: { base, game, renderer,
+ * sessions.ts DevOpenOptions checked for the browser: { base, game, renderer,
  * size, ref, checkout }, null where not asked for.
  */
 export function Dev_BrowserOptions(options) {
@@ -201,6 +207,61 @@ export async function Dev_RequirePaks(origin, base, game, who = "open") {
 }
 
 /**
+ * Whether a page's request or WebSocket would leave this machine: an http,
+ * https, ws or wss URL whose host isn't a loopback name. Other schemes (data:,
+ * blob:) fetch nothing from the network.
+ */
+export function Dev_OffLoopback(url) {
+  const parsed = url instanceof URL ? url : new URL(url);
+  return ["http:", "https:", "ws:", "wss:"].includes(parsed.protocol) &&
+    LOOPBACK_HOSTS.includes(parsed.hostname) === false;
+}
+
+/**
+ * Refuses a context's HTTP and WebSocket traffic off this machine: the engine
+ * a dev session drives may write its state, so it never meets a public room
+ * (its lobby and signalling are WebSockets, and WebRTC needs them to open a
+ * room). Playwright's routes catch the pages' requests and WebSockets and
+ * their Workers' requests, not a Worker's WebSocket, so the context also
+ * goes through Dev_OffLoopbackProxy. A refused request fails as blocked by
+ * the client, and the log says so (watch's requestfailed).
+ */
+export async function Dev_BlockOffLoopback(context) {
+  await context.route(
+    (url) => Dev_OffLoopback(url),
+    (route) => route.abort("blockedbyclient"),
+  );
+  await context.routeWebSocket(
+    (url) => Dev_OffLoopback(url),
+    (ws) => ws.close({ code: 1008, reason: "off this machine" }),
+  );
+}
+
+// A proxy on this machine that closes every connection it takes, started by
+// the first Dev_OffLoopbackProxy
+let refuser = null;
+
+/**
+ * newContext's proxy for a dev session: everything but the loopback names
+ * goes to a proxy that closes the connection, so a request or WebSocket that
+ * the routes don't see (a Worker's WebSocket) fails too, and so does one to an
+ * address that no name resolves. <-loopback> first drops Chromium's own
+ * bypass rules, which also let link-local addresses past the proxy.
+ */
+export function Dev_OffLoopbackProxy() {
+  if (refuser === null) {
+    refuser = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+    (async () => {
+      for await (const conn of refuser) conn.close();
+    })().catch(() => {}); // ends when the listener closes
+  }
+  return {
+    server: "http://127.0.0.1:" + refuser.addr.port,
+    bypass: ["<-loopback>", ...LOOPBACK_HOSTS].join(","),
+  };
+}
+
+/**
  * Where shot writes: a relative name goes under tools/dev/out/, which git
  * ignores (a picture of registered content must never be committed), and may
  * not leave it. An absolute path is the script's own choice.
@@ -228,6 +289,7 @@ let stop_server = null;
 // still gets shot, with no freeze
 let has_view = false;
 let closing = false;
+let level = ""; // the content's start map, start's default
 
 function record(kind, text) {
   for (const line of String(text).split("\n")) {
@@ -352,7 +414,9 @@ async function open(options, dir) {
   const context = await browser.newContext({
     viewport: { width, height },
     deviceScaleFactor: 1,
+    proxy: Dev_OffLoopbackProxy(),
   });
+  await Dev_BlockOffLoopback(context);
   await context.addInitScript(lib.gpuErrorProbe);
   await context.addInitScript(lib.devSrcProbe, lib.devSrcUrl(root));
   page = await context.newPage();
@@ -421,6 +485,13 @@ async function open(options, dir) {
     return pak.comMounts().searchpath.map((p) => p.path ?? p.pack.filename);
   });
   Dev_CheckMounted(mounted, opts.base, opts.game);
+  const game = opts.game === null ?
+    [] :
+    MISSION_PACK_FLAGS.includes("-" + opts.game) ?
+    ["-" + opts.game] :
+    ["-game", opts.game];
+  level = agent_mcp_content_names({ base: opts.base, argv: game, gamedirs: [] })
+    .level;
 
   await setup();
 }
@@ -444,21 +515,40 @@ async function map(name) {
   }
 }
 
-async function dev([module, fn, ...rest]) {
-  const json = await page.evaluate(
+// A dev or eval call's result, as the page made its JSON
+async function dev({ module, fn, args = [] }) {
+  if (Array.isArray(args) === false) throw new Error("dev: args is a list");
+  return await page.evaluate(
     ({ module, fn, rest }) => globalThis.__icaroDev.dev(module, fn, rest),
-    { module, fn, rest },
+    { module, fn, rest: args },
   );
-  return JSON.parse(json);
 }
 
-async function evaluate(op, [source, ...rest]) {
-  const json = await page.evaluate(
+async function evaluate(op, a) {
+  return await page.evaluate(
     ({ op, source, rest }) => globalThis.__icaroDev[op](source, rest),
-    { op, source, rest: rest.slice(0, 1) },
+    { op, source: a.source, rest: "arg" in a ? [a.arg] : [] },
   );
-  return JSON.parse(json);
 }
+
+// step's action, from its arguments (session_child.ts session_step_action)
+const ACTION = ["buttons", "yaw", "pitch", "face", "impulse", "hold"];
+
+async function step(a) {
+  const action = {};
+  for (const name of ACTION) if (a[name] !== undefined) action[name] = a[name];
+  const { format, ents, map } = a;
+  const result = await page.evaluate(
+    ({ action, tics, opts }) => globalThis.__icaroDev.step(action, tics, opts),
+    { action, tics: a.tics ?? 1, opts: { format, ents, map } },
+  );
+  report = result.data;
+  return result.text;
+}
+
+// The text's facts as fields, of the op running (session_child.ts
+// SessionResult.data), or null
+let report = null;
 
 // Draws the screen as it stands now, without a tic, through view.ts so that a
 // freeze holds. Lockstep's tics run in one task, so a level's pipeline warm-up
@@ -493,12 +583,12 @@ async function redraw(has_view) {
 }
 
 // PNG of the page: the game's view and its 2D overlay
-async function shot(file) {
+async function shot(file, flag = "w") {
   const path = Dev_ShotPath(file);
   await page.evaluate(redraw, has_view);
   const png = await page.screenshot({ type: "png" });
   await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, png);
+  await writeFile(path, png, { flag });
   return path;
 }
 
@@ -513,49 +603,175 @@ async function stats(file) {
   return { width, height, luminance: sum / (width * height) };
 }
 
+// a write since the last map: the results' hash is then no replay's
+let written = false;
+
+// The play ops a browser session doesn't have: their macros run on the
+// headless engine (session_child.ts)
+const HEADLESS_ONLY = ["goto", "use", "turn_to", "attack", "key", "menu"];
+
+// The headless child's truth needs its server's state; a browser session has
+// only what the page shows
+function no_truth(op, a) {
+  if (a.truth !== undefined && a.truth !== false) {
+    throw new Error(op + ": truth needs a headless session");
+  }
+}
+
+// play's observe: no tic, and the events stay unread
+async function observe(a) {
+  const { ents, map, since } = a;
+  if (since !== undefined && (Number.isInteger(since) === false || since < 0)) {
+    throw new Error("observe: since is a whole number from 0");
+  }
+  const result = await page.evaluate(
+    (opts) => globalThis.__icaroDev.observe(opts),
+    { ents, map, since },
+  );
+  report = result.data;
+  return result.text;
+}
+
+// play's start: a new game on a map, from the console, and its observation.
+// A browser session runs no seeded game.
+async function start(a) {
+  no_truth("start", a);
+  if (a.seed !== undefined) {
+    throw new Error("start: seed needs a headless session");
+  }
+  const skill = a.skill ?? 1;
+  if (Number.isInteger(skill) === false || skill < 0 || skill > 3) {
+    throw new Error("start: skill is 0, 1, 2 or 3");
+  }
+  await page.evaluate(
+    (text) => globalThis.__icaroDev.cmd(text),
+    "skill " + skill,
+  );
+  await map(a.map ?? level);
+  written = false;
+  return await step({ tics: 0 });
+}
+
+// A PNG of the view, named in tools/dev/out/ (no folders), with its size and
+// luminance; its path is the checkout's
+async function screenshot(a) {
+  if (
+    typeof a.file !== "string" ||
+    /^[A-Za-z0-9_][A-Za-z0-9_.-]*\.png$/.test(a.file) === false
+  ) {
+    throw new Error("screenshot: file is a .png name, without folders");
+  }
+  // wx: never over a file there, nor through a link there
+  const path = await shot(a.file, "wx").catch((err) => {
+    if (err?.code !== "EEXIST") throw err;
+    throw new Error(
+      "screenshot: tools/dev/out/" + a.file + " is there: pick another name",
+    );
+  });
+  return JSON.stringify({
+    path: relative(ROOT, path).split(sep).join("/"),
+    ...await stats(a.file),
+  });
+}
+
+// The ops, each with one object, and the text each answers
+async function op_text(op, a) {
+  switch (op) {
+    case "map":
+      await map(a.name);
+      written = false;
+      return "ok";
+    case "cmd":
+      return await page.evaluate(
+        (text) => globalThis.__icaroDev.cmd(text),
+        a.text,
+      );
+    case "start":
+      return await start(a);
+    case "step":
+      no_truth("step", a);
+      return await step(a);
+    case "observe":
+      no_truth("observe", a);
+      return await observe(a);
+    case "dev":
+      written = true;
+      return await dev(a);
+    // agent-mcp's: only what the table lists (mcp/dev_calls.ts), and a
+    // write asks devCheckWrite first, where the server runs
+    case "dev_read":
+      return await dev(dev_call_check("read", a));
+    case "dev_write": {
+      const call = dev_call_check("write", a);
+      await dev({
+        module: "guard",
+        fn: "devCheckWrite",
+        args: ["dev_write " + call.module + " " + call.fn],
+      });
+      written = true;
+      return await dev(call);
+    }
+    case "screenshot":
+      return await screenshot(a);
+    case "eval":
+    case "serverEval":
+      written = true;
+      return await evaluate(op, a);
+    case "shot":
+      return await shot(a.file);
+    case "log": {
+      await flush();
+      const since = a.since ?? 0;
+      if (Number.isInteger(since) === false || since < 0) {
+        throw new Error("log: since is a whole number from 0");
+      }
+      return JSON.stringify({ next: log.length, entries: log.slice(since) });
+    }
+    default:
+      if (HEADLESS_ONLY.includes(op) === true) {
+        throw new Error(op + ": headless sessions only");
+      }
+      throw new Error("unknown op " + JSON.stringify(op));
+  }
+}
+
+// An op's result (sessions.ts DevResult), with the page's tics and hash
 async function run(op, args, dir) {
-  if (op === "open") return await open(args[0] ?? {}, dir);
+  if (op === "open") {
+    await open(args[0] ?? {}, dir);
+    return {
+      protocol: SESSION_PROTOCOL,
+      profile: "dev",
+      next: log.length,
+      level,
+    };
+  }
   if (page === null) throw new Error(op + ": open the session first");
+  const a = args[0] ?? {};
+  if (typeof a !== "object" || a === null || Array.isArray(a)) {
+    throw new Error(op + ": the arguments are one object");
+  }
   // reads the file, so it outlives a reloaded page
-  if (op === "stats") return await stats(args[0]);
+  if (op === "stats") {
+    return { text: JSON.stringify(await stats(a.file)), tic: 0, hash: "" };
+  }
   const alive = await page.evaluate(() => {
     globalThis.__icaroDev?.hook();
+    globalThis.__icaroDev?.cancel(false);
     return globalThis.__icaroDev !== undefined;
   });
   if (alive === false) {
     throw new Error(op + ": the page has reloaded; open a new session");
   }
-
-  switch (op) {
-    case "map":
-      return await map(args[0]);
-    case "cmd":
-      return await page.evaluate(
-        (text) => globalThis.__icaroDev.cmd(text),
-        args[0],
-      );
-    case "step":
-      return await page.evaluate(
-        ({ action, tics, opts }) =>
-          globalThis.__icaroDev.step(action, tics, opts),
-        { action: args[1] ?? {}, tics: args[0], opts: args[2] ?? {} },
-      );
-    case "dev":
-      return await dev(args);
-    case "eval":
-    case "serverEval":
-      return await evaluate(op, args);
-    case "shot":
-      return await shot(args[0]);
-    case "mark":
-      await flush();
-      return log.length;
-    case "log":
-      await flush();
-      return log.slice(args[0] ?? 0);
-    default:
-      throw new Error("unknown op " + JSON.stringify(op));
-  }
+  report = null;
+  const text = await op_text(op, a);
+  const stamp = await page.evaluate(() => globalThis.__icaroDev.stamp());
+  return {
+    text,
+    ...(report !== null ? { data: report } : {}),
+    ...stamp,
+    ...(written === true ? { written } : {}),
+  };
 }
 
 // THE PROTOCOL
@@ -633,21 +849,32 @@ function main() {
   process.on("SIGINT", () => shutdown());
 
   let queue = Promise.resolve();
+  let running = null; // the id of the request running
   const lines = createInterface({ input: process.stdin });
   lines.on("line", (line) => {
     if (line === "") return;
-    const { id, op, args } = JSON.parse(line);
+    const { id, op, args = [] } = JSON.parse(line);
     // not queued: a request that hangs must not keep this process alive
     if (op === "close") {
       void shutdown(id);
       return;
     }
+    // not queued either, and no reply: stops a running step at its next tic
+    if (op === "cancel") {
+      if (page !== null && running !== null && args[0] === running) {
+        page.evaluate(() => globalThis.__icaroDev?.cancel()).catch(() => {});
+      }
+      return;
+    }
     queue = queue.then(async () => {
+      running = id;
       try {
         const result = await run(op, args, dir);
         await reply(id, { ok: true, result: result ?? null });
       } catch (err) {
         await reply(id, { ok: false, error: message(err) });
+      } finally {
+        running = null;
       }
     });
   });

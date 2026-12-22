@@ -23,7 +23,8 @@ from a link, so this part has no Quake counterpart, and three rules shape it:
   server, and `sw.js` is the service worker.
 - `src/platform/browser/`: `librequake.ts` (download and install),
   `userdata.ts` (the player's own files), `mod_install.ts` (unpacking and
-  storing maps and mods), `url_config.ts` (URL parameters),
+  storing maps and mods), `url_config.ts` (URL parameters), `pad_nav.ts` (a gamepad
+  on the launcher and in Game data),
   `a11y_mirror.ts` (screen readers), `error_display.ts` (the crash screen).
 - `src/platform/`: `librequake_release.ts` (the pinned release) and
   `pak_prefetch.ts`.
@@ -50,6 +51,16 @@ press, LibreQuake (the full download of 116 MB or the lite one of 56 MB), the
 player's own data, and joining a room by its code. Someone who has played on the
 device before skips it when nothing needs downloading; `?launcher=1` shows it
 anyway.
+
+What a launch starts (`introWant`), first match wins: `?base=`; `?game=`, which
+means id's data; `?room=` alone, which means Icaro's base until the lobby says
+what the room runs; `?connect=` or `?map=`, which mean LibreQuake; the last pick
+on the launcher or in Game data (`icaro_content`); LibreQuake for someone who
+has played here (`icaro_played`, written only by a click); and Icaro's base on a
+first visit. A link that wants id's data when none is stored offers LibreQuake
+and takes the player's paks. On a local development host the page first asks the
+dev server, with a HEAD, for id1's paks in the data folder, and they count as
+stored.
 
 Icaro's base has no attract demos, so the page starts its `start` map as a
 single-player game (`?listen=` keeps the game's mode), once the startup configs
@@ -111,9 +122,12 @@ URL parameters:
   (`icaro_save:npc:s0`). An exported save is named `<slot>@<base>+<game>.sav`
   (`s0@icaro.sav`, `s0@icaro+npc.sav`) and imports back to the same key.
 - `?game=<dir>` adds a game directory; repeat it to stack several.
-- `?cfg.<cvar>=` sets a cvar that is flagged `URL_SAFE`.
+- `?cfg.<cvar>=` sets a cvar that is flagged `URL_SAFE`: one that is client-local,
+  can't affect other players and has a bounded range. A link's value isn't saved.
+  There is no `?bind.<key>=` and no raw command text: a URL is untrusted input.
 - `?room=` joins a room and `?server=` names another lobby. The page asks the
-  player before it contacts a lobby that isn't its own. A room link with no
+  player before it contacts a lobby that isn't its own (a game's page may set
+  its own, the `lobby` of its `icaro.json`). A room link with no
   `?base=`, as the launcher's typed code gives, starts on Icaro's base, and the
   room [moves the page](netplay.md) to its own game data.
 - `?connect=` joins one of the game's
@@ -122,7 +136,9 @@ URL parameters:
 The dev servers are in `.claude/launch.json`: `static` (8137), `client-worker`
 (8788, the built site) and `lobby` (4433). The launcher's art is drawn by
 `content/base/gen/launcher_art.js` and never committed; restart the dev server
-after changing its sources.
+after changing its sources. The Vite dev server's page registers no service
+worker (offline play is tried on the built site); `?sw=off` removes one
+registered before.
 
 ## Features
 
@@ -130,6 +146,7 @@ after changing its sources.
 | --- | --- | --- |
 | Launcher, and LibreQuake full or lite | done | |
 | Your own paks, mods, saves, configs and demos: add, import and export | done | on the launcher or in Options, Game data; paks, mods, saves and demos can be removed there |
+| A gamepad on the launcher and in Game data | done | the D-pad or left stick moves, A or Start presses, B closes Game data and pauses the launcher's download. Browsers don't let a pad open a file picker, so A there asks for a key, click or tap |
 | Maps and mods as a `.zip` or loose files in those pickers | done | mods need the registered Quake, maps alone don't; folders can't be picked or dropped |
 | Offline play and fast repeat launches | done | |
 | Install as an app, with icons and splash screens | done | relaunching the open app from a link is Chromium only; the manifest has no screenshots |
@@ -144,6 +161,11 @@ after changing its sources.
 
 ## Open issues
 
+- A link sets the game's rules only through `?map=`, `?skill=` and `?listen=`.
+  Not built: server cvars (`deathmatch`, `coop`, `teamplay`, `fraglimit`,
+  `timelimit`, `sv_*`) from the player's own link, clamped to
+  `GAME_OPTION_RANGES` and never saved, and `host_timescale` and `host_framerate`
+  offline only, clamped to 0.5 to 2.
 - A module that fails to load (not to run) in the entry script's own imports
   leaves the loading screen: no script of the page runs to report it.
 - The deployed site's Content Security Policy refuses a lobby at a `ws://` address.
@@ -161,7 +183,8 @@ after changing its sources.
 - The deployed site's policy, compression and CDN caching haven't been checked, nor
   LibreQuake's download from it since 27 November 2026, nor offline play on a
   device since the libraries were bundled. (unchecked)
-- Not tried: a real gamepad or VoiceOver on the launcher, and sound after a
+- Not tried: a real gamepad on the launcher or in Game data, VoiceOver on the
+  launcher, and sound after a
   start made with a gamepad alone, where nothing asks for a tap or a key.
   (unchecked)
 
@@ -177,7 +200,6 @@ after changing its sources.
 
 ## Design notes
 
-[librequake-content](../librequake-content.md) (the launcher's rules, storage,
-hosting and policy); [`apps/edge/client`](../../apps/edge/client/README.md)
-(hosting and headers); [multiplayer-security](../audit/multiplayer-security.md)
-(which URL parameters are safe, and why).
+[games](games.md#librequake) (LibreQuake's download, storage and hosting);
+[`apps/edge/client`](../../apps/edge/client/README.md)
+(hosting and headers).

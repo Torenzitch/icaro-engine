@@ -7,12 +7,7 @@ import { HostEndGame, HostError } from "../util/host_error.ts";
 import { sprintf } from "../console/sprintf.ts";
 import { ca_connected, clientHostState } from "./client_port.ts";
 import { hostServerState } from "./server_port.ts";
-import {
-  clQcvm,
-  prClearProgs,
-  prSwitchQCVM,
-  svQcvm,
-} from "../vm/progs_state.ts";
+import { clQcvm, prClearProgs, prSwitchQCVM, svQcvm } from "../vm/progs.ts";
 import { localServer, localServerLink } from "./local_server.ts";
 import { netForgetRefused } from "../net/driver.ts";
 
@@ -43,12 +38,13 @@ export function hostError(error: string, ...args: unknown[]): never {
   // would make the next hostError fatal
   try {
     // Ironwail: the error may come from a client program (CSQC); the shutdown
-    // below runs the server's. The client program is dropped without running
-    // more of it (CSQC_Shutdown's error here would be a recursive hostError);
-    // clDisconnect tidies up after it.
+    // below runs the server's. The client program is unloaded without running
+    // more of it (CSQC_Shutdown's error here would be a recursive hostError):
+    // its files are saved and what its builtins held freed with it, and
+    // clDisconnect tidies up what is not the VM's.
     prSwitchQCVM(null);
     svQcvm.prDepth = 0;
-    if (clQcvm.progs !== null) prClearProgs(clQcvm);
+    prClearProgs(clQcvm);
 
     const clhost = clientHostState.host;
     if (clhost !== null) {
@@ -60,6 +56,9 @@ export function hostError(error: string, ...args: unknown[]): never {
     if (localServer().active) {
       hostShutdownServer(false);
     }
+    // an error while the server's progs loads, or one raised with the server
+    // not active, has no shutdown to unload it
+    prClearProgs(svQcvm);
 
     if (clhost !== null) {
       clhost.clDisconnect();

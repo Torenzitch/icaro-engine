@@ -2,28 +2,21 @@
 
 Icaro is an engine for web games you share with a link and play together on most devices. Quake and its mods prove that it works: mods and maps must still load and play. It runs on Deno and must run well on low-end and high-end devices alike.
 
-## Layout
-
-The tree is `apps/` (`web`, `room-server`, `lobby`, `edge`, `headless`), `src/` with one folder per job (`sim`, `vm`, `game-api`, `server`, `client`, `host`, `fx`, `fs`, `console`, `ui`, `audio`, `net`, `render`, `platform`, `games`, `util`, `wire`), `vendor/`, `content/base/`, `tools/` and `tests/`. `tools/layer_graph.js` assigns each file its layer (by folder; `LAYERS` rows for the exceptions).
-
 ## Rules
 
-- **Fidelity**: ported code may deviate from its reference; note a deliberate deviation in a comment and the PR body. Keep what content and players see: cvar and console command names, QuakeC builtins and fields, saved keys, and file-format constants (`LUMP_*`).
-- **Names**: code is named by its job, in TypeScript (`camelCase`, `PascalCase`); names that players or content see keep the reference's spelling. Cite the source a port traces to with `@see` in its JSDoc, engine path then C name: `@see WinQuake/sv_phys.c SV_Physics_Toss`. Find a port with `rg "@see .*\bSV_Physics_Toss\b" src`.
-- **Origin**: every `src/` file has a header line within its first 15 lines, `// Origin: Icaro` or `// Origin:` followed by the sources it ports, separated by `; `, each as engine and repository path (`WinQuake/sv_phys.c`); `rg --files-without-match 'Origin: ' src` lists files that lack one.
-- **Layers**: `deno task layers` enforces the import direction, and its errors name the fix; the rows live in `tools/layer_graph.js`.
-- **Golden Rule #2**: explicit null checks (`x !== null`), not falsy checks. **#4**: no allocations in per-frame or per-call hot paths; pre-allocate module-level scratch buffers.
+- **Fidelity**: note a deliberate deviation from the reference in a comment and the PR body. Keep what content and players see: cvar and console command names, QuakeC builtins and fields, saved keys, and file-format constants (`LUMP_*`).
+- **Null checks**: explicit (`x !== null`), not falsy checks.
+- **Hot paths**: no allocations in per-frame or per-call hot paths; pre-allocate module-level scratch buffers.
 - **Deno only**: npm packages come in through `npm:`. Prefer standard Web APIs, then established libraries (`jsr:@std/*` first), over our own code. One import map, in the root `deno.json`; `apps/room-server/deno.json` only sets compiler options and inherits that map.
-- **Tests**: `Deno.test` with `@std/assert` and `@std/testing`. Test behaviour, not how the code is built. A fix extends an existing test where one covers the area; add a new one only where none does. Merging or deleting duplicate tests is welcome in any PR that touches them. A test goes in the test file of the module it covers, not in a new file per fix; a new file, for a module that has none, is `tests/<folder>/<module>_test.ts` for `src/<folder>/<module>.ts`. One file: `deno test --no-check --preload=tests/support/preload.ts --allow-read --allow-write --allow-env=ICARO_DATA,HOME,USERPROFILE tests/<folder>/<name>_test.ts`. Exceptions and support rules: [tests/README.md](tests/README.md). Tests cover logic only; rendering, audio and touch need `icaro-browser-check`. Say if you didn't run one.
-- **Dev tools**: `apps/headless/dev/` is engine-side only; nothing the game or the servers run imports it. Benchmark checksums in `tools/bench/` change only when behaviour does.
+- **Tests**: `deno task test` checks where a test file goes; how to run one and the exceptions: [tests/README.md](tests/README.md). Tests cover logic only; rendering, audio and touch need `icaro-browser-check`. Say if you didn't run one.
+- **Dev tools**: `apps/headless/dev/` loads only in `agent-mcp`'s `dev` sessions (the headless child, or the page a browser session drives) and in scripts under `tools/` and tests under `apps/headless/tests/dev/`; the game a player loads, the room server, the `agent-mcp` process and its `play` and `benchmark` sessions never import it. Benchmark checksums in `tools/bench/` change only when behaviour does.
 - **Pre-release**: write no compatibility code for saves, settings or demos from older Icaro builds.
 - **Untrusted input**: URL parameters use an explicit allowlist; remote `stuffcmd` is filtered and never saved.
 - Mission packs, state objects, module globals and import cycles: see [codebase](docs/wiki/codebase.md).
 
 ## Game data
 
-- Never commit a `.pak` (CI fails). Deploy only Icaro's two built paks, and in a fork its own game directory's.
-- Never commit or publicly deploy id or commercial data (`id1`, `hipnotic`, `rogue`, `rerelease`, `mg1`, `dopa`, `ctf`) or `apps/web/static/music/`. The exception is Quake's public-domain palette (`THIRD_PARTY.md`).
+- CI fails on a tracked `.pak` or anything in the game-data folders `.gitignore` lists. Never deploy id or commercial data or `apps/web/static/music/` publicly; deploy only Icaro's two built paks, and in a fork its own game directory's. The exception is Quake's public-domain palette (`THIRD_PARTY.md`).
 - Never commit `base-render` previews. After a QuakeC change, commit `progs.dat` and `progs.sha256` together.
 - Layout, search order, flags and `icaro-module.txt`: [platform](docs/wiki/platform.md), [games](docs/wiki/games.md), [web](docs/wiki/web.md).
 

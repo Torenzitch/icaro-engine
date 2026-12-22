@@ -6,6 +6,7 @@
 import {
   BLOCK_HEIGHT,
   type CoronaList,
+  type DlightList,
   type InstanceTable,
   type LightmapChanges,
   LM_DLIGHT,
@@ -57,6 +58,8 @@ export function newInstanceTable(rows: number): InstanceTable {
     right: new Float32Array(rows * 3),
     up: new Float32Array(rows * 3),
     extents: new Float32Array(rows * 4),
+    portal: new Int8Array(rows),
+    portalDepth: new Float32Array(rows),
   };
 }
 
@@ -67,6 +70,15 @@ export function newCoronaList(): CoronaList {
     radius: new Float32Array(MAX_DLIGHTS),
     color: new Float32Array(MAX_DLIGHTS * 3),
     count: 0,
+  };
+}
+
+/** A list with no light lit. */
+export function newDlightList(): DlightList {
+  return {
+    count: 0,
+    data: new Float32Array(MAX_DLIGHTS * 8),
+    clusters: new Uint32Array(0),
   };
 }
 
@@ -99,11 +111,15 @@ export function newViewRecord(): ViewRecord {
     refused: false,
     fullLight: 0,
     dynamicLightmaps: false,
+    dlightPixel: false,
     drawworld: true,
     viewsdrawn: 0,
     viewtarget: -1,
     skyMask: false,
     mirrorPlane: new Float32Array(4),
+    portalTarget: -1,
+    portalPlane: new Float32Array(4),
+    portalScale: 1,
     unlitMap: false,
     signon: false,
     vrbaseangles: new Float32Array(3),
@@ -120,6 +136,10 @@ export function newViewRecord(): ViewRecord {
     fogDensity: 0,
     fogColor,
     skyfog: 0,
+    fastSky: false,
+    skyAlpha: 1,
+    skyWind: new Float32Array(4),
+    oldWaterWave: 0,
   };
 }
 

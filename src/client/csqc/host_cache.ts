@@ -36,13 +36,12 @@ import {
   OFS_RETURN,
 } from "../../vm/opcodes.ts";
 import {
+  type Builtin,
   prGlobalFloat,
-  prGlobalString,
   prSetGlobalFloat,
   prSetGlobalInt,
-  prSetTempString,
 } from "../../vm/progs.ts";
-import type { Builtin } from "../../vm/progs_state.ts";
+import { prGlobalString, prSetTempString } from "../../vm/progs_strings.ts";
 
 /** The most rooms kept from a reply */
 const MAX_HOSTS = 256;

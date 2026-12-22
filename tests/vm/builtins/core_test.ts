@@ -1,4 +1,4 @@
-// builtins/core.ts: ftos and vtos number formats (FTEQW's, or id's with
+// builtins/strings.ts: ftos and vtos number formats (FTEQW's, or id's with
 // pr_brokenfloatconvert), and checkextension's record of
 // DP_SV_ROTATINGBMODEL.
 // @ts-nocheck: converted from JavaScript, not typed yet
@@ -6,12 +6,12 @@
 import { assertEqual } from "../../support/assert.ts";
 import {
   floatToString,
-  pfCheckextension,
-  pfCvarSet,
   pfFtos,
   pfVtos,
-  pr_brokenfloatconvert,
-} from "../../../src/vm/builtins/core.ts";
+} from "../../../src/vm/builtins/strings.ts";
+import { pfCheckextension } from "../../../src/vm/builtins/extensions.ts";
+import { pfCvarSet } from "../../../src/vm/builtins/cvars.ts";
+import { pr_brokenfloatconvert } from "../../../src/vm/progs_init.ts";
 import {
   formatFloat32Fixed,
   pfFormat51f,
@@ -22,8 +22,8 @@ import {
   prSetStringsData,
   STRINGTEMP_BUFFERS,
   STRINGTEMP_LENGTH,
-} from "../../../src/vm/progs.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+} from "../../../src/vm/progs_strings.ts";
+import { qcvm } from "../../../src/vm/progs.ts";
 import { conSetPrintFunctions } from "../../../src/console/print.ts";
 import { sprintf } from "../../../src/console/sprintf.ts";
 import { cvarRegisterVariable } from "../../../src/console/cvar.ts";

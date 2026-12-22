@@ -35,22 +35,11 @@ import {
   STAT_TOTALMONSTERS,
 } from "../../sim/limits.ts";
 import { STAT_TOTALSECRETS, VERSION } from "../../sim/limits.ts";
-import {
-  PICFLAG_AUTO,
-  PICFLAG_BLOCK,
-  PICFLAG_NOLOAD,
-} from "../../platform/ports/draw_flags.ts";
-import type { GLPic } from "../../platform/ports/draw2d_port.ts";
 import { ca_connected, SIGNONS } from "../../host/client_port.ts";
 import { hostTiming } from "../../sim/frame_clock.ts";
 import { localServer } from "../../host/local_server.ts";
 import { keyState } from "../../console/keys/key_state.ts";
-import {
-  KEY_BINDMAPS,
-  KEY_COUNT,
-  keybindings,
-  keyLayers,
-} from "../../console/keys/tables.ts";
+import { KEY_BINDMAPS, KEY_COUNT } from "../../console/keys/tables.ts";
 import {
   keyKeynumToString,
   keyStringToKeynum,
@@ -62,6 +51,12 @@ import {
   comLoadFile,
 } from "../../fs/game_files.ts";
 import * as pf from "../../vm/builtins/core.ts";
+import * as pfCvars from "../../vm/builtins/cvars.ts";
+import * as pfExtensions from "../../vm/builtins/extensions.ts";
+import * as pfMath from "../../vm/builtins/math.ts";
+import * as pfStrings from "../../vm/builtins/strings.ts";
+import * as pfTokenize from "../../vm/builtins/tokenize.ts";
+import { pr_checkextension } from "../../vm/progs_init.ts";
 import {
   DEF_SAVEGLOBAL,
   ev_float,
@@ -75,13 +70,12 @@ import {
   OFS_PARM7,
   OFS_RETURN,
 } from "../../vm/opcodes.ts";
+import { edFindFunction, edFindGlobal } from "../../vm/edict.ts";
 import {
-  edFindFunction,
-  edFindGlobal,
   prAllocClientEdicts,
   prEnableAutocvars,
   prLoadClientProgs,
-} from "../../vm/edict.ts";
+} from "../../vm/progs_init.ts";
 import { prExecuteProgram } from "../../vm/exec.ts";
 import { pfAbort, pfFork, pfSleep, prThreadsRun } from "../../vm/thread.ts";
 import {
@@ -94,28 +88,27 @@ import {
   pfMemsetval,
 } from "../../vm/builtins/memalloc.ts";
 import {
-  prAppendString,
-  prEdictNum,
-  prGetString,
+  type Builtin,
+  clQcvm,
+  prClearProgs,
   prGlobalFloat,
-  prGlobalInt,
-  prGlobalString,
+  prGlobalStruct,
   prGlobalVector,
   prHostError,
   prSetGlobalFloat,
   prSetGlobalInt,
-  prSetTempString,
-  STRINGTEMP_LENGTH,
-} from "../../vm/progs.ts";
-import {
-  type Builtin,
-  clQcvm,
-  prClearProgs,
-  prGlobalStruct,
   prSwitchQCVM,
   qcvm,
   svQcvm,
-} from "../../vm/progs_state.ts";
+} from "../../vm/progs.ts";
+import {
+  prAppendString,
+  prGetString,
+  prGlobalString,
+  prSetTempString,
+  STRINGTEMP_LENGTH,
+} from "../../vm/progs_strings.ts";
+import { prEdictNum } from "../../vm/edict_mem.ts";
 import {
   GAME_COOP,
   GAME_DEATHMATCH,
@@ -159,7 +152,7 @@ import {
   csqcDeltaUpdate,
 } from "./delta.ts";
 import { csqcFxClear, csqcFxRows, csqcLightsUpdate } from "./effects.ts";
-import { csqcDrawFlagged, csqcPolyClear, csqcPolyRows } from "./polygon.ts";
+import { csqcPolyClear, csqcPolyRows } from "./polygon.ts";
 import {
   csqcInputClear,
   csqcInputFromGlobals,
@@ -171,64 +164,27 @@ import {
   type InputCmd,
 } from "./input.ts";
 import {
-  csqcView,
   csqcViewAddEntities,
   csqcViewBeginFrame,
-  csqcViewBindTarget,
   csqcViewClearScene,
   csqcViewEndFrame,
+  csqcViewGet,
   csqcViewGetDarkplaces,
   csqcViewProject,
   csqcViewRender,
   csqcViewResetDarkplaces,
-  csqcViewScale,
+  csqcViewSet,
   csqcViewSetDarkplaces,
   csqcViewUnproject,
-  VF_ACTIVESEAT,
-  VF_AFOV,
-  VF_ANGLES,
-  VF_ANGLES_X,
   VF_ANGLES_Z,
   VF_CL_VIEWANGLES,
-  VF_CL_VIEWANGLES_X,
   VF_CL_VIEWANGLES_Z,
-  VF_DRAWCROSSHAIR,
-  VF_DRAWENGINESBAR,
-  VF_DRAWWORLD,
-  VF_FOV,
-  VF_FOV_X,
-  VF_FOV_Y,
-  VF_MAXDIST,
-  VF_MIN,
-  VF_MIN_X,
-  VF_MIN_Y,
-  VF_MINDIST,
   VF_ORIGIN,
-  VF_ORIGIN_X,
-  VF_ORIGIN_Z,
-  VF_SCREENPSIZE,
-  VF_SCREENVSIZE,
-  VF_SIZE,
-  VF_SIZE_X,
-  VF_SIZE_Y,
-  VF_SKYROOM_CAMERA,
-  VF_VIEWPORT,
-  VF_VRBASEORIENTATION,
 } from "./view.ts";
 import { csqcBindClear, csqcBindRows } from "./bind.ts";
-import {
-  csqcTargetClear,
-  VF_ENVMAP,
-  VF_RT_DESTCOLOUR0,
-  VF_RT_SOURCECOLOUR,
-} from "./target.ts";
+import { csqcTargetClear } from "./target.ts";
 import { csqcSkinRows } from "./skin.ts";
-import {
-  csqcFontClear,
-  csqcFontDraw,
-  csqcFontRows,
-  csqcFontWidth,
-} from "./font.ts";
+import { csqcFontClear, csqcFontRows } from "./font.ts";
 import { csqcBlobLoad, csqcBlobRows } from "./blob.ts";
 import { csqcLocClear, csqcLocRows } from "./location.ts";
 import {
@@ -249,11 +205,7 @@ import {
   csqcNetSignonBegun,
 } from "./net.ts";
 import { clCSQCCommonClear, csqcCommonRows } from "./shared.ts";
-import {
-  csqcFileRows,
-  csqcFilesClear,
-  csqcFilesSetDownloaded,
-} from "./files.ts";
+import { csqcFileRows, csqcFilesSetDownloaded } from "./files.ts";
 import { csqcHostcacheClear, csqcHostcacheRows } from "./host_cache.ts";
 import {
   csqcUriClear,
@@ -272,6 +224,7 @@ import {
 import { csqcSkelRows } from "./skeleton.ts";
 import { clFrame } from "../frame.ts";
 import { cl, cls } from "../session.ts";
+import { infoGetKey } from "../../console/info_string.ts";
 import { clIcaro } from "../net/parse/state.ts";
 import { clStuffTextIsLocal } from "../net/parse/stufftext.ts";
 import { csdlFrame, csdlReset, csdlStart } from "../net/csprogs_download.ts";
@@ -279,6 +232,12 @@ import { clState } from "../client_state.ts";
 import { MAX_BUILTINS } from "../../vm/builtins/core.ts";
 import { clientHostCalls } from "../host_calls.ts";
 import { csqcDraw } from "./draw_calls.ts";
+import {
+  csqcDrawfont,
+  csqcDrawLoad,
+  csqcDrawRows,
+  pfClDrawcolorcodedstring,
+} from "./draw.ts";
 import { clientScreen } from "../screen_calls.ts";
 
 /** host.c: blocks the loading of any csqc modules */
@@ -321,8 +280,6 @@ const csqc = {
   input_frame: 0,
   inputevent: 0,
   cltime: -1,
-  /** the float global `drawfont` (DarkPlaces): the font slot drawstring uses */
-  drawfont: -1,
   clframetime: -1,
   intermission: -1,
   intermission_time: -1,
@@ -495,286 +452,6 @@ function pfClRegistercommand(): void {
   // dispatcher says gamecode isn't running
   cmdAddCommand(name, null, 0, true);
   csqc.commands.push(name);
-}
-
-/**
- * drawcharacter #320 (pos, char, size, rgb, alpha)
- * @see Ironwail Quake/pr_cmds.c PF_cl_drawcharacter
- */
-function pfClDrawcharacter(): void {
-  const pos = prGlobalVector(OFS_PARM0);
-  const size = prGlobalVector(OFS_PARM2);
-  csqcDraw.drawCharacterEx(
-    pos[0],
-    pos[1],
-    size[0],
-    size[1],
-    prGlobalFloat(OFS_PARM1) & 0xff,
-    prGlobalVector(OFS_PARM3),
-    prGlobalFloat(OFS_PARM4),
-  );
-}
-
-/**
- * drawrawstring #321 (pos, text, size, rgb, alpha)
- * @see Ironwail Quake/pr_cmds.c PF_cl_drawrawstring
- */
-function pfClDrawrawstring(): void {
-  const text = prGlobalString(OFS_PARM1);
-  if (text === "") return;
-  const pos = prGlobalVector(OFS_PARM0);
-  const size = prGlobalVector(OFS_PARM2);
-  if (
-    csqcFontDraw(
-      csqcDrawfont(),
-      pos[0],
-      pos[1],
-      size[0],
-      size[1],
-      text,
-      prGlobalVector(OFS_PARM3),
-      prGlobalFloat(OFS_PARM4),
-      0,
-    )
-  ) return;
-  csqcDraw.drawRawStringEx(
-    pos[0],
-    pos[1],
-    size[0],
-    size[1],
-    text,
-    prGlobalVector(OFS_PARM3),
-    prGlobalFloat(OFS_PARM4),
-  );
-}
-
-/**
- * drawstring #326: drawrawstring with the \1 and \2 colour prefix
- * @see Ironwail Quake/pr_cmds.c PF_cl_drawstring
- */
-function pfClDrawstring(): void {
-  const text = prGlobalString(OFS_PARM1);
-  if (text === "") return;
-  const pos = prGlobalVector(OFS_PARM0);
-  const size = prGlobalVector(OFS_PARM2);
-  const first = text.charCodeAt(0);
-  if (
-    csqcFontDraw(
-      csqcDrawfont(),
-      pos[0],
-      pos[1],
-      size[0],
-      size[1],
-      text,
-      prGlobalVector(OFS_PARM3),
-      prGlobalFloat(OFS_PARM4),
-      first === 1 || first === 2 ? 1 : 0,
-    )
-  ) return;
-  csqcDraw.drawMarkupStringEx(
-    pos[0],
-    pos[1],
-    size[0],
-    size[1],
-    text,
-    prGlobalVector(OFS_PARM3),
-    prGlobalFloat(OFS_PARM4),
-  );
-}
-
-/**
- * drawcolorcodedstring #326 of a program built for FTE's or DarkPlaces'
- * header, which both give the number to it, where QSS gives it to
- * `drawstring`: (pos, text, size, [rgb,] alpha, flag), the colour being white
- * with five arguments. `^` codes change the colour. Deviation: the flag
- * (additive, modulate) is checked and not drawn with.
- * @see DarkPlaces clvm_cmds.c VM_drawcolorcodedstring
- * @see FTEQW engine/client/pr_csqc.c PF_CL_drawcolouredstring
- */
-function pfClDrawcolorcodedstring(): void {
-  const six = qcvm.prArgc >= 6;
-  const flag = prGlobalFloat(six ? OFS_PARM5 : OFS_PARM4) | 0;
-  if (flag < 0 || flag > 3) {
-    prSetGlobalFloat(OFS_RETURN, -2);
-    return;
-  }
-  const size = prGlobalVector(OFS_PARM2);
-  if (size[0] === 0 || size[1] === 0) {
-    prSetGlobalFloat(OFS_RETURN, -3);
-    return;
-  }
-  const text = prGlobalString(OFS_PARM1);
-  prSetGlobalFloat(OFS_RETURN, 1);
-  if (text === "") return;
-  const pos = prGlobalVector(OFS_PARM0);
-  csqcDraw.drawColorCodedStringEx(
-    pos[0],
-    pos[1],
-    size[0],
-    size[1],
-    text,
-    six ? prGlobalVector(OFS_PARM3) : WHITE,
-    prGlobalFloat(six ? OFS_PARM4 : OFS_PARM3),
-  );
-}
-
-const WHITE = new Float32Array([1, 1, 1]);
-
-/**
- * stringwidth #327 (text, usecolours, fontsize='8 8'). With FTE's or
- * DarkPlaces' header, usecolours leaves out the `^` codes.
- * @see Ironwail Quake/pr_cmds.c PF_cl_stringwidth
- */
-function pfClStringwidth(): void {
-  const charWidth = qcvm.prArgc > 2 ? prGlobalVector(OFS_PARM2)[0] : 8;
-  const charHeight = qcvm.prArgc > 2 ? prGlobalVector(OFS_PARM2)[1] : 8;
-  const text = prGlobalString(OFS_PARM0);
-  const colours = prGlobalFloat(OFS_PARM1) !== 0;
-  const first = text.charCodeAt(0);
-  const inFont = csqcFontWidth(
-    csqcDrawfont(),
-    charWidth,
-    charHeight,
-    text,
-    colours && (first === 1 || first === 2) ? 1 : 0,
-  );
-  if (inFont >= 0) {
-    prSetGlobalFloat(OFS_RETURN, inFont);
-    return;
-  }
-  prSetGlobalFloat(
-    OFS_RETURN,
-    colours && qcvm.prHeaderKind !== "profile" ?
-      charWidth * csqcDraw.drawColorCodedLength(text) :
-      csqcDraw.drawGetStringWidth(text, colours, charWidth),
-  );
-}
-
-/** The program's `drawfont`: the font slot drawstring uses (0, the default, if it has none) */
-function csqcDrawfont(): number {
-  return csqc.drawfont >= 0 ? qcvm.prGlobalsFloat[csqc.drawfont] : 0;
-}
-
-function csqcPic(parm: number): GLPic | null {
-  return csqcDraw.drawCachePicQC(prGlobalString(parm), PICFLAG_AUTO);
-}
-
-/**
- * drawpic #322 (pos, pic, size, rgb, alpha)
- * @see Ironwail Quake/pr_cmds.c PF_cl_drawpic
- */
-function pfClDrawpic(): void {
-  const pic = csqcPic(OFS_PARM1);
-  if (pic === null) return;
-  const pos = prGlobalVector(OFS_PARM0);
-  const size = prGlobalVector(OFS_PARM2);
-  csqcDraw.drawSubPicScaled(
-    pos[0],
-    pos[1],
-    size[0],
-    size[1],
-    pic,
-    0,
-    0,
-    1,
-    1,
-    prGlobalVector(OFS_PARM3),
-    prGlobalFloat(OFS_PARM4),
-  );
-}
-
-/**
- * drawsubpic #328 (pos, size, pic, srcpos, srcsize, rgb, alpha)
- * @see Ironwail Quake/pr_cmds.c PF_cl_drawsubpic
- */
-function pfClDrawsubpic(): void {
-  const pic = csqcPic(OFS_PARM2);
-  if (pic === null) return;
-  const pos = prGlobalVector(OFS_PARM0);
-  const size = prGlobalVector(OFS_PARM1);
-  const srcpos = prGlobalVector(OFS_PARM3);
-  const srcsize = prGlobalVector(OFS_PARM4);
-  csqcDraw.drawSubPicScaled(
-    pos[0],
-    pos[1],
-    size[0],
-    size[1],
-    pic,
-    srcpos[0],
-    srcpos[1],
-    srcsize[0],
-    srcsize[1],
-    prGlobalVector(OFS_PARM5),
-    prGlobalFloat(OFS_PARM6),
-  );
-}
-
-/**
- * drawfill #323 (pos, size, rgb, alpha)
- * @see Ironwail Quake/pr_cmds.c PF_cl_drawfill
- */
-function pfClDrawfill(): void {
-  const pos = prGlobalVector(OFS_PARM0);
-  const size = prGlobalVector(OFS_PARM1);
-  csqcDraw.drawFillEx(
-    pos[0],
-    pos[1],
-    size[0],
-    size[1],
-    prGlobalVector(OFS_PARM2),
-    prGlobalFloat(OFS_PARM3),
-  );
-}
-
-/**
- * drawsetcliparea #324 (x, y, width, height)
- * @see Ironwail Quake/pr_cmds.c PF_cl_drawsetclip
- */
-function pfClDrawsetcliparea(): void {
-  csqcDraw.drawSetClipRect(
-    prGlobalFloat(OFS_PARM0),
-    prGlobalFloat(OFS_PARM1),
-    prGlobalFloat(OFS_PARM2),
-    prGlobalFloat(OFS_PARM3),
-  );
-}
-
-/**
- * iscachedpic #316
- * @see Ironwail Quake/pr_cmds.c PF_cl_iscachedpic
- */
-function pfClIscachedpic(): void {
-  const pic = csqcDraw.drawCachePicQC(
-    prGlobalString(OFS_PARM0),
-    PICFLAG_NOLOAD,
-  );
-  prSetGlobalFloat(OFS_RETURN, pic !== null ? 1 : 0);
-}
-
-/**
- * precache_pic #317 (name, flags): the name, or null if it can't block
- * @see Ironwail Quake/pr_cmds.c PF_cl_precachepic
- */
-function pfClPrecachePic(): void {
-  const flags = qcvm.prArgc > 1 ? prGlobalFloat(OFS_PARM1) >>> 0 : 0;
-  const name = prGlobalInt(OFS_PARM0);
-  const pic = csqcDraw.drawCachePicQC(prGlobalString(OFS_PARM0), flags);
-  prSetGlobalInt(
-    OFS_RETURN,
-    pic === null && (flags & PICFLAG_BLOCK) !== 0 ? 0 : name,
-  );
-}
-
-/**
- * drawgetimagesize #318
- * @see Ironwail Quake/pr_cmds.c PF_cl_getimagesize
- */
-function pfClDrawgetimagesize(): void {
-  const pic = csqcPic(OFS_PARM0);
-  const ret = prGlobalVector(OFS_RETURN);
-  ret[0] = pic !== null ? pic.width : 0;
-  ret[1] = pic !== null ? pic.height : 0;
-  ret[2] = 0;
 }
 
 /** A stat number from a float parm, or -1 out of range */
@@ -1027,8 +704,8 @@ function pfClGetkeybind(): void {
   if (!(bindmap >= 0 && bindmap < KEY_BINDMAPS)) bindmap = 0;
   let bound: string | null = null;
   if (keynum >= 0 && keynum < KEY_COUNT) {
-    bound = keyLayers[bindmap][keynum];
-    if (bound === null && bindmap === 0) bound = keybindings[keynum];
+    bound = keyState.keyLayers[bindmap][keynum];
+    if (bound === null && bindmap === 0) bound = keyState.keybindings[keynum];
   }
   prSetGlobalInt(OFS_RETURN, prSetTempString(bound ?? ""));
 }
@@ -1039,7 +716,7 @@ function csqcKeysForCommand(command: string, max: number): number[] {
   const l = command.length;
   const hasSpace = command.includes(" ");
   for (let j = 0; j < KEY_COUNT && keys.length < max; j++) {
-    const b = keybindings[j];
+    const b = keyState.keybindings[j];
     if (b === null || b === undefined || b === "") continue;
     if (!b.startsWith(command)) continue;
     if (b.length === l || (!hasSpace && (b[l] === " " || b[l] === "\t"))) {
@@ -1102,8 +779,12 @@ function pfClIsserver(): void {
 }
 
 /**
- * The value of a serverkey, or null for one the client doesn't know. Icaro
- * has no serverinfo string: constate and what the client state holds.
+ * The value of a serverkey, or null for one the client doesn't know:
+ * constate, a few keys from what the client state holds, and the rest from
+ * the serverinfo the server sent (cl.serverinfo). Deviation: Quakespasm-Spiked
+ * reads deathmatch, coop, maxclients and the *csprogs keys from its
+ * serverinfo too; Icaro's server sends the csprogs hash in its serverinfo
+ * message instead, and maxclients isn't a serverinfo key on either.
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_cl_serverkey_internal
  */
 function csqcServerKey(key: string): string | null {
@@ -1125,8 +806,10 @@ function csqcServerKey(key: string): string | null {
         "0x" + clIcaro.csprogsHash.toString(16);
     case "*csprogssize":
       return clIcaro.csprogsSize === 0 ? "" : String(clIcaro.csprogsSize);
-    default:
-      return null;
+    default: {
+      const value = infoGetKey(cl.serverinfo, key);
+      return value !== "" ? value : null;
+    }
   }
 }
 
@@ -1177,13 +860,6 @@ function pfClObjerror(): void {
   );
 }
 
-/**
- * freepic #319. Deviation: nothing is freed; the picture cache is cleared
- * with the program.
- * @see FTEQW engine/client/pr_csqc.c PF_cs_freepic
- */
-function pfClFreepic(): void {}
-
 // the view -- Quakespasm-Spiked pr_ext.c
 
 /** puts the program's canvas on the 2D layer, as CSQC_DrawHud's */
@@ -1216,135 +892,34 @@ function pfClAddentities(): void {
 
 /**
  * setproperty #303 (property, ...): `setviewprop`
+ * Deviation: a program that isn't the server's (`csqc.full === false`) may not
+ * write VF_CL_VIEWANGLES, the player's aim, which getproperty already keeps
+ * from it. Quakespasm-Spiked and FTEQW gate only the read, though both take
+ * CSQC_Input_Frame from such a program so it can't write the input frame. On
+ * another's server its localcmd and cvar_set are a server's stuffed text,
+ * which can't turn the player either. VF_ORIGIN and VF_ANGLES stay writable:
+ * they move only the program's own scene, which a HUD may render.
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_cl_setproperty
  */
 function pfClSetproperty(): void {
   const prop = prGlobalFloat(OFS_PARM0) | 0;
-  const v = csqcView;
   const a = prGlobalVector(OFS_PARM1);
-  const f = a[0];
+
+  if (
+    csqc.full === false && prop >= VF_CL_VIEWANGLES &&
+    prop <= VF_CL_VIEWANGLES_Z
+  ) {
+    conPrintf(
+      "PF_setproperty(%i): not allowed to access game properties\n",
+      prop,
+    );
+    return;
+  }
 
   // DarkPlaces' header numbers the fog where FTE's has other properties
   if (qcvm.prHeaderKind === "dp" && csqcViewSetDarkplaces(prop, a)) return;
 
-  switch (prop) {
-    case VF_MIN:
-      v.minX = a[0];
-      v.minY = a[1];
-      break;
-    case VF_MIN_X:
-      v.minX = f;
-      break;
-    case VF_MIN_Y:
-      v.minY = f;
-      break;
-    case VF_SIZE:
-      v.sizeX = a[0];
-      v.sizeY = a[1];
-      break;
-    case VF_SIZE_X:
-      v.sizeX = f;
-      break;
-    case VF_SIZE_Y:
-      v.sizeY = f;
-      break;
-    case VF_VIEWPORT: {
-      const size = prGlobalVector(OFS_PARM2);
-      v.minX = a[0];
-      v.minY = a[1];
-      v.sizeX = size[0];
-      v.sizeY = size[1];
-      break;
-    }
-    case VF_FOV:
-      v.fovX = a[0];
-      v.fovY = a[1];
-      break;
-    case VF_FOV_X:
-      v.fovX = f;
-      break;
-    case VF_FOV_Y:
-      v.fovY = f;
-      break;
-    case VF_ORIGIN:
-      v.origin.set(a);
-      break;
-    case VF_ORIGIN_X:
-    case VF_ORIGIN_X + 1:
-    case VF_ORIGIN_Z:
-      v.origin[prop - VF_ORIGIN_X] = f;
-      break;
-    case VF_ANGLES:
-      v.angles.set(a);
-      break;
-    case VF_ANGLES_X:
-    case VF_ANGLES_X + 1:
-    case VF_ANGLES_Z:
-      v.angles[prop - VF_ANGLES_X] = f;
-      break;
-    case VF_DRAWWORLD:
-      clFrame.drawworld = f !== 0;
-      break;
-    case VF_DRAWENGINESBAR:
-      v.drawsbar = f !== 0;
-      break;
-    case VF_DRAWCROSSHAIR:
-      v.drawcrosshair = f !== 0;
-      break;
-    case VF_CL_VIEWANGLES:
-      cl.viewangles.set(a);
-      break;
-    case VF_CL_VIEWANGLES_X:
-    case VF_CL_VIEWANGLES_X + 1:
-    case VF_CL_VIEWANGLES_Z:
-      cl.viewangles[prop - VF_CL_VIEWANGLES_X] = f;
-      break;
-    case VF_ACTIVESEAT:
-      if (f !== 0) conPrintf("VF_ACTIVESEAT: splitscreen not supported\n");
-      break;
-    case VF_AFOV:
-      v.afov = f;
-      break;
-    case VF_SKYROOM_CAMERA:
-      // FTEQW: the skyroom is drawn from this place, whatever the map says,
-      // turned by an optional axis and angle
-      clFrame.skycamera.set(a);
-      if (qcvm.prArgc >= 4) {
-        clFrame.skyspin.set(prGlobalVector(OFS_PARM2));
-        clFrame.skyspin[3] = prGlobalFloat(OFS_PARM3);
-      } else {
-        clFrame.skyspin.fill(0);
-      }
-      clFrame.skycameraon = true;
-      break;
-    case VF_RT_DESTCOLOUR0:
-      csqcViewBindTarget(
-        prGlobalString(OFS_PARM1),
-        qcvm.prArgc >= 4,
-        qcvm.prArgc >= 3 ? prGlobalFloat(OFS_PARM2) : 1,
-        qcvm.prArgc >= 4 ? prGlobalVector(OFS_PARM3)[0] : 0,
-        qcvm.prArgc >= 4 ? prGlobalVector(OFS_PARM3)[1] : 0,
-      );
-      break;
-    case VF_VRBASEORIENTATION:
-      clFrame.vrbaseangles.set(a);
-      clFrame.vrbaseorigin.set(prGlobalVector(OFS_PARM2));
-      clFrame.vrbaseknown = true;
-      break;
-    default:
-      if (prop >= VF_RT_SOURCECOLOUR && prop <= VF_ENVMAP) {
-        // nothing here samples them, or draws into more than one target
-        if (v.targetsIgnored === false) {
-          v.targetsIgnored = true;
-          conPrintf(
-            "setviewprop: only VF_RT_DESTCOLOUR0 is drawn into or from\n",
-          );
-        }
-        break;
-      }
-      conPrintf("PF_m_setproperty: unsupported property %i\n", prop);
-      break;
-  }
+  csqcViewSet(prop, a);
 }
 
 /**
@@ -1357,7 +932,6 @@ function pfClSetproperty(): void {
  */
 function pfClGetproperty(): void {
   const prop = prGlobalFloat(OFS_PARM0) | 0;
-  const v = csqcView;
   const ret = prGlobalVector(OFS_RETURN);
   ret[0] = ret[1] = ret[2] = 0;
 
@@ -1375,102 +949,7 @@ function pfClGetproperty(): void {
 
   if (qcvm.prHeaderKind === "dp" && csqcViewGetDarkplaces(prop, ret)) return;
 
-  switch (prop) {
-    case VF_MIN:
-      ret[0] = v.minX;
-      ret[1] = v.minY;
-      break;
-    case VF_MIN_X:
-      ret[0] = v.minX;
-      break;
-    case VF_MIN_Y:
-      ret[0] = v.minY;
-      break;
-    case VF_SIZE:
-      ret[0] = v.sizeX;
-      ret[1] = v.sizeY;
-      break;
-    case VF_SIZE_X:
-      ret[0] = v.sizeX;
-      break;
-    case VF_SIZE_Y:
-      ret[0] = v.sizeY;
-      break;
-    case VF_FOV:
-      ret[0] = v.fovX;
-      ret[1] = v.fovY;
-      break;
-    case VF_FOV_X:
-      ret[0] = v.fovX;
-      break;
-    case VF_FOV_Y:
-      ret[0] = v.fovY;
-      break;
-    case VF_ORIGIN:
-      ret.set(v.origin);
-      break;
-    case VF_ORIGIN_X:
-    case VF_ORIGIN_X + 1:
-    case VF_ORIGIN_Z:
-      ret[0] = v.origin[prop - VF_ORIGIN_X];
-      break;
-    case VF_ANGLES:
-      ret.set(v.angles);
-      break;
-    case VF_ANGLES_X:
-    case VF_ANGLES_X + 1:
-    case VF_ANGLES_Z:
-      ret[0] = v.angles[prop - VF_ANGLES_X];
-      break;
-    case VF_DRAWWORLD:
-      ret[0] = clFrame.drawworld ? 1 : 0;
-      break;
-    case VF_DRAWENGINESBAR:
-      ret[0] = v.drawsbar ? 1 : 0;
-      break;
-    case VF_DRAWCROSSHAIR:
-      ret[0] = v.drawcrosshair ? 1 : 0;
-      break;
-    case VF_MINDIST:
-      ret[0] = 4; // NEARCLIP
-      break;
-    case VF_MAXDIST:
-      ret[0] = cvarVariableValue("gl_farclip");
-      break;
-    case VF_SKYROOM_CAMERA:
-      if (clFrame.skycameraon) ret.set(clFrame.skycamera);
-      break;
-    case VF_VRBASEORIENTATION:
-      if (clFrame.vrbaseknown) ret.set(clFrame.vrbaseangles);
-      break;
-    case VF_CL_VIEWANGLES:
-      ret.set(cl.viewangles);
-      break;
-    case VF_CL_VIEWANGLES_X:
-    case VF_CL_VIEWANGLES_X + 1:
-    case VF_CL_VIEWANGLES_Z:
-      ret[0] = cl.viewangles[prop - VF_CL_VIEWANGLES_X];
-      break;
-    case VF_ACTIVESEAT:
-      break;
-    case VF_AFOV:
-      ret[0] = v.afov;
-      break;
-    case VF_SCREENVSIZE:
-      ret[0] = csqcDraw.drawGetVirtualWidth();
-      ret[1] = csqcDraw.drawGetVirtualHeight();
-      break;
-    case VF_SCREENPSIZE: {
-      // the canvas is the program's while it draws
-      const s = csqcViewScale();
-      ret[0] = csqcDraw.drawGetVirtualWidth() * s;
-      ret[1] = csqcDraw.drawGetVirtualHeight() * s;
-      break;
-    }
-    default:
-      conPrintf("PF_getproperty(%i): unsupported property\n", prop);
-      break;
-  }
+  csqcViewGet(prop, ret);
 }
 
 /**
@@ -1501,11 +980,6 @@ function pfClUnproject(): void {
 }
 
 /**
- * The client's rows of Ironwail's builtin table: its PF_BOTH and PF_CSQC
- * ones. A number of 0 counts down from MAX_BUILTINS - 2, in this order, and
- * is reached by name ("= #0"). Every other number is pfFixme.
- */
-/**
  * float(string name) builtin_find = #100: the number the program's builtin
  * of that name has, or 0
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_builtinsupported
@@ -1530,71 +1004,58 @@ const csqcRows: [string, Builtin, number][] = [
   ["memsetval", pfMemsetval, 389], // void(__variant *dst, float ofs, __variant val)
   ["memptradd", pfMemptradd, 390], // __variant*(__variant *base, int ofs)
   ["break", pfClBreak, 6],
-  ["random", pf.pfRandom, 7],
-  ["normalize", pf.pfNormalize, 9],
+  ["random", pfMath.pfRandom, 7],
+  ["normalize", pfMath.pfNormalize, 9],
   ["error", pfClError, 10],
   ["objerror", pfClObjerror, 11],
-  ["vlen", pf.pfVlen, 12],
-  ["vectoyaw", pf.pfVectoyaw, 13],
+  ["vlen", pfMath.pfVlen, 12],
+  ["vectoyaw", pfMath.pfVectoyaw, 13],
   ["dprint", pf.pfDprint, 25],
-  ["ftos", pf.pfFtos, 26],
-  ["vtos", pf.pfVtos, 27],
+  ["ftos", pfStrings.pfFtos, 26],
+  ["vtos", pfStrings.pfVtos, 27],
   ["traceon", pf.pfTraceon, 29],
   ["traceoff", pf.pfTraceoff, 30],
-  ["rint", pf.pfRint, 36],
-  ["floor", pf.pfFloor, 37],
-  ["ceil", pf.pfCeil, 38],
-  ["fabs", pf.pfFabs, 43],
-  ["cvar", pf.pfCvar, 45],
+  ["rint", pfMath.pfRint, 36],
+  ["floor", pfMath.pfFloor, 37],
+  ["ceil", pfMath.pfCeil, 38],
+  ["fabs", pfMath.pfFabs, 43],
+  ["cvar", pfCvars.pfCvar, 45],
   ["localcmd", pfClLocalcmd, 46],
-  ["vectoangles", pf.pfVectoangles, 51],
-  ["sin", pf.pfSin, 60],
-  ["cos", pf.pfCos, 61],
-  ["sqrt", pf.pfSqrt, 62],
-  ["etos", pf.pfEtos, 65],
+  ["vectoangles", pfMath.pfVectoangles, 51],
+  ["sin", pfMath.pfSin, 60],
+  ["cos", pfMath.pfCos, 61],
+  ["sqrt", pfMath.pfSqrt, 62],
+  ["etos", pfStrings.pfEtos, 65],
   ["cvar_set", pfClCvarSet, 72],
-  ["stof", pf.pfStof, 81],
-  ["min", pf.pfMin, 94],
-  ["max", pf.pfMax, 95],
-  ["bound", pf.pfBound, 96],
-  ["pow", pf.pfPow, 97],
-  ["checkextension", pf.pfCheckextension, 99],
+  ["stof", pfStrings.pfStof, 81],
+  ["min", pfMath.pfMin, 94],
+  ["max", pfMath.pfMax, 95],
+  ["bound", pfMath.pfBound, 96],
+  ["pow", pfMath.pfPow, 97],
+  ["checkextension", pfExtensions.pfCheckextension, 99],
   ["builtin_find", pfClBuiltinFind, 100],
-  ["strlen", pf.pfStrlen, 114],
-  ["strcat", pf.pfStrcat, 115],
-  ["substring", pf.pfSubstring, 116],
-  ["stov", pf.pfStov, 117],
-  ["strzone", pf.pfStrzone, 118],
-  ["strunzone", pf.pfStrunzone, 119],
-  ["strstrofs", pf.pfStrstrofs, 221],
-  ["str2chr", pf.pfStr2chr, 222],
-  ["chr2str", pf.pfChr2str, 223],
-  ["strconv", pf.pfStrconv, 224],
-  ["strpad", pf.pfStrpad, 225],
-  ["infoadd", pf.pfInfoadd, 226],
-  ["infoget", pf.pfInfoget, 227],
-  ["strncmp", pf.pfStrncmp, 228],
-  ["strcasecmp", pf.pfStrncasecmp, 229],
-  ["strncasecmp", pf.pfStrncasecmp, 230],
-  ["mod", pf.pfMod, 245],
-  ["ftoi", pf.pfFtoi, 0],
-  ["itof", pf.pfItof, 0],
+  ["strlen", pfStrings.pfStrlen, 114],
+  ["strcat", pfStrings.pfStrcat, 115],
+  ["substring", pfStrings.pfSubstring, 116],
+  ["stov", pfStrings.pfStov, 117],
+  ["strzone", pfStrings.pfStrzone, 118],
+  ["strunzone", pfStrings.pfStrunzone, 119],
+  ["strstrofs", pfStrings.pfStrstrofs, 221],
+  ["str2chr", pfStrings.pfStr2chr, 222],
+  ["chr2str", pfStrings.pfChr2str, 223],
+  ["strconv", pfStrings.pfStrconv, 224],
+  ["strpad", pfStrings.pfStrpad, 225],
+  ["infoadd", pfCvars.pfInfoadd, 226],
+  ["infoget", pfCvars.pfInfoget, 227],
+  ["strncmp", pfStrings.pfStrncmp, 228],
+  ["strcasecmp", pfStrings.pfStrncasecmp, 229],
+  ["strncasecmp", pfStrings.pfStrncasecmp, 230],
+  ["mod", pfMath.pfMod, 245],
+  ["ftoi", pfStrings.pfFtoi, 0],
+  ["itof", pfStrings.pfItof, 0],
   ["checkcommand", pf.pfCheckcommand, 294],
   ["findkeysforcommand", pfClFindkeysforcommand, 521],
   ["findkeysforcommandex", pfClFindkeysforcommandex, 0],
-  ["iscachedpic", pfClIscachedpic, 316],
-  ["precache_pic", pfClPrecachePic, 317],
-  ["drawgetimagesize", pfClDrawgetimagesize, 318],
-  ["freepic", pfClFreepic, 319],
-  ["drawcharacter", csqcDrawFlagged(pfClDrawcharacter, 6, OFS_PARM5), 320],
-  ["drawrawstring", csqcDrawFlagged(pfClDrawrawstring, 6, OFS_PARM5), 321],
-  ["drawpic", csqcDrawFlagged(pfClDrawpic, 6, OFS_PARM5), 322],
-  ["drawfill", csqcDrawFlagged(pfClDrawfill, 5, OFS_PARM4), 323],
-  ["drawsetcliparea", pfClDrawsetcliparea, 324],
-  ["drawresetcliparea", () => csqcDraw.drawResetClipping(), 325],
-  ["drawstring", csqcDrawFlagged(pfClDrawstring, 6, OFS_PARM5), 326],
-  ["stringwidth", pfClStringwidth, 327],
-  ["drawsubpic", csqcDrawFlagged(pfClDrawsubpic, 8, OFS_PARM7), 328],
   ["getstati", pfClGetstati, 330],
   ["getstatf", pfClGetstatf, 331],
   ["getstats", pfClGetstats, 332],
@@ -1619,25 +1080,31 @@ const csqcRows: [string, Builtin, number][] = [
   ["getproperty", pfClGetproperty, 309],
   ["unproject", pfClUnproject, 310],
   ["project", pfClProject, 311],
-  ["vectorvectors", pf.pfVectorvectors, 432],
-  ["tokenize", pf.pfTokenize, 441],
-  ["argv", pf.pfArgV, 442],
-  ["argc", pf.pfArgC, 0],
-  ["asin", pf.pfAsin, 471],
-  ["acos", pf.pfAcos, 472],
-  ["atan", pf.pfAtan, 473],
-  ["atan2", pf.pfAtan2, 474],
-  ["tan", pf.pfTan, 475],
-  ["tokenize_console", pf.pfTokenizeConsole, 514],
-  ["sprintf", pf.pfSprintf, 627],
+  ["vectorvectors", pfMath.pfVectorvectors, 432],
+  ["tokenize", pfTokenize.pfTokenize, 441],
+  ["argv", pfTokenize.pfArgV, 442],
+  ["argc", pfTokenize.pfArgC, 0],
+  ["asin", pfMath.pfAsin, 471],
+  ["acos", pfMath.pfAcos, 472],
+  ["atan", pfMath.pfAtan, 473],
+  ["atan2", pfMath.pfAtan2, 474],
+  ["tan", pfMath.pfTan, 475],
+  ["tokenize_console", pfTokenize.pfTokenizeConsole, 514],
+  ["sprintf", pfStrings.pfSprintf, 627],
   // Quakespasm-Spiked's, offered by FTE_QC_CROSSPRODUCT
-  ["crossproduct", pf.pfCrossproduct, 0],
+  ["crossproduct", pfMath.pfCrossproduct, 0],
 ];
 
 let csqcBuiltinTable: Builtin[] | null = null;
 const csqcBuiltinNumbers = new Map<string, number>();
 
-// built at the first load, not at import: the modules it names are in cycles
+/**
+ * The client's rows of Ironwail's builtin table: its PF_BOTH and PF_CSQC
+ * ones. A number of 0 counts down from MAX_BUILTINS - 2, in this order, and
+ * is reached by name ("= #0"). Every other number is pfFixme. Built at the
+ * first load, so a client that loads no program builds none; none of the
+ * modules it names is in a runtime import cycle.
+ */
 function csqcBuiltins(): Builtin[] {
   if (csqcBuiltinTable !== null) return csqcBuiltinTable;
 
@@ -1646,6 +1113,7 @@ function csqcBuiltins(): Builtin[] {
   for (
     const rows of [
       csqcRows,
+      csqcDrawRows,
       csqcEntRows,
       csqcFxRows,
       csqcInputRows,
@@ -1654,7 +1122,6 @@ function csqcBuiltins(): Builtin[] {
       csqcAudioRows,
       csqcCommonRows,
       csqcFileRows,
-      csqcCommonRows,
       csqcPolyRows,
       csqcFontRows,
       csqcSkinRows,
@@ -1758,7 +1225,7 @@ export function clLoadCSProgs(): void {
 
   // only try to use csqc if qc extensions are enabled
   if (
-    pf.pr_checkextension.value === 0 || cl_nocsqc.value !== 0 ||
+    pr_checkextension.value === 0 || cl_nocsqc.value !== 0 ||
     clState.clRenderer === null
   ) {
     return;
@@ -1875,7 +1342,7 @@ export function clLoadCSProgsFrom(
     // runs only for the server's own program: it could hide a server's text
     csqc.parse_stuffcmd = csqc.full ? csqcFunction("CSQC_Parse_StuffCmd") : 0;
     csqc.cltime = csqcFloatGlobal("cltime");
-    csqc.drawfont = csqcFloatGlobal("drawfont");
+    csqcDrawLoad(csqcFloatGlobal("drawfont"));
     csqc.clframetime = csqcFloatGlobal("clframetime");
     csqc.intermission = csqcFloatGlobal("intermission");
     csqc.intermission_time = csqcFloatGlobal("intermission_time");
@@ -1893,7 +1360,7 @@ export function clLoadCSProgsFrom(
     csqcFilesSetDownloaded(
       downloaded ? (programHash >>> 0).toString(16) : null,
     );
-    csqcInputInit();
+    csqcInputInit(csqc.full);
     csqcInfoLoad(csqcFunction, csqc.full, downloaded, csqcExecute, csqcCanHook);
     csqcBlobLoad(csqcPlayerKey, csqcServerKey);
     const consoleLink = csqcFunction("CSQC_ConsoleLink");
@@ -2015,7 +1482,6 @@ function clClearCSProgs(): void {
   csqcAudioClear();
   csqcInputClear();
   clCSQCCommonClear();
-  csqcFilesClear();
   csqcInfoClear();
   csqcConClear();
   csqcLocClear();
@@ -2366,15 +1832,21 @@ function csqcConsoleLink(fnum: number, text: string, info: string): boolean {
 }
 
 /**
- * CSQC_InputEvent(type, key, unicode, 0) for a key press or release: true when
- * the program swallowed it. `unicode` is the character a press types, 0 for a
+ * CSQC_InputEvent(type, key, unicode, device) for a key press or release: true
+ * when the program swallowed it. `device` is 0, or the number of the finger
+ * whose K_MOUSE1 this is. `unicode` is the character a press types, 0 for a
  * release or a key that types none; deviation: Quakespasm-Spiked always gives 0,
  * FTEQW gives the character, which csqctest's light editor reads to type a
  * value.
  * @see Quakespasm-Spiked Quake/keys.c CSQC_HandleKeyEvent
  * @see FTEQW engine/client/pr_csqc.c CSQC_KeyPress
  */
-function csqcKeyEvent(down: boolean, key: number, unicode: number): boolean {
+function csqcKeyEvent(
+  down: boolean,
+  key: number,
+  unicode: number,
+  device = 0,
+): boolean {
   if (csqcCanHook(csqc.inputevent) === false) return false;
 
   prSwitchQCVM(clQcvm);
@@ -2383,7 +1855,7 @@ function csqcKeyEvent(down: boolean, key: number, unicode: number): boolean {
     // x: the key, y: its character
     for (let p = 1; p <= 3; p++) {
       const v = prGlobalVector(OFS_PARM0 + p * 3);
-      v[0] = p === 1 ? keyNativeToQC(key) : p === 2 ? unicode : 0;
+      v[0] = p === 1 ? keyNativeToQC(key) : p === 2 ? unicode : device;
       v[1] = 0;
       v[2] = 0;
     }
@@ -2426,7 +1898,8 @@ const _cursor = new Float32Array(2);
 /**
  * CSQC_InputEvent for the mouse (types 2 and 3): the move of the mouse in
  * counts, or the cursor in the 2D surface's own units (width and height are
- * the CSS size of the pointer's surface). True when the program swallowed it.
+ * the CSS size of the pointer's surface). device is 0 for the mouse, or a
+ * finger's number from 1. True when the program swallowed it.
  * @see Quakespasm-Spiked Quake/in_sdl.c IN_MouseMove
  */
 export function csqcMouseEvent(
@@ -2435,6 +1908,7 @@ export function csqcMouseEvent(
   b: number,
   width = 0,
   height = 0,
+  device = 0,
 ): boolean {
   if (csqc.full === false || csqcCanHook(csqc.inputevent) === false) {
     return false;
@@ -2453,7 +1927,7 @@ export function csqcMouseEvent(
     prSetGlobalFloat(OFS_PARM0, type);
     for (let p = 1; p <= 3; p++) {
       const v = prGlobalVector(OFS_PARM0 + p * 3);
-      v[0] = p === 1 ? a : p === 2 ? b : 0;
+      v[0] = p === 1 ? a : p === 2 ? b : device;
       v[1] = 0;
       v[2] = 0;
     }
@@ -2499,7 +1973,12 @@ function csqcSetFrame(): void {
   csqcSetGlobal(csqc.intermission, cl.intermission);
   csqcSetGlobal(csqc.intermission_time, cl.completedTime);
   csqcSetCommandFrames();
-  csqcSetViewAngles(cl.viewangles);
+  // Only the server's program is given the player's aim, which getproperty's
+  // VF_CL_VIEWANGLES keeps from a HUD-only one; such a program keeps whatever
+  // it holds. As in FTEQW, whose CSQC_FindGlobals unlinks view_angles for a
+  // program without game access, and Quakespasm-Spiked, which sets it before
+  // CSQC_UpdateView (SCR_UpdateScreen) but not CSQC_DrawHud (Sbar_Draw).
+  if (csqc.full === true) csqcSetViewAngles(cl.viewangles);
   const g = prGlobalStruct();
   g.time = cl.time;
   g.frametime = hostTiming.hostFrametime;

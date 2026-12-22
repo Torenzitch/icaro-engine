@@ -111,12 +111,37 @@ export async function Dev_SessionOps(src, repo, line) {
       said = [];
       try {
         await agent.agentCommand(text);
-        return said.join("\n");
+        // as the headless child's cmd answers (session_child.ts)
+        return said.length > 0 ? said.join("\n") : "(no output)";
       } finally {
         said = null;
       }
     },
-    /** The observation text, or with format "json" its object */
+    /**
+     * A result's tics and state hash (sessions.ts DevResult): the tics since
+     * the page attached, and "" with no server Worker to hash, as in an
+     * older checkout (ref)
+     */
+    async stamp() {
+      return {
+        tic: agent.agentTics?.() ?? 0,
+        hash: (await agent.agentStateHashNow?.()) ?? "",
+      };
+    },
+    /** Stops a running step at its next tic; false clears the request */
+    cancel(on) {
+      agent.agentCancel?.(on);
+    },
+    /** The observation text by cursor (session_child.ts observe) */
+    observe({ ents, map, since = "unread" }) {
+      const data = {};
+      const text = agent.agentObserve({ ents, map, since, report: data });
+      return { text, data };
+    },
+    /**
+     * The observation text, or with format "json" its object, and data: the
+     * text's facts as fields, empty from an older checkout (ref)
+     */
     async step(action, tics, opts) {
       if (Number.isInteger(tics) === false || tics < 0 || tics > MAX_TICS) {
         throw new Error("step: tics is a whole number from 0 to " + MAX_TICS);
@@ -126,9 +151,14 @@ export async function Dev_SessionOps(src, repo, line) {
       if (format !== undefined && format !== "text" && format !== "json") {
         throw new Error("step: format is text or json");
       }
-      const obs = await agent.agentStep(action, tics, { format, ents, map });
-      // as JSON alike from both backends, as dev's results are
-      return format === "json" ? JSON.parse(JSON.stringify(obs)) : obs;
+      const data = {};
+      const obs = await agent.agentStep(action, tics, {
+        format,
+        ents,
+        map,
+        report: data,
+      });
+      return { text: format === "json" ? JSON.stringify(obs) : obs, data };
     },
     // dev and eval answer with the JSON of their result, made here, so that
     // both backends turn values into JSON alike

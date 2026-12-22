@@ -17,6 +17,7 @@ const cvar = await import("../../../src/console/cvar.ts");
 const keyCodes = await import("../../../src/platform/key_codes.ts");
 await import("../../../src/host/startup.ts");
 const input = await import("../../../src/platform/browser/web_input.ts");
+const { padNav } = await import("../../../src/platform/browser/pad_nav.ts");
 const { cl } = await import("../../../src/client/session.ts");
 const { YAW } = await import("../../../src/games/quake/constants.ts");
 const snd = await import("../../../src/audio/output.ts");
@@ -24,7 +25,7 @@ const { noClientPorts, wireServerPorts } = await import(
   "../../../src/wire/server.ts"
 );
 wireServerPorts({ ...noClientPorts, audio: snd.audioOutputPorts });
-const { keybindings, keyStringToKeynum } = await import(
+const { keyStringToKeynum } = await import(
   "../../../src/console/keys/tables.ts"
 );
 const { wireInput } = await import("../../../src/wire/client.ts");
@@ -583,7 +584,7 @@ Deno.test("while +altmodifier is held a bound pad button sends its _ALT key (Iro
     (name) => keyStringToKeynum(name),
   );
   const [modifier, a, aAlt, b] = used;
-  const saved = used.map((key) => keybindings[key]);
+  const saved = used.map((key) => keyState.keybindings[key]);
   const log = [];
   for (const name of ["plain", "alt", "b"]) {
     cmd.cmdAddCommand("+t_" + name, () => log.push("+" + name));
@@ -598,10 +599,10 @@ Deno.test("while +altmodifier is held a bound pad button sends its _ALT key (Iro
   };
   try {
     withPad({}, () => {
-      keybindings[modifier] = "+altmodifier";
-      keybindings[a] = "+t_plain";
-      keybindings[aAlt] = "+t_alt";
-      keybindings[b] = "+t_b";
+      keyState.keybindings[modifier] = "+altmodifier";
+      keyState.keybindings[a] = "+t_plain";
+      keyState.keybindings[aAlt] = "+t_alt";
+      keyState.keybindings[b] = "+t_b";
 
       press(4, true); // the left shoulder: +altmodifier
       assertEqual(press(0, true), "+alt", "A sends ABUTTON_ALT");
@@ -617,7 +618,7 @@ Deno.test("while +altmodifier is held a bound pad button sends its _ALT key (Iro
     });
   } finally {
     input.inClearAllStates();
-    used.forEach((key, i) => keybindings[key] = saved[i]);
+    used.forEach((key, i) => keyState.keybindings[key] = saved[i]);
   }
 });
 
@@ -626,7 +627,7 @@ Deno.test("the button after the standard 17 sends TOUCHPAD on Sony pads, else MI
     (name) => keyStringToKeynum(name),
   );
   const [misc, touch, touchAlt, modifier] = used;
-  const saved = used.map((key) => keybindings[key]);
+  const saved = used.map((key) => keyState.keybindings[key]);
   const { id, mapping } = pad;
   const log = [];
   for (const name of ["misc", "touch", "touchalt"]) {
@@ -647,10 +648,10 @@ Deno.test("the button after the standard 17 sends TOUCHPAD on Sony pads, else MI
   };
   try {
     withPad({}, () => {
-      keybindings[misc] = "+t_misc";
-      keybindings[touch] = "+t_touch";
-      keybindings[touchAlt] = "+t_touchalt";
-      keybindings[modifier] = "+altmodifier";
+      keyState.keybindings[misc] = "+t_misc";
+      keyState.keybindings[touch] = "+t_touch";
+      keyState.keybindings[touchAlt] = "+t_touchalt";
+      keyState.keybindings[modifier] = "+altmodifier";
       pad.mapping = "standard";
       pad.id = "Xbox (STANDARD GAMEPAD Vendor: 045e Product: 0b13)";
       assertEqual(tap(17), "misc", "Share");
@@ -666,7 +667,7 @@ Deno.test("the button after the standard 17 sends TOUCHPAD on Sony pads, else MI
     input.inClearAllStates();
     Object.assign(pad, { id, mapping });
     delete pad.buttons[17];
-    used.forEach((key, i) => keybindings[key] = saved[i]);
+    used.forEach((key, i) => keyState.keybindings[key] = saved[i]);
   }
 });
 
@@ -679,7 +680,7 @@ Deno.test("a bound d-pad direction sends DPAD_*, an unbound one its arrow key", 
     "ABUTTON",
   ].map((name) => keyStringToKeynum(name));
   const [dpadUp, dpadUpAlt, up, down, modifier] = used;
-  const saved = used.map((key) => keybindings[key]);
+  const saved = used.map((key) => keyState.keybindings[key]);
   const log = [];
   for (const name of ["dpad", "dpadalt", "up", "down"]) {
     cmd.cmdAddCommand("+d_" + name, () => log.push(name));
@@ -699,23 +700,23 @@ Deno.test("a bound d-pad direction sends DPAD_*, an unbound one its arrow key", 
   };
   try {
     withPad({}, () => {
-      keybindings[dpadUp] = "";
-      keybindings[dpadUpAlt] = "";
-      keybindings[up] = "+d_up";
-      keybindings[down] = "+d_down";
-      keybindings[modifier] = "+altmodifier";
+      keyState.keybindings[dpadUp] = "";
+      keyState.keybindings[dpadUpAlt] = "";
+      keyState.keybindings[up] = "+d_up";
+      keyState.keybindings[down] = "+d_down";
+      keyState.keybindings[modifier] = "+altmodifier";
       assertEqual(tap(12), "up", "unbound");
-      keybindings[dpadUp] = "+d_dpad";
+      keyState.keybindings[dpadUp] = "+d_dpad";
       assertEqual(tap(12), "dpad", "bound");
       assertEqual(tap(13), "down", "the others keep their arrows");
-      keybindings[dpadUpAlt] = "+d_dpadalt";
+      keyState.keybindings[dpadUpAlt] = "+d_dpadalt";
       press(0, true);
       assertEqual(tap(12), "dpadalt", "with +altmodifier");
       press(0, false);
     });
   } finally {
     input.inClearAllStates();
-    used.forEach((key, i) => keybindings[key] = saved[i]);
+    used.forEach((key, i) => keyState.keybindings[key] = saved[i]);
   }
 });
 
@@ -744,6 +745,58 @@ Deno.test("while the keys menu waits for a key, a pad button sends its own", () 
     });
   } finally {
     Object.assign(inWebPort, { menuBindGrab, keyEvent });
+    input.inClearAllStates();
+  }
+});
+
+Deno.test("while the page has the pad the game gets nothing, nor what is held as it ends", () => {
+  const { keyEvent } = inWebPort;
+  const sent = [];
+  const press = (index, isDown) =>
+    pad.buttons[index] = { pressed: isDown, value: isDown ? 1 : 0 };
+  const frame = () => {
+    sent.length = 0;
+    input.inCommands();
+    return sent.join(" ");
+  };
+  const [enter, escape] = ["ENTER", "ESCAPE"].map((k) => keyStringToKeynum(k));
+  let taken = 0;
+  try {
+    withPad({}, () => {
+      inWebPort.keyEvent = (key, down) => sent.push((down ? "+" : "-") + key);
+      keyState.keyDest = keyCodes.key_menu;
+      press(0, true);
+      assertEqual(frame(), "+" + enter, "A opens the panel");
+
+      padNav.take = (gp) => {
+        assertEqual(gp, pad, "the pad");
+        taken++;
+      };
+      assertEqual(frame(), "-" + enter, "let go for the game");
+      press(0, false);
+      press(13, true);
+      press(1, true);
+      assertEqual(frame(), "", "the D-pad and B");
+      assertEqual(taken, 2, "once a frame");
+      keyState.keyDest = keyCodes.key_game;
+      assertEqual(poll([0, -1, 1, 0]).forward, 0, "nor the sticks");
+      keyState.keyDest = keyCodes.key_menu;
+
+      // closed with B and the D-pad held, and A down since the last poll
+      padNav.take = null;
+      press(0, true);
+      assertEqual(frame(), "", "held as it closes");
+      assertEqual(frame(), "", "still held");
+      for (const index of [0, 1, 13]) press(index, false);
+      assertEqual(frame(), "", "let go");
+      press(1, true);
+      assertEqual(frame(), "+" + escape, "the next press is the game's");
+    });
+  } finally {
+    padNav.take = null;
+    inWebPort.keyEvent = keyEvent;
+    for (const index of [0, 1, 13]) press(index, false);
+    pad.axes = [0, 0, 0, 0];
     input.inClearAllStates();
   }
 });
@@ -801,7 +854,7 @@ Deno.test("joy_invert flips the look stick's pitch", async () => {
 
 Deno.test("the left stick moves at one speed: +speed XOR cl_alwaysrun runs at the server's maxspeed", async () => {
   const { clientMovevars } = await import(
-    "../../../src/client/predict/prediction.ts"
+    "../../../src/client/predict/movevars.ts"
   );
   const { inSpeed, cl_alwaysrun } = await import(
     "../../../src/client/input.ts"

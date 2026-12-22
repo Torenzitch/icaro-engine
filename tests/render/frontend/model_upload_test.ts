@@ -11,7 +11,8 @@ import {
 } from "../../../src/render/frontend/model_upload.ts";
 import { d8to24table } from "../../../src/platform/vid_state.ts";
 import { BSPVERSION_QUAKE64 } from "../../../src/sim/model/bspfile.ts";
-import { Model, Texture } from "../../../src/sim/model/types.ts";
+import { Model } from "../../../src/sim/model/types.ts";
+import { Texture } from "../../../src/sim/model/types_brush.ts";
 import { modelState } from "../../../src/sim/model/model_state.ts";
 import type {
   PalettedDesc,
@@ -206,7 +207,11 @@ Deno.test("a sky's two layers are linear, owned by the model, and given to the s
     d8to24table[1] = front;
     d8to24table[2] = back;
   }
-  assertEquals(calls, [["setSkyLayers", 101, 102]], "solid, then alpha");
+  assertEquals(
+    calls,
+    [["setSkyLayers", 101, 102, [1 / 255, 2 / 255, 3 / 255]]],
+    "solid, then alpha, then r_fastsky's colour",
+  );
   assertEquals([...mod._textures], [101, 102]);
   for (const { pixels: _, ...desc } of rgba) {
     assertEquals(desc, {

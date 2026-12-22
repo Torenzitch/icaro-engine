@@ -33,7 +33,10 @@ import {
 import {
   NET_MAXMESSAGE,
   NET_PACKET_HEADER_BYTES,
+  NET_REMOVED_REASON,
+  netBuildHello,
   netMessage,
+  netMessageSet,
   netPort,
   WS_CHANNEL_BYTES,
   WS_CHANNEL_RELIABLE,
@@ -51,12 +54,10 @@ import type { PendingPacket } from "../../../net/channel.ts";
 import { netResumeRoom, netResumeSecret } from "../../../net/resume_secret.ts";
 import {
   MAX_PENDING_MESSAGES_CLIENT,
-  MAX_QUEUED_UNRELIABLE_CLIENT,
-  netChannelBuildHello,
-  netChannelEnsureSequencer,
   netChannelInitSocketSequence,
   netChannelParseHandshakeReply,
-  NetChannelSequencer,
+  type NetChannelSequencer,
+  netClientSequencer,
 } from "../../../net/channel.ts";
 import {
   LOBBY_ERROR,
@@ -64,14 +65,12 @@ import {
   LOBBY_ROOMS,
 } from "../../../net/protocol/lobby.ts";
 import type { LobbyRooms } from "../../../net/transports.ts";
+import { PAGE_LOBBY_META, pageSetting } from "../../page_settings.ts";
 
 const conPrintf = (...args: Parameters<NetPort["conPrintf"]>) =>
   netPort.conPrintf(...args);
 const conDPrintf = (...args: Parameters<NetPort["conDPrintf"]>) =>
   netPort.conDPrintf(...args);
-const szClear = (buf: SizeBufLike) => netPort.szClear(buf);
-const szWrite = (buf: SizeBufLike, data: ArrayLike<number>, len: number) =>
-  netPort.szWrite(buf, data, len);
 const netNewQSocket = (
   driver: number,
   pending?: number,
@@ -170,10 +169,8 @@ class WebSocketConnection {
 
     // Every server update is kept for clReadFromServer, up to the newest
     // MAX_QUEUED_UNRELIABLE_CLIENT, so none of their events is skipped
-    this.sequencer = new NetChannelSequencer({
+    this.sequencer = netClientSequencer({
       maxPendingMessages: WS_MAX_PENDING_MESSAGES,
-      maxUnreliableRun: 0,
-      maxQueuedUnreliable: MAX_QUEUED_UNRELIABLE_CLIENT,
     });
     this.pendingMessages = this.sequencer.pendingMessages;
     this.connected = false;
@@ -229,9 +226,15 @@ function wsPageIsLocal(): boolean {
 }
 
 /**
- * The lobby to use when the page has no ?server=: see WS_DEFAULT_LOBBY_PATH.
+ * The lobby to use when the page has no ?server=: the one the page was built
+ * with (icaro.json), else see WS_DEFAULT_LOBBY_PATH.
  */
 export function wsDefaultServer(): string {
+  const own = pageSetting(PAGE_LOBBY_META);
+  // the build takes wss: only (tools/client-build/game_settings.js). On
+  // localhost too: a built game page keeps its lobby wherever it is served,
+  // and ?server= names a local one
+  if (own !== null && own.startsWith("wss://")) return own;
   if (wsPageIsLocal()) return WS_DEFAULT_LOCAL_LOBBY;
 
   const loc = globalThis.location;
@@ -545,7 +548,7 @@ async function _wsConnectDirect(
     const early: unknown[] = [];
     const replyPromise = _wsNextMessage(socket, early);
     socket.send(
-      netChannelBuildHello(netResumeSecret(netResumeRoom(originalHost))),
+      netBuildHello(netResumeSecret(netResumeRoom(originalHost))),
     );
     const payload = await attempt.wait(
       netWithTimeout(replyPromise, WS_HANDSHAKE_TIMEOUT_MS, undefined),
@@ -574,6 +577,9 @@ async function _wsConnectDirect(
       conPrintf("Server refused connection: " + reply.reason + "\n");
       _wsCloseSocket(socket, attempt);
       socket = null;
+      if (attempt.quiet === true && reply.reason === NET_REMOVED_REASON) {
+        netPort.giveUpReconnect(reply.reason); // no retry will get in
+      }
       return netFailConnect(reply.reason, attempt.quiet, true);
     }
 
@@ -692,7 +698,7 @@ export function wsQGetMessage(sock: QSocket): NetReceived {
   const conn = _wsConnection(sock);
   if (conn == null) return -1;
 
-  const seq = netChannelEnsureSequencer(conn);
+  const seq = conn.sequencer;
   if (conn.connected !== true && seq.pendingCount === 0) {
     return -1;
   }
@@ -701,8 +707,8 @@ export function wsQGetMessage(sock: QSocket): NetReceived {
     const next = seq.nextPacket(sock);
     if (next === null) break;
 
-    // Never let a server-sized payload overflow netMessage (szWrite
-    // would call sysError and kill the tab).
+    // Never let a server-sized payload overflow netMessage (netMessageSet
+    // would refuse it and end the connection).
     if (next.payload.length > netMessage.maxsize) {
       if (next.reliable === false) {
         if (conn.oversizedLogged !== true) {
@@ -723,8 +729,10 @@ export function wsQGetMessage(sock: QSocket): NetReceived {
       return -1;
     }
 
-    szClear(netMessage);
-    szWrite(netMessage, next.payload, next.payload.length);
+    if (netMessageSet(next.payload, next.payload.length) === false) {
+      _wsProtocolError(conn, "unreadable message from server");
+      return -1;
+    }
 
     return next.reliable === true ? 1 : 2;
   }
@@ -750,7 +758,7 @@ function _wsSendPacket(
 ): void {
   const length = data.cursize;
   wsSendbuf[0] = channel;
-  netChannelEnsureSequencer(conn).writePacketInto(
+  conn.sequencer.writePacketInto(
     sock,
     wsSendbuf,
     wsSendview,
@@ -923,6 +931,17 @@ export function wsClose(sock: QSocket): void {
   sock.driverdata = null;
 }
 
+/**
+ * Whether this driver has given up on sock's connection (NetDriver.isDead):
+ * closed, no longer connected, or failed. A message too large fails a send
+ * without it.
+ */
+export function wsIsDead(sock: QSocket): boolean {
+  const conn = _wsConnection(sock);
+  return conn === null || conn.connected !== true ||
+    (conn.error !== null && conn.error !== undefined);
+}
+
 /** The WebSocket entry both hosts pass to netSetBrowserTransports. */
 export function wsTransport() {
   return {
@@ -941,6 +960,7 @@ export function wsTransport() {
       canSendMessage: wsCanSendMessage,
       canSendUnreliableMessage: wsCanSendUnreliableMessage,
       close: wsClose,
+      isDead: wsIsDead,
       shutdown: wsShutdown,
     },
     queryRooms: wsQueryRooms,

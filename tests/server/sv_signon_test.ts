@@ -36,9 +36,9 @@ import {
   OFS_PARM2,
   OFS_PARM3,
 } from "../../src/vm/opcodes.ts";
-import { prSetStringsData } from "../../src/vm/progs.ts";
+import { prSetStringsData } from "../../src/vm/progs_strings.ts";
+import { qcvm } from "../../src/vm/progs.ts";
 import { hostState } from "../../src/host/host_state.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
 import { serverState } from "../support/server_state.ts";
 import { quakeGame } from "../../src/games/quake/game.ts";
 
@@ -375,7 +375,7 @@ Deno.test("PF_ambientsound reserves signon space before writing", () => {
   }
 });
 
-// docs/design/protocol-design.md, "The hello": 1015, the 0 marker, the revision,
+// docs/wiki/net.md, "The hello": 1015, the 0 marker, the revision,
 // the game profile, then the csprogs identity and the body.
 Deno.test("SV_SendServerinfo opens with the versioned hello", () => {
   const savedMaxclients = svs.maxclients;

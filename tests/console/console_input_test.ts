@@ -5,6 +5,7 @@ import { assert, assertEqual } from "../support/assert.ts";
 import { createKeyState, keyState } from "../../src/console/keys/key_state.ts";
 import { conState } from "../../src/console/console_state.ts";
 import { gameClientState } from "../../src/host/game_client.ts";
+import { handPack } from "../support/hand_pack.ts";
 
 // Load the renderer's module cycle in its safe order.
 await import("../../src/render/world_surfaces.ts");
@@ -18,13 +19,14 @@ const { K_CTRL, K_INS, K_SHIFT, K_SPACE } = await import(
 const {
   CMDLINES,
   keyKeynumToString,
-  keyLines,
   keyLineString,
   keyStringToKeynum,
   MAXCMDLINE,
 } = await import("../../src/console/keys/tables.ts");
-const { KeyBindings } = await import("../../src/console/keys/bindings.ts");
-const { KeySystem } = await import("../../src/console/keys/system.ts");
+const { keyLayerLookup, keyLayerSet } = await import(
+  "../../src/console/keys/layer.ts"
+);
+const { csqcBindClear } = await import("../../src/client/csqc/bind.ts");
 const con = await import("../../src/console/console.ts");
 const { ConsoleBuffer } = await import(
   "../../src/console/buffer.ts"
@@ -121,7 +123,7 @@ function type(text) {
 
 // the edit line without the prompt
 function line() {
-  return keyLineString(keyLines[keyState.editLine], 1);
+  return keyLineString(keyState.keyLines[keyState.editLine], 1);
 }
 
 // the edit line with '|' at the cursor
@@ -368,7 +370,7 @@ Deno.test("console: history storage is off under Deno unless a store is set", ()
 
   try {
     reset();
-    keys.keySetHistoryStorage(undefined); // the default: localStorage, but not under Deno
+    keys.keySetHistoryStorage(keys.defaultHistoryStorage); // the default: localStorage, but not under Deno
     keys.historyInit();
     submit("echo not saved");
   } finally {
@@ -583,13 +585,6 @@ function setupCompletion() {
     cmd.cmdAddCommand(name, () => {});
   }
   cvar.cvarRegisterVariable({ name: "zzcmd_gamma", string: "1", value: 1 });
-  const mode = { name: "zzmode", string: "a", value: 0 };
-  cvar.cvarRegisterVariable(mode);
-  cvar.cvarSetCompletion(mode, (_var, partial) => {
-    for (const v of ["linear", "nearest", "next"]) {
-      con.conAddToTabList(v, partial, null);
-    }
-  });
   cmd.cbufAddText('alias zzcmd_delta "echo hi"\n');
   cmd.cbufExecute();
 
@@ -601,7 +596,7 @@ function setupCompletion() {
     { name: "maps/sub/zze1m9.bsp", filepos: 0, filelen: 40000 },
     { name: "zzdemo1.dem", filepos: 0, filelen: 100 },
   ];
-  comAddPack({ files: files, data: new ArrayBuffer(0) });
+  comAddPack(handPack({ files: files, data: new ArrayBuffer(0) }));
 }
 
 Deno.test("console: Tab lists commands, cvars and aliases and extends to the common prefix", () => {
@@ -688,13 +683,6 @@ Deno.test("console: Tab completes map, demo and key names, and cvar values", () 
   assertEqual(lineWithCursor(), "bind UPARROW |", "key name");
 
   reset();
-  type("zzmode ne");
-  press(K_TAB);
-  assertEqual(lineWithCursor(), "zzmode ne|", "cvar values: common prefix");
-  press(K_TAB);
-  assertEqual(lineWithCursor(), "zzmode nearest|", "cvar values: cycled");
-
-  reset();
   type("zzcmd_gamma ");
   press(K_TAB);
   assertEqual(lineWithCursor(), "zzcmd_gamma |", "cvar without completion");
@@ -705,13 +693,13 @@ Deno.test("console: drawing the input line leaves the line intact", () => {
   type("abcdef");
   press(K_LEFTARROW);
   press(K_LEFTARROW);
-  const copy = keyLines[keyState.editLine].slice();
+  const copy = keyState.keyLines[keyState.editLine].slice();
   drawn.clear();
   con.conDrawConsole(8 * 10, true);
   const inputRow = drawn.get(8 * 10 - 16);
   assertEqual(String.fromCharCode(...inputRow.slice(0, 7)), "]abcdef", "drawn");
   for (let i = 0; i < copy.length; i++) {
-    if (keyLines[keyState.editLine][i] !== copy[i]) {
+    if (keyState.keyLines[keyState.editLine][i] !== copy[i]) {
       throw new Error("line changed at " + i);
     }
   }
@@ -1173,7 +1161,6 @@ Deno.test("Tab completion sorts cvars, commands and aliases together, lists a na
 Deno.test("Tab lists matches in Ironwail's columns, limited by con_maxcols", () => {
   let output = "";
   let maxCols = 0;
-  const keyLines = [new Uint8Array(256)];
   const state = createKeyState();
   const completer = new TabCompleter({
     commands: () =>
@@ -1184,10 +1171,9 @@ Deno.test("Tab lists matches in Ironwail's columns, limited by con_maxcols", () 
     lineWidth: () => 78,
     maxCols: () => maxCols,
     keyState: state,
-    keyLines,
   });
   const listing = () => {
-    keyLines[0].set([93, 97, 0]); // "]a"
+    state.keyLines[0].set([93, 97, 0]); // "]a"
     completer.reset();
     state.keyLinePos = 2;
     output = "";
@@ -1295,163 +1281,190 @@ Deno.test("notify lines fade and centre with Ironwail's cvars", () => {
   }
 });
 
-Deno.test("KeySystem: history wraparound and chat prompt (K_BACKSPACE=127)", () => {
-  const cbuf = [];
-  const sys = new KeySystem({
-    cbufAddText: (t) => cbuf.push(t),
-  });
-  sys.init();
-  sys.state.keyDest = keyCodes.key_console;
+Deno.test("history wraparound and chat prompt (K_BACKSPACE=127)", () => {
+  const said = [];
+  const dest = keyState.keyDest;
+  cmd.cbufInit();
+  cmd.cmdAddCommand("say_team", () => said.push(cmd.cmdArgv(1)));
+  cmd.cmdAddCommand("say", () => said.push(cmd.cmdArgv(1)));
+  keyState.keyDest = keyCodes.key_console;
 
   const pressKey = (k) => {
-    sys.keyEvent(k, true);
-    sys.keyEvent(k, false);
+    keys.keyEvent(k, true);
+    keys.keyEvent(k, false);
   };
   const typeText = (s) => {
     for (let i = 0; i < s.length; i++) pressKey(s.charCodeAt(i));
   };
   const currentLine = () =>
-    keyLineString(sys.tables.keyLines[sys.state.editLine], 1);
+    keyLineString(keyState.keyLines[keyState.editLine], 1);
 
-  // Wrap past CMDLINES (64) history slots
-  for (let i = 0; i < CMDLINES + 5; i++) {
-    typeText(`cmd_${i}`);
-    pressKey(K_ENTER);
-  }
-  pressKey(K_UPARROW);
-  assertEqual(
-    currentLine(),
-    `cmd_${CMDLINES + 4}`,
-    "newest command recalled after ring wraparound",
-  );
-  // Walk all the way back to oldest surviving slot (CMDLINES - 1 entries kept)
-  for (let i = 0; i < CMDLINES; i++) {
+  try {
+    // Wrap past CMDLINES (64) history slots
+    for (let i = 0; i < CMDLINES + 5; i++) {
+      typeText(`cmd_${i}`);
+      pressKey(K_ENTER);
+    }
+    cmd.cbufInit(); // the lines are history here, not to run
     pressKey(K_UPARROW);
+    assertEqual(
+      currentLine(),
+      `cmd_${CMDLINES + 4}`,
+      "newest command recalled after ring wraparound",
+    );
+    // Walk all the way back to oldest surviving slot (CMDLINES - 1 entries kept)
+    for (let i = 0; i < CMDLINES; i++) {
+      pressKey(K_UPARROW);
+    }
+    assertEqual(
+      currentLine(),
+      "cmd_6",
+      "oldest surviving command matches 31-entry ring capacity",
+    );
+
+    // Chat message prompt: printable ASCII, K_BACKSPACE (127), 255-char cap, Enter & Escape
+    keyState.keyDest = keyCodes.key_message;
+    keyState.teamMessage = true;
+    typeText("hi!");
+    pressKey(K_BACKSPACE); // 127 must pass the <= 127 check
+    assertEqual(
+      keyState.chatBuffer,
+      "hi",
+      "K_BACKSPACE (127) edits chat_buffer",
+    );
+    pressKey(K_ENTER);
+    cmd.cbufExecute();
+    assertEqual(said.join(), "hi", "team chat submitted");
+    assertEqual(
+      keyState.keyDest,
+      keyCodes.key_game,
+      "key_dest returned to key_game",
+    );
+    assertEqual(keyState.chatBuffer, "", "chat_buffer cleared after Enter");
+
+    keyState.keyDest = keyCodes.key_message;
+    keyState.teamMessage = false;
+    typeText("a".repeat(300));
+    assertEqual(
+      keyState.chatBuffer.length,
+      255,
+      "chat_buffer capped at 255 chars",
+    );
+    pressKey(keyCodes.K_ESCAPE);
+    assertEqual(keyState.keyDest, keyCodes.key_game, "Escape exits chat mode");
+    assertEqual(keyState.chatBuffer, "", "Escape clears chat_buffer");
+  } finally {
+    keyState.keyDest = dest;
+    keyState.chatBuffer = "";
+    cmd.cbufInit();
+    cmd.cmdRemoveCommand("say_team");
+    cmd.cmdRemoveCommand("say");
   }
-  assertEqual(
-    currentLine(),
-    "cmd_6",
-    "oldest surviving command matches 31-entry ring capacity",
-  );
-
-  // Chat message prompt: printable ASCII, K_BACKSPACE (127), 255-char cap, Enter & Escape
-  cbuf.length = 0;
-  sys.state.keyDest = keyCodes.key_message;
-  sys.state.teamMessage = true;
-  typeText("hi!");
-  pressKey(K_BACKSPACE); // 127 must pass the <= 127 check
-  assertEqual(
-    sys.state.chatBuffer,
-    "hi",
-    "K_BACKSPACE (127) edits chat_buffer",
-  );
-  pressKey(K_ENTER);
-  assertEqual(cbuf.join(""), 'say_team "hi"\n', "team chat submitted");
-  assertEqual(
-    sys.state.keyDest,
-    keyCodes.key_game,
-    "key_dest returned to key_game",
-  );
-  assertEqual(sys.state.chatBuffer, "", "chat_buffer cleared after Enter");
-
-  sys.state.keyDest = keyCodes.key_message;
-  sys.state.teamMessage = false;
-  typeText("a".repeat(300));
-  assertEqual(
-    sys.state.chatBuffer.length,
-    255,
-    "chat_buffer capped at 255 chars",
-  );
-  pressKey(keyCodes.K_ESCAPE);
-  assertEqual(sys.state.keyDest, keyCodes.key_game, "Escape exits chat mode");
-  assertEqual(sys.state.chatBuffer, "", "Escape clears chat_buffer");
 });
 
-Deno.test("KeyBindings: setBinding, unbind, unbindAll, writeBindings, and findKeysForCommand", () => {
-  const printed = [];
-  const bindings = new KeyBindings({
-    printf: (fmt, ...args) => printed.push({ fmt, args }),
+// The default key bindings, emptied, and the console's output in `printed`
+function bindingsTest(name, fn) {
+  Deno.test(name, () => {
+    const printed = [];
+    con.conSetAgentHook((text) => printed.push(text));
+    cmd.cmdExecuteString("unbindall");
+    csqcBindClear();
+    try {
+      fn(printed);
+    } finally {
+      con.conSetAgentHook(null);
+      cmd.cmdExecuteString("unbindall");
+      csqcBindClear();
+    }
   });
+}
 
-  bindings.setBinding(-1, "ignored");
-  bindings.setBinding(119, "+forward");
-  bindings.setBinding(keyCodes.K_UPARROW, "+forward");
-  bindings.setBinding(59, "toggleconsole");
+// What is written to the config, without its leading `unbindall` line
+const writtenBindings = () =>
+  keys.keyWriteBindings().replace(/^unbindall\n/, "");
+
+bindingsTest("bindings: set, unbind, unbindall and write", (printed) => {
+  keys.keySetBinding(-1, "ignored");
+  keys.keySetBinding(119, "+forward");
+  keys.keySetBinding(keyCodes.K_UPARROW, "+forward");
+  keys.keySetBinding(59, "toggleconsole");
 
   assertEqual(
-    bindings.findKeysForCommand("+forward").join(","),
-    `119,${keyCodes.K_UPARROW}`,
-    "findKeysForCommand finds all bound keys in order",
-  );
-  assertEqual(
-    bindings.writeBindings(),
+    writtenBindings(),
     'bind ";" "toggleconsole"\nbind "w" "+forward"\nbind "UPARROW" "+forward"\n',
-    "writeBindings formats printable ASCII (including ';') and K_* names",
+    "the saved bindings format printable ASCII (including ';') and K_* names",
   );
 
-  assertEqual(bindings.unbind("NOT_A_KEY"), false, "unknown key rejected");
-  assertEqual(bindings.unbind("semicolon"), true, "SEMICOLON unbound by name");
-  assertEqual(bindings.getBinding(59), "", "key 59 cleared to empty string");
-
-  bindings.unbindAll();
-  assertEqual(bindings.writeBindings(), "", "unbindAll clears active bindings");
-});
-
-Deno.test("KeyBindings: the program's layer comes first, is kept apart, and cannot cover the console, menu or Escape", () => {
-  const printed = [];
-  const bindings = new KeyBindings({
-    printf: (fmt) => printed.push(fmt),
-  });
-  bindings.setBinding(119, "+forward");
-  bindings.setBinding(59, "toggleconsole");
-  bindings.setBinding(keyCodes.K_F1, "  TogglEmenu");
-  bindings.setBinding(keyCodes.K_ESCAPE, "togglemenu");
-
-  assertEqual(bindings.setLayerBinding(119, "+back", 0), true);
-  assertEqual(bindings.getBinding(119), "+back", "the layer wins");
-  assertEqual(bindings.getPlayerBinding(119), "+forward", "the player's stays");
+  cmd.cmdExecuteString("unbind NOT_A_KEY");
   assertEqual(
-    bindings.writeBindings().includes("+back"),
-    false,
-    "the layer is never written to the config",
+    printed.join(""),
+    '"NOT_A_KEY" isn\'t a valid key\n',
+    "unknown key rejected",
   );
+  cmd.cmdExecuteString("unbind semicolon");
+  assertEqual(keyState.keybindings[59], "", "SEMICOLON unbound by name");
 
-  assertEqual(bindings.setLayerBinding(59, "x", 0), false, "console key");
-  assertEqual(bindings.setLayerBinding(keyCodes.K_F1, "x", 0), false, "menu");
-  assertEqual(bindings.setLayerBinding(keyCodes.K_ESCAPE, "x", 0), false);
-  assertEqual(bindings.setLayerBinding(-1, "x", 0), false, "no key");
-  assertEqual(bindings.setLayerBinding(300, "x", 0), false, "no such key");
-  assertEqual(bindings.setLayerBinding(65, "x", 8), false, "no such map");
-  assertEqual(bindings.setLayerBinding(65, "x", -1), false, "no such map");
-  assertEqual(bindings.setLayerBinding(65, "x", 0.5), false, "no such map");
-  assertEqual(bindings.getBinding(59), "toggleconsole");
-
-  // a player who binds the console on a key the program already has wins
-  bindings.setLayerBinding(65, "+attack", 0);
-  bindings.setBinding(65, "toggleconsole");
-  assertEqual(bindings.getBinding(65), "toggleconsole");
-  bindings.setBinding(65, "");
-
-  // the maps looked up, in order
-  bindings.setLayerBinding(119, "", 0);
-  bindings.setLayerBinding(119, "+left", 3);
-  assertEqual(bindings.getBinding(119), "+forward", "map 3 is not looked up");
-  bindings.layerMaps[1] = 3;
-  assertEqual(bindings.getBinding(119), "+left");
-  bindings.setLayerBinding(119, "+right", 0);
-  assertEqual(bindings.getBinding(119), "+right", "the first map wins");
-
-  printed.length = 0;
-  bindings.bindListCommand();
-  assert(
-    printed.some((l) => l.includes("(program, map")),
-    "bindlist shows the program's binds apart",
-  );
-
-  bindings.clearLayers();
-  assertEqual(bindings.getBinding(119), "+forward", "cleared at unload");
-  assertEqual(bindings.layerMaps.join(), "0,1");
+  cmd.cmdExecuteString("unbindall");
+  assertEqual(writtenBindings(), "", "unbindall clears active bindings");
 });
+
+bindingsTest(
+  "bindings: the program's layer comes first, is kept apart, and cannot cover the console, menu or Escape",
+  (printed) => {
+    const setLayer = (keynum, binding, map) =>
+      keyLayerSet(keynum, binding, map);
+    const getBinding = (keynum) => keyLayerLookup(keynum);
+    keys.keySetBinding(119, "+forward");
+    keys.keySetBinding(59, "toggleconsole");
+    keys.keySetBinding(keyCodes.K_F1, "  TogglEmenu");
+    keys.keySetBinding(keyCodes.K_ESCAPE, "togglemenu");
+
+    assertEqual(setLayer(119, "+back", 0), true);
+    assertEqual(getBinding(119), "+back", "the layer wins");
+    assertEqual(keyState.keybindings[119], "+forward", "the player's stays");
+    assertEqual(
+      writtenBindings().includes("+back"),
+      false,
+      "the layer is never written to the config",
+    );
+
+    assertEqual(setLayer(59, "x", 0), false, "console key");
+    assertEqual(setLayer(keyCodes.K_F1, "x", 0), false, "menu");
+    assertEqual(setLayer(keyCodes.K_ESCAPE, "x", 0), false);
+    assertEqual(setLayer(-1, "x", 0), false, "no key");
+    assertEqual(setLayer(300, "x", 0), false, "no such key");
+    assertEqual(setLayer(65, "x", 8), false, "no such map");
+    assertEqual(setLayer(65, "x", -1), false, "no such map");
+    assertEqual(setLayer(65, "x", 0.5), false, "no such map");
+    assertEqual(getBinding(59), "toggleconsole");
+
+    // a player who binds the console on a key the program already has wins
+    setLayer(65, "+attack", 0);
+    keys.keySetBinding(65, "toggleconsole");
+    assertEqual(getBinding(65), "toggleconsole");
+    keys.keySetBinding(65, "");
+
+    // the maps looked up, in order
+    setLayer(119, "", 0);
+    setLayer(119, "+left", 3);
+    assertEqual(getBinding(119), "+forward", "map 3 is not looked up");
+    keyState.keyLayerMaps[1] = 3;
+    assertEqual(getBinding(119), "+left");
+    setLayer(119, "+right", 0);
+    assertEqual(getBinding(119), "+right", "the first map wins");
+
+    printed.length = 0;
+    cmd.cmdExecuteString("bindlist");
+    assert(
+      printed.some((l) => l.includes("(program, map")),
+      "bindlist shows the program's binds apart",
+    );
+
+    csqcBindClear();
+    assertEqual(getBinding(119), "+forward", "cleared at unload");
+    assertEqual(keyState.keyLayerMaps.join(), "0,1");
+  },
+);
 
 Deno.test("keyStringToKeynum and keyKeynumToString preserve printable ASCII precedence and SEMICOLON", () => {
   assertEqual(keyStringToKeynum("SEMICOLON"), 59, "SEMICOLON -> 59");
@@ -1530,13 +1543,11 @@ Deno.test("console and chat type the character the browser reports, binds go by 
 });
 
 Deno.test("a yes/no prompt is answered by the character typed, else by the key's place", () => {
-  const sys = new KeySystem();
-  sys.init();
   const ask = (key, text) => {
     let answer = null;
-    sys.beginModal((yes) => answer = yes);
-    sys.keyEvent(key, true, text);
-    sys.keyEvent(key, false);
+    keys.keyBeginModal((yes) => answer = yes);
+    keys.keyEvent(key, true, text);
+    keys.keyEvent(key, false);
     return answer;
   };
   assertEqual(ask(121, 121), true, "y");

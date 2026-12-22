@@ -1,4 +1,6 @@
 /**
+ * Origin: FTEQW engine/client/pr_skelobj.c
+ *
  * CSQC's skeleton builtins (FTE_CSQC_SKELETONOBJECTS) and the model events:
  * `skel_create` to `skel_delete` on the objects of `skeleton_object.ts`, and
  * `getmodeleventidx`, `getnextmodelevent` and `processmodelevents` on an
@@ -20,8 +22,6 @@
  *   seconds (FTE's multiplies the rate by the count), starts a negative base
  *   time at 0, and fires at most `MAX_EVENTS_FIRED` events a call.
  * - A skeleton object is freed at `skel_delete` (see `skeleton_object.ts`).
- *
- * Origin: FTEQW engine/client/pr_skelobj.c
  *
  * @module
  */
@@ -45,16 +45,17 @@ import {
 } from "../../vm/opcodes.ts";
 import { prExecuteProgram } from "../../vm/exec.ts";
 import {
-  prGlobalEdict,
+  type Builtin,
   prGlobalFloat,
   prGlobalInt,
-  prGlobalString,
+  prGlobalStruct,
   prGlobalVector,
   prSetGlobalFloat,
   prSetGlobalInt,
-  prSetTempString,
+  qcvm,
 } from "../../vm/progs.ts";
-import { type Builtin, prGlobalStruct, qcvm } from "../../vm/progs_state.ts";
+import { prGlobalEdict } from "../../vm/edict_mem.ts";
+import { prGlobalString, prSetTempString } from "../../vm/progs_strings.ts";
 import { csqcModel, csqcReadFrameState } from "./entities.ts";
 import {
   SKEL_ABSOLUTE,

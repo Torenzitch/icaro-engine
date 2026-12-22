@@ -8,6 +8,7 @@ import {
   assertEquals,
   assertThrows,
 } from "../../support/assert.ts";
+import { handPack } from "../../support/hand_pack.ts";
 
 // Bootstrap the renderer's existing circular module graph in its safe order.
 await import("../../../src/render/world_surfaces.ts");
@@ -15,7 +16,10 @@ await import("../../../src/render/world_surfaces.ts");
 const { TR_BindClient } = await import("../../support/render_bind.ts");
 TR_BindClient();
 
-const types_mod = await import("../../../src/sim/model/types.ts");
+const types_mod = {
+  ...await import("../../../src/sim/model/types.ts"),
+  ...await import("../../../src/sim/model/types_brush.ts"),
+};
 
 const model_mod = await import("../../../src/sim/model/load.ts");
 const bspfile = await import("../../../src/sim/model/bspfile.ts");
@@ -23,13 +27,14 @@ const { writeMap, smallMap, buildBsp } = await import(
   "../../../tools/formats/synthetic_bsp.js"
 );
 const { comAddPack } = await import("../../../src/fs/game_files.ts");
-const { svHullPointContents, svFindTouchedLeafs } = await import(
-  "../../../src/sim/world.ts"
+const { svHullPointContents } = await import(
+  "../../../src/sim/world_hull.ts"
 );
+const { svFindTouchedLeafs } = await import("../../../src/sim/world_link.ts");
 const { pmHullPointContents } = await import(
-  "../../../src/sim/pmove/pmove.ts"
+  "../../../src/sim/pmove/pmove_hull.ts"
 );
-const { Edict } = await import("../../../src/vm/progs.ts");
+const { Edict } = await import("../../../src/vm/edict_mem.ts");
 const sky = await import("../../../src/render/sky_chain.ts");
 await import("../../support/model_bind.ts");
 
@@ -37,10 +42,10 @@ let pakSerial = 0;
 
 function loadBsp(bytes) {
   const name = "maps/__bsp2_" + (pakSerial++) + ".bsp";
-  comAddPack({
+  comAddPack(handPack({
     files: [{ name: name, filepos: 0, filelen: bytes.length }],
     data: bytes.buffer,
-  });
+  }));
   return model_mod.modForName(name, true);
 }
 

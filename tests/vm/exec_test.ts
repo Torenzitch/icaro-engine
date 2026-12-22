@@ -2,10 +2,16 @@
 // @ts-nocheck: converted from JavaScript, not typed yet
 
 import { assert } from "../support/assert.ts";
-import { prExecuteProgram, prRunError } from "../../src/vm/exec.ts";
+import { prExecuteProgram, prOpName, prRunError } from "../../src/vm/exec.ts";
+import { PRBadEdictError } from "../../src/vm/edict_mem.ts";
 import { serverState } from "../support/server_state.ts";
-import { prSetStringsData } from "../../src/vm/progs.ts";
-import { prGlobalStruct, qcvm } from "../../src/vm/progs_state.ts";
+import {
+  prGlobalStruct,
+  progsDeps,
+  prProfile,
+  qcvm,
+} from "../../src/vm/progs.ts";
+import { prSetStringsData } from "../../src/vm/progs_strings.ts";
 import {
   ev_function,
   OP_ADD_F,
@@ -24,6 +30,7 @@ import {
   OP_GOTO,
   OP_IF,
   OP_IFNOT,
+  OP_LOAD_I64,
   OP_LOADP_C,
   OP_LOADP_F,
   OP_LOADP_I,
@@ -38,18 +45,21 @@ import {
   OP_POP,
   OP_STORE_F,
   OP_STORE_I,
+  OP_STOREF_F,
+  OP_STOREF_I64,
+  OP_STOREF_V,
   OP_STOREP_C,
   OP_STOREP_F,
   OP_STOREP_I,
   OP_STOREP_V,
   OP_SUB_I,
   OP_SWITCH_I,
+  OP_THINKTIME,
 } from "../../src/vm/opcodes.ts";
 import * as pr_comp from "../../src/vm/opcodes.ts";
 import { ss_active, ss_loading } from "../../src/sim/edict_constants.ts";
 import * as common from "../../src/console/print.ts";
-import { prLoadProgs } from "../../src/vm/edict.ts";
-import { prProfile } from "../../src/vm/progs.ts";
+import { prLoadProgs } from "../../src/vm/progs_init.ts";
 import { ProgsWriter, statementCode } from "../support/synthetic_progs.ts";
 import {
   pfMemalloc,
@@ -70,9 +80,8 @@ import {
   PTR_GLOBALS,
   PTR_HEAP,
 } from "../../src/vm/pointer.ts";
-import { prThreadsRun } from "../../src/vm/thread.ts";
+import { MAX_THREADS, prThreadsRun } from "../../src/vm/thread.ts";
 import { prInitBuiltins } from "../../src/server/builtins/server_builtins.ts";
-import { progsDeps } from "../../src/vm/progs.ts";
 
 await import("../support/server_calls.ts");
 
@@ -499,6 +508,29 @@ Deno.test("a NULL function with a self that names no edict is still a Host_Error
   });
 });
 
+// PR_EnterFunction's stack overflow ran PR_StackTrace one frame past the stack
+// and died with a TypeError before Host_Error
+Deno.test("runaway recursion is a stack overflow PR_RunError, not a TypeError", () => {
+  const p = new ProgsWriter();
+  const recg = p.int(0);
+  const rec = p.function("rec", {}, () => [
+    [OP_CALL0, recg],
+    [OP_DONE],
+  ]);
+  p.globals.push({ ofs: recg, int: rec.number });
+
+  withProgs(p, (printed) => {
+    expectHostError(() => prExecuteProgram(rec.number), "Program error");
+    const out = printed.join("\n");
+    assert(out.includes("stack overflow"), out);
+    assert(out.includes("rec"), "stack trace: " + out);
+    assert(qcvm.prDepth === 0, "stack dumped");
+    // the frames left behind don't stop the next call
+    qcvm.localstackUsed = 0;
+    expectHostError(() => prExecuteProgram(rec.number), "Program error");
+  });
+});
+
 // a function with no OP_DONE runs off the end of the statements
 Deno.test("running off the end of the statements still reports the error", () => {
   const p = new ProgsWriter();
@@ -834,6 +866,51 @@ Deno.test("fork, sleep and abort run a call later, and end it", () => {
   }, { bits: 16 });
 });
 
+// A thread that wakes, forks a long-delay copy and sleeps again must meet the
+// cap: prThreadsRun parks the waiting threads while it runs, and the cap has
+// to count them, not just the threads made during the run
+Deno.test("the thread cap counts the threads a running thread leaves waiting", () => {
+  const p = new ProgsWriter();
+  const zero = p.float(0);
+  const far = p.float(1000);
+  const parm0 = 4;
+  const fork = p.builtin("fork", 210);
+  const sleep = p.builtin("sleep", 212);
+  const waker = p.function("waker", {}, () => [
+    [OP_STORE_F, zero, parm0],
+    [OP_CALL1, sleep],
+    // each time it wakes: a long-delay copy, then back to sleep
+    [OP_STORE_F, far, parm0],
+    [OP_CALL1, fork],
+    [OP_STORE_F, zero, parm0],
+    [OP_CALL1, sleep],
+    [OP_DONE],
+  ]);
+
+  withProgs(p, (printed) => {
+    prInitBuiltins();
+    const globals = prGlobalStruct();
+    globals.time = 10;
+    prExecuteProgram(waker.number);
+    assert(qcvm.prThreads.length === 1, "the waker sleeps");
+
+    // the rest of the cap, waiting a long time
+    const parked = qcvm.prThreads[0];
+    for (let i = 1; i < MAX_THREADS; i++) {
+      qcvm.prThreads.push({ ...parked, resumeTime: 1e9 });
+    }
+    qcvm.prThreads[0] = { ...parked, resumeTime: 10 };
+
+    expectHostError(() => prThreadsRun(), "Program error");
+    assert(printed.join("\n").includes("too many threads"), printed.join("\n"));
+    assert(
+      qcvm.prThreads.length <= MAX_THREADS,
+      "the cap held: " + qcvm.prThreads.length,
+    );
+    qcvm.prThreads.length = 0;
+  }, { bits: 16 });
+});
+
 Deno.test("OP_SWITCH_I jumps to the OP_CASE or OP_CASERANGE that holds its value", () => {
   const p = new ProgsWriter();
   const value = p.int(0);
@@ -1099,4 +1176,233 @@ Deno.test("PR_ExecuteProgram runs a function bound to a builtin", () => {
     qcvm.prAbort = false;
     Object.assign(qcvm, saved);
   }
+});
+
+// The engine's call of a function bound to a builtin runs outside prRun's try,
+// so it converts the engine's own errors to a PR_RunError itself
+Deno.test("a bound builtin that throws a bad edict is a PR_RunError, not an uncaught throw", () => {
+  const p = new ProgsWriter();
+  p.function("filler", {}, () => [[OP_DONE]]);
+  withProgs(p, (printed) => {
+    const saved = {
+      prFunctions: qcvm.prFunctions,
+      prBuiltins: qcvm.prBuiltins,
+      prNumbuiltins: qcvm.prNumbuiltins,
+    };
+    try {
+      qcvm.prFunctions = [null, { firstStatement: -1 }, { firstStatement: -2 }];
+      qcvm.prBuiltins = [null, () => {
+        throw new PRBadEdictError(9999);
+      }, () => {
+        throw new TypeError("not an engine error");
+      }];
+      qcvm.prNumbuiltins = 3;
+      printed.length = 0;
+      expectHostError(() => prExecuteProgram(1), "Program error");
+      assert(
+        printed.join("\n").includes("bad edict number 9999"),
+        printed.join("\n"),
+      );
+      assert(qcvm.prDepth === 0, "stack dumped");
+
+      let caught = null;
+      try {
+        prExecuteProgram(2);
+      } catch (error) {
+        caught = error;
+      }
+      assert(caught instanceof TypeError, "a TypeError is rethrown: " + caught);
+    } finally {
+      Object.assign(qcvm, saved);
+    }
+  });
+});
+
+// A bad edict number is a PR_RunError in a version 6 progs (prCheckBadEdict)
+// and in a version 7 one, whose edict opcodes are not id's
+Deno.test("a version 7 progs' opcode on an edict that doesn't exist is a PR_RunError", () => {
+  const kinds = [
+    ["ADDRESS", (ent, field, out) => [OP_ADDRESS, ent, field, out]],
+    ["THINKTIME", (ent, field) => [OP_THINKTIME, ent, field, 0]],
+    ["STOREF_F", (ent, field, out) => [OP_STOREF_F, ent, field, out]],
+    ["STOREF_V", (ent, field, out) => [OP_STOREF_V, ent, field, out]],
+    ["STOREF_I64", (ent, field, out) => [OP_STOREF_I64, ent, field, out]],
+    ["LOAD_I64", (ent, field, out) => [OP_LOAD_I64, ent, field, out]],
+  ];
+  for (const bits of [undefined, 16]) {
+    for (const [kind, build] of kinds) {
+      // an OP_ADDRESS is the only one of these in a version 6 progs
+      if (bits === undefined && kind !== "ADDRESS") continue;
+      for (const num of [5, -1]) {
+        const p = new ProgsWriter();
+        const ent = p.int(num);
+        const field = p.int(4);
+        const out = p.global("out", 0, 3);
+        const f = p.function("bad", {}, () => [
+          build(ent, field, out),
+          [OP_DONE],
+        ]);
+        withProgs(p, (printed) => {
+          printed.length = 0;
+          expectHostError(() => prExecuteProgram(f.number), "Program error");
+          const out = printed.join("\n");
+          assert(
+            out.includes("bad edict number " + num),
+            "v" + (bits === undefined ? 6 : 7) + " " + kind + " " + num + ": " +
+              out,
+          );
+        }, bits === undefined ? {} : { bits });
+      }
+    }
+  }
+});
+
+/**
+ * A progs whose function "boom" calls a builtin that runs fn, as a builtin
+ * that fails would, with the VM's builtin table put back afterwards
+ */
+function withThrowingBuiltin(fn, body) {
+  const p = new ProgsWriter();
+  const boom = p.builtin("boom", 1);
+  const f = p.function("caller", {}, () => [[OP_CALL0, boom], [OP_DONE]]);
+  withProgs(p, (printed) => {
+    const saved = {
+      builtins: qcvm.prBuiltins,
+      numbuiltins: qcvm.prNumbuiltins,
+    };
+    qcvm.prBuiltins = [null, fn];
+    qcvm.prNumbuiltins = 2;
+    try {
+      body(f.number, printed);
+    } finally {
+      Object.assign(qcvm, {
+        prBuiltins: saved.builtins,
+        prNumbuiltins: saved.numbuiltins,
+      });
+    }
+  });
+}
+
+// getVector's range check is the engine's own; a def that reaches it with a bad
+// offset is refused when the progs loads (progs_load.ts), so what remains is a
+// program's builtin handed an offset it never checked
+Deno.test("a vector read outside its words is a PR_RunError", () => {
+  withThrowingBuiltin(() => {
+    qcvm.prGlobals.getVector(qcvm.prGlobalsInt.length);
+  }, (fnum, printed) => {
+    expectHostError(() => prExecuteProgram(fnum), "Program error");
+    assert(
+      /getVector: offset \d+ is outside \d+ words/.test(printed.join("\n")),
+      printed.join("\n"),
+    );
+  });
+});
+
+// V8's RangeError is also a JS stack overflow or a bad array length: an engine
+// bug, not a program's, which a Host_Error would hide as "Program error"
+Deno.test("a RangeError that is not a vector's still escapes the interpreter", () => {
+  withThrowingBuiltin(() => {
+    throw new RangeError("Maximum call stack size exceeded");
+  }, (fnum) => {
+    let caught = null;
+    try {
+      prExecuteProgram(fnum);
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof RangeError, "rethrown: " + caught);
+    assert(caught.message === "Maximum call stack size exceeded", "as it was");
+  });
+});
+
+// The locals' stack underflow was reported at the statement the last call or
+// error left in prXstatement, not at the one that returned
+Deno.test("a locals stack underflow names the statement that returned", () => {
+  const p = new ProgsWriter();
+  const clobber = p.builtin("clobber", 1);
+  const f = p.function("leaks", { locals: 2 }, () => [
+    [OP_CALL0, clobber],
+    [OP_DONE],
+  ]);
+  withProgs(p, (printed) => {
+    const saved = {
+      builtins: qcvm.prBuiltins,
+      numbuiltins: qcvm.prNumbuiltins,
+    };
+    // as a builtin that ran QuakeC and left the VM's stack short would
+    qcvm.prBuiltins = [null, () => {
+      qcvm.localstackUsed = 0;
+    }];
+    qcvm.prNumbuiltins = 2;
+    try {
+      printed.length = 0;
+      expectHostError(() => prExecuteProgram(f.number), "Program error");
+      const out = printed.join("\n");
+      assert(out.includes("locals stack underflow"), out);
+      assert(out.includes("DONE"), "the returning statement: " + out);
+      assert(!out.includes("CALL0"), "not the call before it: " + out);
+    } finally {
+      Object.assign(qcvm, {
+        prBuiltins: saved.builtins,
+        prNumbuiltins: saved.numbuiltins,
+      });
+    }
+  });
+});
+
+Deno.test("every opcode the interpreter runs has a name in a trace", () => {
+  const unnamed = [];
+  for (const [name, value] of Object.entries(pr_comp)) {
+    if (typeof value !== "number" || !/^OPX?_[A-Z0-9_]+$/.test(name)) continue;
+    if (name === "OPX_COUNT" || value >= pr_comp.OPX_COUNT) continue;
+    if (prOpName(value) === undefined || prOpName(value) === "") {
+      unnamed.push(name + "=" + value);
+    }
+  }
+  assert(unnamed.length === 0, "unnamed: " + unnamed.join(" "));
+  // id's names stay as the C prints them, INDIRECT for each load
+  assert(prOpName(pr_comp.OP_LOAD_F) === "INDIRECT", "id's names");
+  assert(prOpName(pr_comp.OP_STOREP_V) === "STOREP_V", "STOREP_V");
+  assert(prOpName(pr_comp.OPX_ADDRESS) === "ADDRESS", "a v7 ADDRESS");
+  assert(prOpName(pr_comp.OPX_STOREP_V) === "STOREP_V", "a v7 STOREP_V");
+  assert(prOpName(pr_comp.OP_ADD_I) === "ADD_I", "FTE's ADD_I");
+  assert(prOpName(0x10000 | 70) === undefined, "a hidden v6 opcode");
+});
+
+Deno.test("a trace of a version 7 progs names each statement's opcode", () => {
+  const p = new ProgsWriter();
+  const a = p.int(5);
+  const b = p.int(2);
+  const sum = p.int(0);
+  const traceon = p.builtin("traceon", 1);
+  const f = p.function("traced", {}, () => [
+    [OP_CALL0, traceon],
+    [OP_ADD_I, a, b, sum],
+    [OP_MUL_I, a, b, sum],
+    [OP_DONE],
+  ]);
+  withProgs(p, (printed) => {
+    const saved = {
+      builtins: qcvm.prBuiltins,
+      numbuiltins: qcvm.prNumbuiltins,
+    };
+    qcvm.prBuiltins = [null, () => {
+      qcvm.prTrace = true;
+    }];
+    qcvm.prNumbuiltins = 2;
+    try {
+      printed.length = 0;
+      prExecuteProgram(f.number);
+      const out = printed.join("\n");
+      for (const name of ["ADD_I", "MUL_I", "DONE"]) {
+        assert(out.includes(name), name + " in the trace: " + out);
+      }
+    } finally {
+      qcvm.prTrace = false;
+      Object.assign(qcvm, {
+        prBuiltins: saved.builtins,
+        prNumbuiltins: saved.numbuiltins,
+      });
+    }
+  }, { bits: 16 });
 });

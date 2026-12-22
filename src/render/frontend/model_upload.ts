@@ -14,7 +14,7 @@ import { d8to24table, vid } from "../../platform/vid_state.ts";
 import { BSPVERSION_QUAKE64 } from "../../sim/model/bspfile.ts";
 import { modRegisterUploader } from "../../sim/model/load.ts";
 import { modelState } from "../../sim/model/model_state.ts";
-import type { Texture } from "../../sim/model/types.ts";
+import type { Texture } from "../../sim/model/types_brush.ts";
 import { aliasMakeDisplayLists } from "./alias_mesh.ts";
 import { glLoadSkelModel, modLoadMD5MeshModel } from "./md5_mesh.ts";
 import {
@@ -178,7 +178,7 @@ function initSky(tx: Texture): void {
     mipmap: false,
     filter: "linear",
   }));
-  resources.setSkyLayers(solid, alpha);
+  resources.setSkyLayers(solid, alpha, layers.flat);
 }
 
 /**

@@ -7,6 +7,7 @@
 
 import { assert, assertEqual } from "../../support/assert.ts";
 import { withServerBytes } from "../../support/server_messages.ts";
+import { SV_SERVERINFO_SIZE } from "../../../src/sim/serverinfo.ts";
 
 // Load the renderer's module cycle in its safe order.
 await import("../../../src/render/world_surfaces.ts");
@@ -70,7 +71,11 @@ const {
   PF_ALPHA,
   PF_COMMAND,
   PF_EFFECTS,
+  PF_FRAME,
   PF_MODEL,
+  PF_ORIGIN1,
+  PF_ORIGIN2,
+  PF_ORIGIN3,
   PF_SKINNUM,
   CM_ANGLE1,
   CM_ANGLE2,
@@ -82,13 +87,17 @@ const {
   PE_LERPFINISH,
   PE_SCALE,
   momentToWire,
+  SU_ACTIVEWEAPON,
+  SU_AMMO,
   SU_ARMOR,
-  SU_ARMOR2,
+  SU_CELLS,
   SU_EXTEND1,
-  SU_EXTEND2,
-  SU_SHELLS2,
-  SU_WEAPONALPHA,
-  SU_WEAPONFRAME2,
+  SU_HEALTH,
+  SU_ICARO_WEAPONALPHA,
+  SU_ITEMS,
+  SU_NAILS,
+  SU_ROCKETS,
+  SU_SHELLS,
   SU_ONGROUND,
   SU_VIEWHEIGHT,
   SU_WEAPON,
@@ -540,14 +549,17 @@ function snapshot(time, players, entities, before = () => {}) {
   w.float(time);
   w.byte(protocol.svc_serversequence);
   w.long(++sequence);
+  w.byte(0); // no base
   before(w);
   for (const p of players) {
+    // revision 21, a full snapshot: every field sent, in bit order
     w.byte(protocol.svc_playerinfo);
     w.byte(p.slot);
     const ext = (p.scale !== undefined ? PF_SCALE : 0) |
       (p.lerp !== undefined ? PF_LERPFINISH : 0);
     w.short(
-      PF_COMMAND | PF_MODEL | PF_SKINNUM | PF_EFFECTS | PF_ALPHA |
+      PF_ORIGIN1 | PF_ORIGIN2 | PF_ORIGIN3 | PF_FRAME | PF_COMMAND |
+        PF_EFFECTS | PF_MODEL | PF_SKINNUM | PF_ALPHA |
         (ext !== 0 ? PF_EXTEND : 0),
     );
     if (ext !== 0) w.byte(ext >> 16);
@@ -556,9 +568,9 @@ function snapshot(time, players, entities, before = () => {}) {
     w.byte(CM_ANGLE1 | CM_ANGLE2);
     w.short(Math.round(p.cmdangles[0] * 65536 / 360));
     w.short(Math.round(p.cmdangles[1] * 65536 / 360));
+    w.byte(p.effects);
     w.short(p.model);
     w.byte(p.skin);
-    w.byte(p.effects);
     w.byte(p.alpha);
     if (p.scale !== undefined) w.byte(p.scale);
     if (p.lerp !== undefined) w.short(momentToWire(p.lerp));
@@ -573,22 +585,31 @@ function snapshot(time, players, entities, before = () => {}) {
   captureLive(time);
 }
 
-/** A baseline as the server writes it (svc_spawnbaseline2) */
+/** The bytes of a baseline or a static, as the server writes them */
+function delta(e) {
+  const state = new EntityState();
+  state.modelindex = e.model;
+  state.frame = e.frame;
+  state.colormap = e.colormap;
+  state.skin = e.skin;
+  state.alpha = e.alpha ?? 0;
+  if (e.scale) state.scale = e.scale;
+  for (let i = 0; i < 3; i++) {
+    state.origin[i] = e.origin[i];
+    state.angles[i] = e.angles[i];
+  }
+  const msg = new SizeBuf();
+  szAlloc(msg, SV_DELTA_MAX_BYTES);
+  svWriteDeltaFromNull(state, msg);
+  return msg.data.subarray(0, msg.cursize);
+}
+
+/** A baseline as the server writes it (svc_icaro_baseline) */
 function baseline(num, e) {
   const w = writer();
-  w.byte(protocol.svc_spawnbaseline2);
+  w.byte(protocol.svc_icaro_baseline);
   w.short(num);
-  w.byte((e.model > 255 ? 1 : 0) | (e.alpha ? 4 : 0));
-  if (e.model > 255) w.short(e.model);
-  else w.byte(e.model);
-  w.byte(e.frame);
-  w.byte(e.colormap);
-  w.byte(e.skin);
-  for (let i = 0; i < 3; i++) {
-    w.coord(e.origin[i]);
-    w.byte(Math.round(e.angles[i] * 256 / 360));
-  }
-  if (e.alpha) w.byte(e.alpha);
+  w.b.push(...delta(e));
   parse(w.b);
 }
 
@@ -789,28 +810,32 @@ Deno.test("a snapshot's entities are what QuakeSpasm's CL_ParseUpdate makes of t
   assertEqual(p1.scale, 16, "a player without PF_SCALE has the default");
 });
 
-Deno.test("svc_clientdata is FitzQuake's layout of what was parsed", () => {
+Deno.test("svc_clientdata is recorded in FitzQuake's layout of what was parsed", () => {
   const demo = withRecording(() => {
     const w = writer();
     w.byte(protocol.svc_time);
     w.float(3);
     w.byte(protocol.svc_serversequence);
     w.long(++sequence);
+    w.byte(0); // no base
     w.byte(protocol.svc_clientdata);
-    w.short(
-      SU_VIEWHEIGHT | SU_ONGROUND | SU_WEAPONFRAME | SU_ARMOR | SU_WEAPON,
-    );
+    // revision 21: the fields in bit order
+    const bits = SU_VIEWHEIGHT | SU_HEALTH | SU_ITEMS | SU_ONGROUND |
+      SU_WEAPONFRAME | SU_ARMOR | SU_WEAPON | SU_EXTEND1 | SU_AMMO |
+      SU_SHELLS | SU_NAILS | SU_ROCKETS | SU_CELLS | SU_ACTIVEWEAPON;
+    w.short(bits & 0xffff);
+    w.byte(bits >> 16);
     w.byte(30); // view height
-    w.long(0x12345);
-    w.byte(9); // weapon frame
-    w.byte(100); // armor
-    w.short(300); // weapon model, a short in Icaro's layout
     w.short(-5); // health
-    w.byte(50);
-    w.byte(1);
-    w.byte(2);
-    w.byte(3);
-    w.byte(4);
+    w.long(0x12345);
+    w.short(9); // weapon frame
+    w.short(100); // armor
+    w.short(300); // weapon model
+    w.short(50); // ammo
+    w.short(1);
+    w.short(2);
+    w.short(3);
+    w.short(4);
     w.byte(8); // active weapon
     w.byte(protocol.svc_packetentities);
     w.short(0);
@@ -841,27 +866,20 @@ Deno.test("svc_clientdata with 300 shells records as what 999 holds: its high by
       w.float(time);
       w.byte(protocol.svc_serversequence);
       w.long(++sequence);
+      w.byte(0); // no base
       for (const b of build) b(w);
       w.byte(protocol.svc_packetentities);
       w.short(0);
       parse(w.b);
     };
-    const bits = SU_ARMOR | SU_EXTEND1 | SU_ARMOR2 | SU_SHELLS2;
+    const bits = SU_HEALTH | SU_ARMOR | SU_EXTEND1 | SU_SHELLS;
     const clientdata = (w) => {
       w.byte(protocol.svc_clientdata);
       w.short(bits & 0xffff);
       w.byte(bits >> 16);
-      w.long(0);
-      w.byte(250); // armor
       w.short(100); // health
-      w.byte(0); // ammo
-      w.byte(44); // shells, low byte of 300
-      w.byte(0);
-      w.byte(0);
-      w.byte(0);
-      w.byte(0); // active weapon
-      w.byte(0); // armor, high byte
-      w.byte(1); // shells, high byte
+      w.short(250); // armor
+      w.short(300); // shells
     };
     send(3, clientdata);
     // a stat the progs set past 16 bits, as svc_updatestat can
@@ -885,20 +903,17 @@ Deno.test("svc_clientdata with a weapon frame past 255 and a weapon alpha reads 
     w.float(3);
     w.byte(protocol.svc_serversequence);
     w.long(++sequence);
+    w.byte(0); // no base
     w.byte(protocol.svc_clientdata);
-    const bits = SU_WEAPONFRAME | SU_WEAPON | SU_EXTEND1 | SU_EXTEND2 |
-      SU_WEAPONFRAME2 | SU_WEAPONALPHA;
+    const bits = SU_HEALTH | SU_ITEMS | SU_WEAPONFRAME | SU_WEAPON |
+      SU_EXTEND1 | SU_ICARO_WEAPONALPHA;
     w.short(bits & 0xffff);
-    w.byte((bits >> 16) & 255);
-    w.byte(bits >>> 24);
-    w.long(0x12345);
-    w.byte(0x2c); // weapon frame 0x12c, with its high byte below
-    w.short(5);
+    w.byte(bits >> 16);
     w.short(100);
-    for (let i = 0; i < 5; i++) w.byte(i);
-    w.byte(1);
-    w.byte(1); // SU_WEAPONFRAME2
-    w.byte(77); // SU_WEAPONALPHA
+    w.long(0x12345);
+    w.short(0x12c); // weapon frame
+    w.short(5);
+    w.byte(77); // SU_ICARO_WEAPONALPHA
     w.byte(protocol.svc_packetentities);
     w.short(0);
     parse(w.b);
@@ -1043,6 +1058,11 @@ Deno.test("stuffed text keeps only whole lines of allowed statements", () => {
     "r_skyfog 1",
     "disconnect",
     "bf;;",
+    'quit "',
+    'bind w "quit',
+    'bf;quit "x',
+    'bf "x;quit',
+    'fog 0 "a',
   ];
   const demo = withRecording(() => {
     const w = writer();
@@ -1060,7 +1080,26 @@ Deno.test("stuffed text keeps only whole lines of allowed statements", () => {
       '//sts 3 "a;b"',
       "r_skyfog 1",
       "bf;;",
+      'bf "x;quit',
+      'fog 0 "a',
     ].join("\n") + "\n",
+  );
+});
+
+Deno.test("the serverinfo lines are kept, the longest a server sends whole", () => {
+  // SV_SERVERINFO_SIZE allows 979 characters: a 999-byte line with its "\n"
+  const info = "\\k\\" + "v".repeat(SV_SERVERINFO_SIZE - 2 - 3);
+  const full = '//fullserverinfo "' + info + '"\n';
+  assertEqual(full.length, 999, "the longest line");
+  const demo = withRecording(() => {
+    const w = writer();
+    w.byte(protocol.svc_stufftext);
+    w.str('//svi "dq" "a;b"\n' + full);
+    parse(w.b);
+  });
+  assertEqual(
+    readDemo(demo.data).flatMap((m) => m.stuff ?? []).join(""),
+    '//svi "dq" "a;b"\n' + full,
   );
 });
 
@@ -1134,22 +1173,16 @@ Deno.test("a static entity carries the scale B_SCALE gave it", () => {
   const demo = withRecording(() => {
     const send = (scale) => {
       const w = writer();
-      // svc_spawnstatic2 as Icaro's server writes it: B_LARGEMODEL, B_LARGEFRAME
-      // and B_ALPHA, and B_SCALE (1 << 3) for a scale
-      w.byte(protocol.svc_spawnstatic2);
-      w.byte(
-        protocol.ICARO_BASELINE_BITS | (scale !== 0 ? protocol.B_SCALE : 0),
-      );
-      w.short(3);
-      w.short(0);
-      w.byte(0);
-      w.byte(0);
-      for (let i = 0; i < 3; i++) {
-        w.coord(i);
-        w.byte(0);
-      }
-      w.byte(0); // alpha
-      if (scale !== 0) w.byte(scale);
+      w.byte(protocol.svc_icaro_static);
+      w.b.push(...delta({
+        model: 3,
+        frame: 0,
+        colormap: 0,
+        skin: 0,
+        scale,
+        origin: [0, 1, 2],
+        angles: [0, 0, 0],
+      }));
       parse(w.b);
     };
     send(40);
@@ -1248,11 +1281,15 @@ const { clSetProtocol } = await import(
   "../../../src/client/net/parse/message.ts"
 );
 const net_framing = await import("../../../src/net/framing.ts");
-const { msgState } = await import("../../../src/net/msg_state.ts");
+const { msgState } = await import("../../../src/net/msg_read.ts");
 const { szAlloc, szClear, szWrite } = await import(
   "../../../src/net/sizebuf.ts"
 );
 const { EntityState } = await import("../../../src/sim/entity_types.ts");
+const { SizeBuf } = await import("../../../src/net/sizebuf.ts");
+const { SV_DELTA_MAX_BYTES, svWriteDeltaFromNull } = await import(
+  "../../../src/server/entity_delta.ts"
+);
 
 /** What the live client held after each snapshot (null: not capturing) */
 let liveCaps = null;
@@ -1691,4 +1728,52 @@ Deno.test("a recording begun in the middle of a game plays back as the live clie
   assertEqual(live.length, 2, "live snapshots");
   compareCaps(live, played, "mid-game");
   assertEqual(played[0].stats[40], 7, "a stat past 31 carried to the start");
+});
+
+Deno.test("a recording made over a lossy link, of deltas and a refused snapshot, plays to its end as the live client saw it", () => {
+  // revision 21: a datagram whose players are deltas from the snapshot
+  // `age` before it, with its packet entities unchanged from that one
+  const deltaSnapshot = (time, age, players, capture = true) => {
+    const w = writer();
+    w.byte(protocol.svc_time);
+    w.float(time);
+    w.byte(protocol.svc_serversequence);
+    w.long(++sequence);
+    w.byte(age);
+    for (const [slot, flags, write] of players) {
+      w.byte(protocol.svc_playerinfo);
+      w.byte(slot);
+      w.short(flags);
+      write(w);
+    }
+    w.byte(protocol.svc_deltapacketentities);
+    w.byte((sequence - age) & 255);
+    w.short(0);
+    parse(w.b);
+    if (capture) captureLive(time);
+  };
+  const same = (slot) => [slot, 0, () => {}];
+  const { live, played } = roundTrip(() => {
+    snapshot(1, [player0(), player1()], [{ num: 5, write: ent5 }]);
+    deltaSnapshot(1.1, 1, [[0, PF_ORIGIN1, (w) => w.float(101)], same(1)]);
+    ++sequence; // lost
+    // a delta from the lost one: refused, so neither applied nor recorded
+    deltaSnapshot(
+      1.2,
+      1,
+      [[0, PF_ORIGIN1, (w) => w.float(500)], same(1)],
+      false,
+    );
+    snapshot(1.3, [player0({ origin: [102, 200, 300.125] }), player1()], [
+      { num: 5, write: ent5 },
+    ]);
+    deltaSnapshot(1.4, 1, [same(0), [1, PF_FRAME, (w) => w.short(301)]]);
+    // the server hasn't heard 1.4 acknowledged: from 1.3 again
+    deltaSnapshot(1.5, 2, [same(0), [1, PF_FRAME, (w) => w.short(302)]]);
+  });
+  assertEqual(live.length, 5, "live snapshots, the refused one left out");
+  assertEqual(live[1].players[0].origin[0], 101, "the delta's origin");
+  assertEqual(live[2].players[0].origin[0], 102, "the refused one dropped");
+  assertEqual(live[4].players[1].frame, 302, "a delta from an older base");
+  compareCaps(live, played, "lossy link");
 });

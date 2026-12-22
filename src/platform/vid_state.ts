@@ -11,23 +11,8 @@ import {
   storageRemoveSetting,
   storageSetSetting,
 } from "./ports/storage_port.ts";
-import { type TrustFlags, URL_SAFE } from "./trust.ts";
-
-/** Plain cvar descriptor accepted by `cvarRegisterVariable` when platform modules cannot import `cvar_t`. */
-export interface CvarDesc {
-  /** Variable name as entered at the console. */
-  name: string;
-  /** Initial string value. */
-  string: string;
-  /** Initial parsed numeric value. */
-  value: number;
-  /** When true, saved to `config.cfg` and persistent settings. */
-  archive?: boolean;
-  /** When true, broadcasts changes to connected players. */
-  server?: boolean;
-  /** Web-only trust flags (`trust.ts`: `SERVER_OK`, `URL_SAFE`). */
-  flags?: TrustFlags;
-}
+import { URL_SAFE } from "./trust.ts";
+import type { CvarDesc } from "./cvar_desc.ts";
 
 export interface VidDriver {
   getPixelRatio: () => number;
@@ -54,9 +39,10 @@ interface RendererSizeLike {
 // Methods, not function-typed properties, below and in RendererLike: their
 // parameters are checked bivariantly, so three's WebGPURenderer (whose
 // methods take Object3D, Camera, Texture, Vector4...) assigns to the port
-// without the port naming three's types. Members mirror three r187's
-// declarations (Renderer.d.ts, XRManager.d.ts). The three types are
-// `import type`s, erased at build time, so nothing of three loads here.
+// without the port naming three's types. Members mirror @types/three
+// 0.187's declarations (Renderer.d.ts, XRManager.d.ts), the newest there is;
+// three itself is r188. The three types are `import type`s, erased at build
+// time, so nothing of three loads here.
 interface RendererXRLike {
   enabled: boolean;
   readonly isPresenting: boolean;
@@ -91,10 +77,11 @@ export interface RendererBackendLike {
     >;
   } | null;
   /**
-   * three's switch for GPU timer queries on the next passes (gpu_time.ts
-   * flips it for one frame at a time)
+   * three r188's read-back of GPU timer queries, which its animation loop
+   * calls once a frame (gpu_time.ts calls it too). Optional: @types/three
+   * has no r188 declarations yet.
    */
-  trackTimestamp?: boolean;
+  resolveTimestamps?(): void;
 }
 
 /** three's DeviceLostInfo, as Renderer.onDeviceLost receives it. */
@@ -155,8 +142,6 @@ export interface RendererLike {
   init(): Promise<unknown>;
   /** three's Renderer.hasFeature, after init: "timestamp-query" for timers */
   hasFeature(name: string): boolean;
-  /** the summed GPU ms of the passes timed so far (gpu_time.ts) */
-  resolveTimestampsAsync(type?: string): Promise<unknown>;
   render(scene: unknown, camera: unknown): void;
   compileAsync(
     scene: unknown,

@@ -19,15 +19,17 @@ import { conDPrintf, conPrintf } from "../console/print.ts";
 import {
   comAddVirtualFile,
   comGameDirHasLoose,
+  comGameDirListed,
   comGameDirPakFile,
   comSetUserFiles,
   comSetUserPaks,
 } from "../fs/game_files.ts";
-import { localServer } from "../host/local_server.ts";
+import { localServer, localServerForward } from "../host/local_server.ts";
 
 import { netDefaults, netInstall, type NetPort } from "../net/framing.ts";
 import { netQuietConnect } from "../net/dial.ts";
-import { comSetHostError, szClear, szWrite } from "../net/sizebuf.ts";
+import { comSetHostError } from "../net/sizebuf.ts";
+import { netState } from "../net/globals.ts";
 import {
   netFreeQSocket,
   netNewQSocket,
@@ -113,20 +115,20 @@ export function wireHostCalls(): void {
  */
 export function wireHostPorts(
   client: ClientPorts,
-  local: Pick<NetPort, "sv" | "svs">,
+  local: Pick<typeof netState, "sv" | "svs" | "holdsPlace">,
 ): void {
+  netState.sv = local.sv;
+  netState.svs = local.svs;
+  netState.holdsPlace = local.holdsPlace;
+  netState.forwardToLocalServer = localServerForward;
+  netState.localServerActive = () => localServer().active;
   netInstall({
-    sv: local.sv,
-    svs: local.svs,
     conPrintf,
     conDPrintf,
-    szClear,
-    szWrite,
     newQSocket: netNewQSocket,
     secretRefused: netSecretRefused,
     freeQSocket: netFreeQSocket,
     quietConnect: netQuietConnect,
-    clcDisconnect: netDefaults.clcDisconnect,
     cvarSet,
     getServer: localServer,
     setKeyDestMenu: keyDestMenu,
@@ -164,6 +166,7 @@ export function wireHostPorts(
     ...client.audio,
     gameDirPakFile: comGameDirPakFile,
     gameDirHasLoose: comGameDirHasLoose,
+    gameDirListed: comGameDirListed,
   });
   audioDriverInstall(client.music);
 }

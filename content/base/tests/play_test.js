@@ -1,4 +1,4 @@
-// Icaro's base alone (docs/base-content.md, step 6): the whole engine under
+// Icaro's base alone (docs/wiki/base-content.md): the whole engine under
 // Deno on the base pak and nothing else, no LibreQuake and no id data. `map
 // start` runs the committed progs.dat (content/base/qc/): the player spawns at info_player_start,
 // stands on the floor, walks and jumps in `next`, and reaches `start` through its
@@ -91,7 +91,7 @@ async function signedOn() {
 /** The server's state, read in its Worker (the dev entry's eval) */
 async function readServer(load) {
   const { sv, svs } = await load("src/server/state.ts");
-  const { prGetString } = await load("src/vm/progs.ts");
+  const { prGetString } = await load("src/vm/progs_strings.ts");
   if (sv.active !== true) return { active: false };
   const { v } = sv.edicts[1];
   return {

@@ -1,10 +1,14 @@
 // Step 10.3: the headless host runs a
 // client with a stub game, both halves, and no src/games/ code. The data is
-// Icaro's base (docs/base-content.md) with its own progs.dat, so the stub
+// Icaro's base (docs/wiki/base-content.md) with its own progs.dat, so the stub
 // server half has Quake's progs profile. stub_game_test.ts is the dedicated
 // server's test, with a progs.dat of the stub's own.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
+import { clParseSvcClientdataIcaro } from "../../src/client/net/parse/svc.ts";
+import { svc_clientdata } from "../../src/net/protocol/protocol_defs.ts";
+import { svWriteQuakeClientdata } from "../../src/server/client_data.ts";
+import { QUAKE_CLIENTDATA_FIELDS } from "../../src/net/protocol/snapshot_state.ts";
 import { assert } from "../support/assert.ts";
 import { gameChains, reachableFrom } from "../support/import_graph.ts";
 import { TD_WithBasePak } from "../support/test_data.ts";
@@ -35,7 +39,7 @@ import { NO_AGENT_GAME } from "../../src/game-api/agent_game.ts";
 import { keyEvent } from "../../src/console/keys/keys.ts";
 import { K_ESCAPE, key_game, key_menu } from "../../src/platform/key_codes.ts";
 import { keyState } from "../../src/console/keys/key_state.ts";
-import { pr_checkextension } from "../../src/vm/builtins/core.ts";
+import { pr_checkextension } from "../../src/vm/progs_init.ts";
 import {
   prInitBuiltins,
   prInitProgsBuiltins,
@@ -120,6 +124,8 @@ const stub = {
     assets: { playerModel: null },
     roomRules: null,
     commands: { stub_game: () => {} },
+    clientdataFields: QUAKE_CLIENTDATA_FIELDS,
+    writeClientdata: svWriteQuakeClientdata,
   },
   client: {
     createClient: () => stubClient,
@@ -131,6 +137,7 @@ const stub = {
         parse: count("tempEntities.parse"),
         update: count("tempEntities.update"),
       },
+      svcs: [],
     },
   },
   agent: NO_AGENT_GAME,
@@ -161,6 +168,7 @@ Deno.test("a stub game boots a headless client and runs a map", async () => {
   // the server's Worker has no stub game: it runs the paks' Quake, which the
   // client says it plays from here
   gameClientState.protocolId = "quake";
+  gameClientState.svcs = [[svc_clientdata, clParseSvcClientdataIcaro]];
 
   await headlessMap(GD_BASE_MAPS.hub);
   assert(cls.state === ca_connected, "cls.state " + cls.state);

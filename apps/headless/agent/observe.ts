@@ -14,6 +14,7 @@ import {
   type AgentAction,
   type AgentEntities,
   agentEvents,
+  type AgentFacts,
   type AgentObservation,
   type AgentObserveOpts,
   agentPushEvent,
@@ -25,6 +26,8 @@ import {
   AGENT_TIC,
   agentApplyLook,
   agentAttach,
+  agentCheckCancel,
+  agentCheckRemote,
   agentLoading,
   agentParseButtons,
   agentReleaseButtons,
@@ -37,12 +40,15 @@ import {
 } from "./clock.ts";
 import {
   agentEntities,
+  agentEntityFacts,
   agentEntityLine,
   agentLevel,
   agentPlayer,
   agentState,
+  agentStatus,
   agentStatusText,
   agentUI,
+  agentUIFacts,
   agentUIText,
 } from "./text.ts";
 import { agentMap, agentMapText } from "./ascii_map.ts";
@@ -91,6 +97,7 @@ async function agentStepNow(
   opts: AgentObserveOpts,
 ) {
   if (agentStore.mode === "off") agentAttach("realtime");
+  if (agentStore.mode === "lockstep") agentCheckRemote();
   tics = Math.max(0, Math.min(72 * 60, Math.floor(Number(tics) || 0)));
 
   if (agentLoading()) await agentSettle();
@@ -122,25 +129,32 @@ async function agentStepNow(
   const x0 = known ? before.origin[0] : 0;
   const y0 = known ? before.origin[1] : 0;
 
-  if (agentStore.mode === "lockstep") {
-    for (let i = 0; i < tics; i++) {
-      if (impulseDue !== 0 && cl.movemessages >= 2) {
-        cmdExecuteString("impulse " + impulseDue, srcCommand);
-        impulseDue = 0;
+  try {
+    if (agentStore.mode === "lockstep") {
+      for (let i = 0; i < tics; i++) {
+        if (impulseDue !== 0 && cl.movemessages >= 2) {
+          cmdExecuteString("impulse " + impulseDue, srcCommand);
+          impulseDue = 0;
+        }
+        await agentTic();
+        // A level change mid-step: finish loading before counting on
+        if (agentLoading()) await agentSettle();
       }
-      await agentTic();
-      // A level change mid-step: finish loading before counting on
-      if (agentLoading()) await agentSettle();
+    } else {
+      const end = cl.time + tics * AGENT_TIC;
+      const start = performance.now();
+      while (
+        cl.time < end && performance.now() - start < tics * 1000 / 72 + 1000
+      ) {
+        await new Promise((r) => setTimeout(r, 1000 / 72));
+        agentCheckCancel();
+        agentStatEvents();
+      }
     }
-  } else {
-    const end = cl.time + tics * AGENT_TIC;
-    const start = performance.now();
-    while (
-      cl.time < end && performance.now() - start < tics * 1000 / 72 + 1000
-    ) {
-      await new Promise((r) => setTimeout(r, 1000 / 72));
-      agentStatEvents();
-    }
+  } catch (err) {
+    // cancelled (agentCancel) or failed mid-step: let go as a finished step would
+    if (names !== null && action.hold !== true) agentReleaseButtons();
+    throw err;
   }
 
   // too few tics for a move to go out: it goes with the next one sent
@@ -184,9 +198,11 @@ export function agentEventsSince(seq: number): string[] {
 
 /**
  * opts: { ents: max entities (default 10, 0 for none), events: true,
- * truth: true, map: false | true | cells across (agentMap; true is 21),
- * format: 'text' | 'json' }. Text is the compact default; json returns the
- * same facts as fields for programs (AgentObservation), the player's not rounded.
+ * truth: true, seen: false, map: false | true | cells across (agentMap; true is 21),
+ * since: a cursor or 'unread', to leave the events unread, report: an object to
+ * fill with the text's facts, format: 'text' | 'json' }. Text is the compact
+ * default; json returns the same facts as fields for programs
+ * (AgentObservation), the player's not rounded.
  */
 export function agentObserve(
   opts: AgentObserveOpts & { format: "json" },
@@ -208,12 +224,24 @@ export function agentObserve(
   }
   const max = opts.ents ?? 10;
   const ents: AgentEntities = max > 0 ?
-    agentEntities(max, opts.truth !== false) :
+    agentEntities(max, opts.truth !== false, opts.seen === true) :
     [];
-  const events = opts.events === false ?
-    [] :
-    agentEventsSince(agentStore.eventRead);
-  if (opts.events !== false) agentStore.eventRead = agentStore.eventSeq;
+  const next = agentStore.eventSeq;
+  const { since = "unread" } = opts;
+  const from = since === "unread" ? agentStore.eventRead : since;
+  if (from > next) {
+    throw new Error(
+      "observe: since " + from + " is past the last event (next is " + next +
+        ")",
+    );
+  }
+  const events = opts.events === false ? [] : agentEventsSince(from);
+  const missed = opts.events === false ?
+    0 :
+    Math.max(0, next - EVENT_MAX - from);
+  if (opts.events !== false && opts.since === undefined) {
+    agentStore.eventRead = next;
+  }
   const wantMap = opts.map === true ||
     (typeof opts.map === "number" && opts.map > 0);
   const map = wantMap ?
@@ -222,6 +250,21 @@ export function agentObserve(
       opts.truth !== false,
     ) :
     null;
+
+  if (opts.report !== undefined) {
+    const facts: AgentFacts = {
+      state: agentState(),
+      status: agentStatus(opts.truth !== false),
+      ui: agentUIFacts(),
+      map,
+      entities: ents.map(agentEntityFacts),
+      more: ents.more ?? 0,
+      missed,
+      events,
+      next,
+    };
+    Object.assign(opts.report, facts);
+  }
 
   if (opts.format === "json") {
     return {
@@ -239,13 +282,14 @@ export function agentObserve(
     };
   }
 
-  const status = agentStatusText();
+  const status = agentStatusText(opts.truth !== false);
   const ui = agentUIText();
   let s = status;
   if (ui !== "ui=game") s += "\n" + ui;
   if (map !== null) s += "\n" + agentMapText(map);
   for (const e of ents) s += "\n" + agentEntityLine(e);
   if ((ents.more ?? 0) > 0) s += "\n(+" + ents.more + " farther)";
+  if (missed > 0) s += "\n(" + missed + " earlier events are gone)";
   for (const ev of events) s += "\n" + ev;
   return s;
 }

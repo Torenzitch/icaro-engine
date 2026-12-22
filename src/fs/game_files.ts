@@ -55,13 +55,13 @@ export const defaultPakFs: PakFileSystem = new PakFileSystem({
 });
 
 /**
- * Parses an in-memory `.pak` buffer and returns a `Pack` (or throws via `sysError`).
+ * Parses an in-memory `.pak` buffer and returns a `Pack`. `loadPackFile` throws `PakError` on a bad pak, so it never returns null.
  * @see WinQuake/common.c COM_LoadPackFile
  */
 export function comLoadPackFile(
   filename: string,
   buffer: ArrayBufferLike,
-): Pack | null {
+): Pack {
   return defaultPakFs.loadPackFile(filename, buffer);
 }
 
@@ -151,6 +151,11 @@ export function comBaseIsOwnData(): boolean {
  */
 export function comGameDirHasLoose(gamedir: string, name: string): boolean {
   return defaultPakFs.gameDirHasLoose(gamedir, name);
+}
+
+/** Whether the web server listed game directory `gamedir`'s loose files. */
+export function comGameDirListed(gamedir: string): boolean {
+  return defaultPakFs.gameDirListed(gamedir);
 }
 
 /** Returns a reader for `name` inside `gamedir`'s paks, or `null` if absent. */
@@ -277,6 +282,14 @@ export function comGetLooseFileBasePaths(): string[] {
 /** Ensures `filename` (plus map sidecars for `.bsp` maps) is loaded into memory. */
 export function comEnsureFile(filename: string): Promise<boolean> {
   return defaultPakFs.ensureFile(filename);
+}
+
+/** See `PakFileSystem.ensureCompanion`. */
+export function comEnsureCompanion(
+  name: string,
+  beside: string,
+): Promise<void> {
+  return defaultPakFs.ensureCompanion(name, beside);
 }
 
 /** The first `n` bytes of `filename` without fetching the rest; see `PakFileSystem.readHead`. */

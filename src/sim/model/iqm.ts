@@ -1,4 +1,6 @@
 /**
+ * Origin: FTEQW engine/common/com_mesh.c
+ *
  * Inter-Quake Model (`.iqm`) loader: `iqmParseModel` reads the binary file
  * into a `SkelModel`, checking every offset and count against the file's
  * length before reading or allocating by it, and `modLoadIQMModel` makes the
@@ -19,21 +21,13 @@
  * - `FTE_EVENT` events are kept, and a bad extension list is ignored rather
  *   than refusing the model. No other extension is read.
  *
- * Origin: FTEQW engine/common/com_mesh.c
- *
  * @module
  */
 
 import { comHostError } from "../../net/sizebuf.ts";
 import { conPrintf } from "../../console/print.ts";
-import {
-  AliasHdr,
-  MAliasFrameDesc,
-  MD5_DONE,
-  mod_alias,
-  mod_ext_invalid,
-  type Model,
-} from "./types.ts";
+import { AliasHdr, MAliasFrameDesc } from "./types_alias.ts";
+import { MD5_DONE, mod_alias, mod_ext_invalid, type Model } from "./types.ts";
 import {
   modHasUploader,
   modLoadClientAssets,

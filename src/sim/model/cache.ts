@@ -13,18 +13,17 @@
 
 import { MIPLEVELS } from "./bspfile.ts";
 import type { ModelUploader } from "../../platform/ports/view_port.ts";
+import { type AliasHdr, IDPOLYHEADER } from "./types_alias.ts";
+import { IDSPRITEHEADER } from "./types_sprite.ts";
 import {
-  type AliasHdr,
-  IDPOLYHEADER,
-  IDSPRITEHEADER,
   mod_alias,
   mod_brush,
   mod_ext_invalid,
   mod_sprite,
   Model,
   type ModelCacheData,
-  Texture,
 } from "./types.ts";
+import { Texture } from "./types_brush.ts";
 import { createModelState, type ModelState } from "./model_state.ts";
 
 // Model formats Quakespasm-Spiked knows and this engine doesn't load, by
@@ -126,7 +125,7 @@ export function readString(
  * lookup index, grow-only PVS decompression buffers, client-asset flag, and
  * model lifecycle operations (`modInit`, `modFindName`, `modLoadModel`,
  * `modForName`, `modExtradata`, `modPointInLeaf`, `modClearAll`,
- * `modTouchModel`, `modPrint`, `rInitTextures`).
+ * `modPrint`, `rInitTextures`).
  */
 export class ModelCache {
   /** Shared model-loading state backing this cache (`loadmodel`, `modNumKnown`, `uploader`, etc.). */
@@ -614,18 +613,6 @@ export class ModelCache {
         empty.needload = true;
         this.known[i] = empty;
         this.#byName.set(empty.name, empty);
-      }
-    }
-  }
-
-  /** Ensures a slot exists for `name` and touches its cached alias data if loaded (`modTouchModel`). */
-  touchModel(name: string): void {
-    const mod = this.findName(name);
-
-    if (mod.needload === false) {
-      if (mod.type === mod_alias) {
-        // Cache_Check equivalent - just check if data exists
-        // (JS has GC, so we just check the reference)
       }
     }
   }

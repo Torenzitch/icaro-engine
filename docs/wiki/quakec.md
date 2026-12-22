@@ -22,13 +22,18 @@ much less than those engines do.
 
 ## In the code
 
-- `src/vm/`: the interpreter (`exec.ts`), loading (`progs_load.ts`), entities and
-  their saved text (`edict.ts`), and `builtins/`, which both machines use.
-  `builtins/core.ts` has the lists that `checkextension` answers from.
+- `src/vm/`: the interpreter (`exec.ts`), reading a program (`progs_load.ts`)
+  and loading it into a VM (`progs_init.ts`), entities (`edict.ts`,
+  `edict_mem.ts`), their saved text (`edict_text.ts`), and `builtins/`, which
+  both machines use. `builtins/extensions.ts` has the lists that
+  `checkextension` answers from.
 - `src/server/builtins/` and `src/server/qc_overrides.ts`: the server's builtins and
   hooks.
-- `src/client/csqc/`: the client's. `program.ts` loads the program and calls it, and
-  each other file is one subject, such as `view.ts`, `entities.ts` or `font.ts`.
+- `src/client/csqc/`: the client's. `program.ts` loads the program and calls it. It
+  also has the builtins with no subject of their own (stats, keys, player and server
+  keys, `localcmd`) and the trust checks of the builtins it hands on, such as
+  `setproperty`'s. Each other file is one subject, such as `draw.ts` (2D drawing),
+  `view.ts`, `entities.ts` or `font.ts`.
 - `content/base/csqc/`: the HUD of Icaro's base, the program to copy.
 
 ## How it works
@@ -38,13 +43,31 @@ much less than those engines do.
 - **Two machines.** One set of code runs both. Each machine has its own memory,
   entities, strings and view of the world, and `prSwitchQCVM` picks the active one.
   In a page they are in different realms: the server's is in the Worker.
+- **One unload.** What a machine holds is the `Qcvm`'s own: the program, its call
+  stack, `memalloc` heap and threads, and what its builtins keep in
+  `Qcvm.builtinState`, which is open files and the folder rule, searches, string
+  buffers and hash tables (FTEQW's table 0 is kept when the server loads the next
+  map's progs, and goes when the program unloads), and JSON trees. Handles and their caps (256 files, 16 searches) are per
+  machine. `prClearProgs` is the one unload, as Ironwail's and Quakespasm-Spiked's
+  `PR_ClearProgs` with `PR_ShutdownExtensions`: it saves open files as `fclose`
+  does and frees the rest. `prLoadProgs`, a client program's unload, `hostError` and
+  a server shutdown all call it, so a caller keeps no list of things to clear. The
+  server's `Qcvm` is not replaced, since its builtin table and `prExtfields` are
+  held once; it is reset in place.
+- **Files on the server.** A server program has no folder of its own: each file it
+  writes is held to 4 MiB, but its files have no total cap.
 - **Entities.** All of a map's entities are in one flat block of memory
   ([perf](perf.md)).
 - **Full and HUD-only programs.** A client program that is the very file the server
   named runs in full: it can draw the whole view and gets every hook. During an old demo,
   which names no file, any program does. Otherwise it draws only the HUD, as in Ironwail,
   so a player can't bring a program that steers a game the server didn't agree to. A
-  HUD may also be in `progs.dat` itself.
+  HUD-only program can't read the view's origin and angles or the player's aim with
+  `getproperty`, as in Quakespasm-Spiked, nor set the aim with `setproperty`, which
+  Quakespasm-Spiked allows. The engine doesn't write the aim into its `view_angles`
+  either, as in Quakespasm-Spiked and FTEQW, and `getinputstate` fills none of its
+  `input_*` globals, as in FTEQW, though Quakespasm-Spiked does. A HUD may also be in
+  `progs.dat` itself.
 - **Where a client program comes from.** The player's own files, or the server. The
   server names the program it has by checksum and size, and a client that lacks it
   downloads it (8 MB at most) and checks both. The last 8 are kept.
@@ -63,6 +86,35 @@ The bindings that any program makes with `setkeybind` lie on top of the player's
 saved and go when the program does, and it can't take the keys for Escape, the console or
 the menu.
 
+In the game, `CSQC_InputEvent` sees an Escape press first, as in FTEQW, so a program can
+close a screen of its own with it; returning true keeps the menu shut. It never sees
+Shift+Escape, and a second Escape in a row, with no other key pressed between, always
+opens the menu, so a program can't keep a player on touch or a gamepad out of it.
+
+### Clicks and taps
+
+A program that is the server's own and has asked for the cursor (`setcursormode(TRUE)`)
+is told of the mouse and of each finger alike, so a menu it draws, such as a shop, needs
+no code for touch. `CSQC_InputEvent(type, x, y, device)` gets:
+
+| Type | When | `x`, `y` |
+| --- | --- | --- |
+| `CSIE_MOUSEABS` (3) | the mouse moved, or a finger landed, moved or lifted | the place, in the units it draws in |
+| `CSIE_KEYDOWN` (0) | a click, or a finger landed, after its place | `K_MOUSE1` (512), 0 |
+| `CSIE_KEYUP` (1) | the button or the finger lifted | the same |
+
+- `device` is 0 for the mouse, and 1 and up for the fingers.
+- Return true for the press to keep the finger until it lifts. Otherwise the stick, the
+  view or the button under it has it, and the program hears only of its release. So a game
+  that always holds the cursor can leave the stick's side alone.
+- The program comes before every touch button but the menu button, the row beside it
+  (`screen_touch_min`) and an open weapon row. The buttons stay on the screen, so draw a
+  menu clear of them, or have a tap on one act on what is drawn beneath.
+- A finger the browser takes away, as for a system gesture, is a release like any other.
+- FTEQW differs: it sends fingers whether or not the program asked for the cursor, and as
+  `K_TOUCH` (600), `K_TOUCHSLIDE`, `K_TOUCHTAP` and `K_TOUCHLONG` (601 to 603). A program
+  written for those needs `K_MOUSE1` too.
+
 ## Making a HUD
 
 A program with `CSQC_DrawHud` and no `CSQC_UpdateView` draws over the engine's
@@ -73,8 +125,9 @@ ammo, keys or a score.
 1. Copy `content/base/csqc/` and change it. `progs.src` names the output and
    the files; `defs.qc` declares the few globals and builtins the program uses.
 2. Compile it in that folder with [FTEQCC](https://www.fteqcc.org/):
-   `fteqcc -Tid -O1`. Its warning Q208 ("system defs not recognised") is
-   expected, because `defs.qc` leaves out the server's globals.
+   `fteqcc -Tid -O1`. The first line of `defs.qc` turns off its warning Q208
+   ("system defs not recognised"): a client program declares only the globals it
+   uses, so the compiler's CRC check of the system defs never matches.
 3. Put `csprogs.dat` in your game's folder or its pak, beside `progs.dat`. It
    is read when a level loads. A guest who has none, or another one, gets the
    host's over the connection.
@@ -124,34 +177,90 @@ empty cell means that it doesn't apply there.
 | `infokey`, `multicast` | QSS, FTE | done | missing |
 | Reading a map's surfaces (`getsurface*`) | QSS, FTE | done | missing |
 | Scripted particles, rain and snow | QSS, FTE | done | done |
-| `tracebox`, `findfloat`, `findchain`, `findflags`, `copyentity` | QSS, FTE | missing | done |
-| `bitshift`, `whichpack`, `search_*`, string buffers (`buf_*`) | QSS, FTE | missing | done |
-| `te_*` effects, besides rain and snow | QSS, FTE | missing | partial |
-| `registercvar`, `checkbuiltin`, `builtin_find`, `digest_hex`, `calltimeofday` | QSS, FTE | missing | done |
+| `tracebox`, `findfloat`, `findchain`, `findflags`, `copyentity`; the server's `tracebox` isn't lag compensated, unlike `traceline`, so a mod that uses it for hitscan or melee registers hits online differently (owner, 21 December 2026, to match QSS) | QSS, FTE | done | done |
+| String buffers (`buf_*`), hash tables (`hash_*`), `json_*` | QSS, FTE | done | done |
+| `whichpack`, `search_*`; renaming, copying and removing files | QSS, FTE | done | done |
+| `te_*` effects, besides rain and snow | QSS, FTE | done | partial |
+| `registercvar`, `checkbuiltin`, `builtin_find`, `digest_hex`, `calltimeofday` | QSS, FTE | done | done |
 | `uri_get` and `uri_post` | FTE | missing | done |
-| Hash tables (`hash_*`), `json_*`, `instr`, `strtrim`, `crc16`, `uri_escape` | QSS, FTE | missing | done |
-| `checkpvs`, `getmodelindex`, `stopsound`; renaming, copying and removing files | QSS, FTE | missing | done |
+| `instr`, `strtrim`, `crc16`, `uri_escape`, `bitshift` | QSS, FTE | done | done |
+| `checkpvs`, `getmodelindex`, `stopsound` | QSS, FTE | done | done |
 | The `GameCommand` entry point | QSS | missing | done |
 | Skeletons (`skel_*`) | FTE | missing | partial |
-| `forceinfokey`, `findradius_list`, `isbackbuffered` | QSS, FTE | missing | missing |
+| `findradius_list`; its list lasts only until about 256 temporary strings later | FTE | done | missing |
+| `isbackbuffered` | QSS, FTE | done | |
+| `forceinfokey` | QSS, FTE | missing | missing |
 | `addprogs` and `extern*`, which join several programs | FTE | missing | missing |
 | `shaderforname`, `stuffcmdflags`, `pointcontentsmask`, a coloured `lightstyle` | FTE | missing | missing |
+| `SOLID_PORTAL` and `camera_transform` ([Portals](#portals)) | FTE | partial | partial |
+| Client traces that hit the server's entities, and `trace_networkentity` | QSS, DP, FTE | | done |
+
+A client program's `traceline`, `tracebox` and `tracetoss` stop at the program's own
+solid edicts and at what the server sent: brush entities such as doors and `func_wall`,
+solid boxes such as monsters, and the other players who are alive, where they are drawn.
+One of the server's sets `trace_ent` to `world`, as in QSS, DarkPlaces and FTEQW, and
+`trace_networkentity`, if the program declares it, to its entity number (0 otherwise).
+`MOVE_NOMONSTERS` still stops at a brush entity but passes boxes and players. The local
+player is never hit, as in DarkPlaces, nor is the player being viewed, so a trace from
+their origin isn't solid.
 
 Also missing from the server:
 
 - `traceline`'s extra flags and forms; it takes id's four arguments.
 - Loading a model or sound that the map didn't, during play. One already loaded works,
   and a new one ends the map.
-- `WritePicture`, the `SV_PausedTic` hook, `argv_start_index` and `argv_end_index`.
+- `WritePicture` and the `SV_PausedTic` hook.
 - `sv_gameplayfix_random` (IW): `random()` can return 0, which Ironwail's never does.
 
-MenuQC, where a mod writes its own menus (QSS, FTE), is **missing** and would follow
-client QuakeC.
+MenuQC, where a mod writes its own menus in `menu.dat` (QSS, FTE), is **not planned**:
+it doesn't serve link-shared multiplayer web games (owner, 21 December 2026).
 
 `checkextension` says yes only to a name whose every promise Icaro keeps, so it says no
 to many that mostly work, such as `DP_QC_TOKENIZE_CONSOLE`. More of the client's names
 (`FTE_CSQC_*`, `DP_CSQC_*`) wait for someone to check each one's whole promise.
 `FTE_INFOBLOBS` would need an addition to the protocol.
+
+### Portals
+
+FTEQW's `SOLID_PORTAL` (21) and `.vector(vector org, vector ang) camera_transform`
+make a pair of portals that players walk through and see through
+([server](server.md), [netplay](netplay.md), [renderer](renderer.md)); the portal
+game's `content/portal/qc/portal.qc` uses them ([games](games.md#the-portal-game)).
+FTE names no extension for them, so `checkextension` has no entry. The server
+calls `camera_transform` with `self` the portal, as FTE does. The client never
+calls a client program's: it finds a pair, and turns by it, from entity state
+alone, so a portal entity follows this contract (`src/sim/portal_pair.ts`,
+`src/client/predict/portals.ts`):
+
+- **The surface is the `SOLID_PORTAL` edict**, drawn with an oriented sprite
+  (`SPR_ORIENTED`, type 3) in the plane of its `angles` and facing their forward,
+  out of the surface. `origin` is the hole's centre on the surface: pitch -90 on a
+  floor, 90 on a ceiling, 0 on a wall.
+- **`skin` is the pair's key, 1 to 255:** both portals of a pair have it and no
+  other oriented sprite does (the portal game uses the opener's entity number).
+  The colour goes in `frame`. Skin 0 is an ordinary sprite; a portal with no
+  partner draws as its sprite.
+- **The transform is a half turn about the portal's up:** (f, r, u) in this
+  portal's axes comes out at (-f, -r, u) in the partner's. `camera_transform`
+  must do the same, or the view and the crossing disagree.
+- **The hole** is square, its side `.impulse`, which isn't sent, so the sprite's
+  frames, all one width (its `maxwidth`), times `scale` are the side exactly (128
+  texels at scale 1 for 128). `mins`/`maxs` are the hole's square in the plane and
+  8 units behind the face, axis-aligned; the client builds the same box from
+  `origin` and `angles`. The hole must lie wholly on its surface: it cuts away all
+  of the world in front of it, so one that ran past a wall's edge would cut what is
+  there too.
+- **Paired:** `SOLID_PORTAL` only while the partner is open, `SOLID_NOT` alone. The
+  client treats a portal as solid only while its partner is in the same snapshot,
+  which the server's PVS sends (a portal in the client's PVS adds its partner's,
+  from 2 units in front of it).
+- **Texels:** opaque ones show the far side, transparent ones (palette 255) the
+  wall. Where no view is drawn the sprite is the flat fill.
+- **Angles travel as bytes** (1.4°): faces at multiples of 90° are exact.
+- **Never the player's `.owner`:** traces skip an entity's owner and what it owns,
+  so the player couldn't use their own portals.
+- A client program that adds portal entities itself keeps the model, `skin`,
+  `origin` and `angles` as above.
 
 ## Client QuakeC
 
@@ -189,15 +298,20 @@ scripts and debugger. `js_run_script` is refused.
 
 ## Open issues
 
-- Quoth and Copper haven't been run with the current `checkextension` answers.
-  (unchecked)
-- `SendEntity` and `CSQC_Ent_Update` have run one published mod, FTE's `csqctest`, in a
-  local game: its players, monsters, rockets and nails are sent, change and are removed.
-  Not run with a remote server or a second player. (unchecked)
+- `SendEntity` and `CSQC_Ent_Update` have run one published mod, FTE's `csqctest`: its
+  players, monsters, rockets and nails are sent, change and are removed in a local
+  game, and a guest in a browser-hosted room gets them too, with the rockets' and
+  nails' removals (21 December 2026, two Chromium tabs on one machine).
 - A client program's `trailparticles("tr_rocket")` and `pointparticles("te_explosion")`
   draw nothing unless `r_particledesc` names a script that has them, as in
   Quakespasm-Spiked. This is why `csqctest`'s rockets have no trail.
 - `VF_VRBASEORIENTATION` hasn't been tried on a headset. (unchecked)
+- Portals in client QuakeC: the client turns a crossing by the [contract](#portals)'s
+  half turn, never by a client program's `camera_transform` (FTE's `csqc_world`
+  calls it), and a program's own `runplayerphysics` lists no portals, so it predicts
+  no crossing. No client program has added portal entities itself
+  (`CSQC_Ent_Update`). The portal game has no client program of its own, so no
+  crosshair shows which portals are open.
 
 ## Decisions
 

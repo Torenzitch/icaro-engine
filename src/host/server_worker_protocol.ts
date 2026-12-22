@@ -11,7 +11,7 @@
  * @module
  */
 
-import { USER_FILE_PREFIX } from "../console/console_host.ts";
+import { USER_FILE_PREFIX } from "../console/console_state.ts";
 import { saveKeyParts } from "../platform/save_names.ts";
 import type { RTCRelayMessage } from "../platform/browser/net/rtc_relay.ts";
 
@@ -100,6 +100,8 @@ export type SWPageMessage =
   }
   /** Server command text */
   | { readonly t: "cmd"; readonly text: string }
+  /** Answered by `ran` after the next frame */
+  | { readonly t: "ran"; readonly id: number }
   /** map or load: answered by `spawned` */
   | {
     readonly t: "spawn";
@@ -192,6 +194,8 @@ export type SWWorkerMessage =
     readonly result?: unknown;
     readonly error?: string;
   }
+  /** A frame has run since `ran` asked; its prints are ahead of this */
+  | { readonly t: "ran"; readonly id: number }
   /** A tick has run; the next may come */
   | { readonly t: "tock" }
   /**

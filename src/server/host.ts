@@ -13,8 +13,7 @@ import {
   netSendMessage,
   netSendToAll,
 } from "../net/driver.ts";
-import { prCloseFiles } from "../vm/builtins/files.ts";
-import { svQcvm } from "../vm/progs_state.ts";
+import { prClearProgs, svQcvm } from "../vm/progs.ts";
 import type { GameModule } from "../game-api/game_module.ts";
 import { svDropClient } from "./client_drop.ts";
 import { svBroadcastPrintf } from "./messages.ts";
@@ -67,8 +66,6 @@ export function svShutdownServer(
 ): void {
   sv.active = false;
 
-  prCloseFiles(svQcvm); // the server progs' open files, saved
-
   // stop all client sounds immediately
   disconnectLocal();
 
@@ -104,11 +101,16 @@ export function svShutdownServer(
 
   // drop all active clients
   for (let i = 0; i < clients.length && i < svs.maxclients; i++) {
-    if (clients[i] != null && (clients[i].active || clients[i].held)) {
+    if (clients[i] != null && (clients[i].active || clients[i].hold.held)) {
       svDropClient(clients[i], crash, "the server shut down");
     }
   }
 
   // clear structures
   svClearServer();
+
+  // the server progs go last, once nothing can run them: their open files
+  // saved, and the rest of what they and their builtins held freed (Ironwail
+  // clears the qcvm in Host_ClearMemory, on the next map or a disconnect)
+  prClearProgs(svQcvm);
 }

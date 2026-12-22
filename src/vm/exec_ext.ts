@@ -13,7 +13,8 @@
  */
 
 import { sysRandom } from "../platform/sys.ts";
-import { prProgToEdict } from "./progs.ts";
+import { prBuiltinEdict } from "./edict_mem.ts";
+import { type Qcvm } from "./progs.ts";
 import {
   PRPointerError,
   prPtrCheckVector,
@@ -25,7 +26,6 @@ import {
   prPtrSetU8,
   PTR_GLOBALS,
 } from "./pointer.ts";
-import type { Qcvm } from "./progs_state.ts";
 
 // Scratch, so no instruction allocates: a float and an int over the same
 // bytes, a double and its two words, and the result of a 64-bit operation
@@ -159,7 +159,7 @@ function lessI64(
 
 /**
  * Runs the opcode op with the operands a, b and c on the VM's globals.
- * @see FTEQW engine/qclib/execloop.h
+ * @see FTEQW engine/qclib/execloop.h reeval (the opcode switch)
  */
 export function prExecExt(
   vm: Qcvm,
@@ -279,7 +279,7 @@ export function prExecExt(
     }
 
     case 87: { // OP_THINKTIME: a.nextthink = time + b
-      const ed = prProgToEdict(gi[a]);
+      const ed = prBuiltinEdict(gi[a]);
       ed.v.nextthink = vm.prGlobalStruct!.time + gf[b];
       break;
     }
@@ -551,13 +551,13 @@ export function prExecExt(
     case 220: // OP_STOREF_F
     case 221: // OP_STOREF_S
     case 222: { // OP_STOREF_I
-      const iv = prProgToEdict(gi[a])._intView;
+      const iv = prBuiltinEdict(gi[a])._intView;
       if (gi[b] >>> 0 >= iv.length) bad("field", gi[b]);
       iv[gi[b]] = gi[c];
       break;
     }
     case 219: { // OP_STOREF_V
-      const iv = prProgToEdict(gi[a])._intView;
+      const iv = prBuiltinEdict(gi[a])._intView;
       if (gi[b] >>> 0 >= iv.length - 2) bad("field", gi[b]);
       iv[gi[b]] = gi[c];
       iv[gi[b] + 1] = gi[c + 1];
@@ -565,7 +565,7 @@ export function prExecExt(
       break;
     }
     case 248: { // OP_STOREF_I64
-      const iv = prProgToEdict(gi[a])._intView;
+      const iv = prBuiltinEdict(gi[a])._intView;
       if (gi[b] >>> 0 >= iv.length - 1) bad("field", gi[b]);
       iv[gi[b]] = gi[c];
       iv[gi[b] + 1] = gi[c + 1];
@@ -757,7 +757,7 @@ export function prExecExt(
       gi[b + 1] = gi[a + 1];
       break;
     case 249: { // OP_LOAD_I64
-      const iv = prProgToEdict(gi[a])._intView;
+      const iv = prBuiltinEdict(gi[a])._intView;
       const i = gi[b];
       if (i >>> 0 >= iv.length - 1) bad("field", i);
       gi[c] = iv[i];

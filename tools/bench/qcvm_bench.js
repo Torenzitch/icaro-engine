@@ -38,16 +38,15 @@ import {
   OP_STOREP_V,
   OP_SUB_F,
 } from "../../src/vm/opcodes.ts";
-import { pfNormalize, pfVlen } from "../../src/vm/builtins/core.ts";
-import { prAllocEdicts, prInit, prLoadProgs } from "../../src/vm/edict.ts";
+import { pfNormalize, pfVlen } from "../../src/vm/builtins/math.ts";
+import { prAllocEdicts, prInit, prLoadProgs } from "../../src/vm/progs_init.ts";
 import { prExecuteProgram } from "../../src/vm/exec.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
+import { qcvm, svQcvm } from "../../src/vm/progs.ts";
 import { sv } from "../../src/server/state.ts";
 import { noClientPorts, wireServerPorts } from "../../src/wire/server.ts";
 import "../../src/vm/progdefs.ts";
 import { parm, ProgsWriter } from "../../tests/support/synthetic_progs.ts";
 import { arg, median } from "./args.js";
-import { progsDeps } from "../../src/vm/progs.ts";
 
 wireServerPorts(noClientPorts);
 
@@ -155,7 +154,7 @@ prInit({
   initProgsBuiltins() {},
   checkextensionCvar: null,
 });
-progsDeps.sv = sv;
+svQcvm.edictTable = sv;
 prLoadProgs(p.build({ crc: CRC, entityfields: ENTITYFIELDS }));
 sv.edicts = prAllocEdicts(4, ENTITYFIELDS);
 sv.numEdicts = sv.maxEdicts = 4;

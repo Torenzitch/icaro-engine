@@ -5,8 +5,8 @@
 
 import { sv } from "../../../src/server/state.ts";
 import { svMoveInto } from "../../../src/sim/world.ts";
-import { prGetString } from "../../../src/vm/progs.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+import { prGetString } from "../../../src/vm/progs_strings.ts";
+import { qcvm } from "../../../src/vm/progs.ts";
 import { MOVE_NORMAL, Trace } from "../../../src/sim/trace.ts";
 import { vec3Origin } from "../../../src/sim/mathlib.ts";
 
@@ -23,6 +23,7 @@ export interface AgentServerEdict {
     flags: number;
     frame: number;
     impulse: number;
+    movetype: number;
     solid: number;
     takedamage: number;
   };
@@ -54,6 +55,7 @@ export function agentServerEdict(num: number): AgentServerEdict | null {
       flags: v.flags,
       frame: v.frame,
       impulse: v.impulse,
+      movetype: v.movetype,
       solid: v.solid,
       takedamage: v.takedamage,
     },

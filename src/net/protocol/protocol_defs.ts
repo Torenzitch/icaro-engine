@@ -6,12 +6,10 @@
 // temp-entity table and the game profile id) is
 // src/games/shared/protocol.ts.
 
-import { EntityState } from "../../sim/entity_types.ts";
-
 export const PROTOCOL_VERSION = 15;
 
 /**
- * A client's byte budget (Client.rate), bytes a second: the clamp on its
+ * A client's byte budget (Client.rate.bytesPerSec), bytes a second: the clamp on its
  * `rate` command, and the default for one that sends none. QW/server/sv_user.c
  * SV_Rate_f clamps to 500..10000 and QW's default is 2500; deliberate
  * deviation, as that would hold back an ordinary Icaro room (up to 15 KB/s a
@@ -42,12 +40,12 @@ export const SV_RATE_DEFAULT = 100000;
 // SND_LARGESOUND bits, which protocol 15 never sets. The client still
 // accepts protocol 15 for NetQuake demos (the attract demos), and reads
 // those messages in their NetQuake form.
-// svc_serverinfo opens with the versioned hello (docs/design/protocol-design.md,
+// svc_serverinfo opens with the versioned hello (docs/wiki/net.md,
 // "The hello"): after 1015, a 0 byte, then ICARO_REVISION, the game profile id,
 // the csprogs.dat hash and size, then the body.
 export const PROTOCOL_ICARO = 1015;
 
-// Icaro wire revision (docs/design/protocol-design.md, "Versioning rules"). The
+// Icaro wire revision (docs/wiki/net.md, "Versioning rules"). The
 // server sends ICARO_REVISION, and the client reads only that one. Moves are
 // numbered: svc_moveack names the newest one read, and svc_chokecount the
 // snapshots held back. clc_move is the ping time, a count byte (1 to
@@ -58,7 +56,7 @@ export const PROTOCOL_ICARO = 1015;
 // (antilag.ts), and (revision 9) the number of the last svc_icaro_teleport
 // its client had read (byte), by which the server turns a move made before a
 // turn of the view (teleport.ts); the server runs each new move on its own,
-// as QW's SV_RunCmd does (player.ts). The wide svc_spawnbaseline, svc_spawnstatic and
+// as QW's SV_RunCmd does (client_move.ts). The wide svc_spawnbaseline, svc_spawnstatic and
 // svc_spawnstaticsound fields go as FitzQuake's *2 messages (42 to 44,
 // ICARO_BASELINE_BITS), as QuakeSpasm does, and the particle effect messages
 // are svcdp_precache, svcdp_pointparticles, svcdp_pointparticles1 and
@@ -94,6 +92,22 @@ export const PROTOCOL_ICARO = 1015;
 // Revision 18 adds 16 bytes to the transport hello after the revision, the
 // client's secret for the room, which names its place while a server holds it
 // (sv_holdtime); a hello is exactly 22 bytes. The game stream is unchanged.
+// Revision 19 turns the view by portal crossings (docs/wiki/netplay.md).
+// svc_icaro_teleport numbers crossings as well as svc_setangle's
+// turns: a crossing as a rotation, a quaternion, with the move that crossed;
+// a set still as its Euler delta, which turns a late move exactly.
+// Each move in a clc_move ends with a second byte after the turn it had seen:
+// how many portal crossings its client had predicted and turned its view by
+// that no turn it had seen stands for, which the server leaves out of the
+// move's turn (teleport.ts).
+// Revision 20 sends the server's baselines and statics as packet entity
+// deltas from an empty state, in svc_icaro_baseline and svc_icaro_static, in
+// place of svc_spawnbaseline2 and svc_spawnstatic2, so a field added to PE_*
+// needs no new message.
+// Revision 21 sends svc_playerinfo and the quake profile's svc_clientdata as
+// deltas from the snapshot the client last acknowledged, the base the packet
+// entities already use: svc_serversequence names its age, PF_* and SU_* bits
+// say what differs from it (above), and a player not in a snapshot is gone.
 export { ICARO_REVISION } from "../framing.ts";
 /** The most moves one clc_move carries: QW's three (clSendCmd) */
 export const CLC_MOVE_BACKUP = 3;
@@ -178,6 +192,26 @@ export const SU_CELLS2 = 1 << 22; // 1 byte, this is .ammo_cells & 0xFF00 (secon
 export const SU_EXTEND2 = 1 << 23; // another byte to follow
 export const SU_WEAPONFRAME2 = 1 << 24; // 1 byte, this is .weaponframe & 0xFF00 (second byte)
 export const SU_WEAPONALPHA = 1 << 25; // 1 byte, this is alpha for weaponmodel, uses ENTALPHA_ENCODE, not sent if ENTALPHA_DEFAULT
+// The quake profile's svc_clientdata under PROTOCOL_ICARO (revision 21). The
+// bits above keep their numbers but mean "differs from the base", the client
+// data of the snapshot svc_serversequence names (from the defaults, 0 but
+// DEFAULT_VIEWHEIGHT and ENTALPHA_DEFAULT, when there is none); SU_ONGROUND and
+// SU_INWATER are the state. SU_WEAPONFRAME and SU_ARMOR carry a short, and
+// the fields id always sent have bits of their own; the SU_*2 bytes are gone.
+// The fields follow in bit order. The 15, 666 and 999 readers keep id's and
+// FitzQuake's meaning.
+export const SU_HEALTH = 1 << 8; // [short] (id's unused SU_AIMENT)
+export const SU_AMMO = 1 << 16; // [short] .currentammo
+export const SU_SHELLS = 1 << 17; // [short]
+export const SU_NAILS = 1 << 18; // [short]
+export const SU_ROCKETS = 1 << 19; // [short]
+export const SU_CELLS = 1 << 20; // [short]
+// [byte] .weapon (a mission pack's bit number, 255 for none)
+export const SU_ACTIVEWEAPON = 1 << 21;
+// [byte] the view model's alpha (ENTALPHA_ENCODE); FitzQuake's is bit 25
+export const SU_ICARO_WEAPONALPHA = 1 << 22;
+/** The SU_* bits the quake profile defines under PROTOCOL_ICARO */
+export const SU_ICARO_KNOWN = 0x00FFFFFF;
 
 // a sound with no channel is a local only sound
 export const SND_VOLUME = 1 << 0; // a byte
@@ -193,15 +227,6 @@ export const B_LARGEMODEL = 1 << 0; // modelindex is short instead of byte
 export const B_LARGEFRAME = 1 << 1; // frame is short instead of byte
 export const B_ALPHA = 1 << 2; // 1 byte, uses ENTALPHA_ENCODE, not sent if ENTALPHA_DEFAULT
 export const B_SCALE = 1 << 3; // 1 byte, ENTSCALE_* (PROTOCOL_RMQ)
-// Icaro's own: [short] a static entity's emit effect (the number
-// svcdp_precache names), after the scale. 15, 666 and 999 never set it.
-export const B_EMITEFFECT = 1 << 4;
-/**
- * The B_* bits of every svc_spawnbaseline2 and svc_spawnstatic2 Icaro's server
- * sends: a short model index, a short frame and an alpha byte. A static
- * entity adds B_SCALE and B_EMITEFFECT when it has them (pfMakestatic).
- */
-export const ICARO_BASELINE_BITS = B_LARGEMODEL | B_LARGEFRAME | B_ALPHA;
 
 // defaults for clientinfo messages
 export const DEFAULT_VIEWHEIGHT = 22;
@@ -273,8 +298,8 @@ export const svcdp_pointparticles1 = 62;
 export const svc_skybox = 37; // [string] name
 export const svc_bf = 40; // no data
 export const svc_fog = 41; // [byte] density [byte] red [byte] green [byte] blue [short] time (hundredths)
-// 42 to 44 are what Icaro's server sends for its baselines and statics
-// (revision 7)
+// The server sends 44, for a static sound. 42 and 43 the client only reads, in
+// demos and from QuakeC that writes them.
 export const svc_spawnbaseline2 = 42; // support for large modelindex, large framenum, alpha, using flags
 export const svc_spawnstatic2 = 43; // support for large modelindex, large framenum, alpha, using flags
 export const svc_spawnstaticsound2 = 44; // [coord3] [short] samp [byte] vol [byte] aten
@@ -402,7 +427,7 @@ export const QCREQUEST_ARGS = 7;
 /** Quakespasm-Spiked's ev_ext_uint32, a type byte only: this VM has no such type */
 export const QCREQUEST_UINT32 = 9;
 
-// Icaro's engine layer (docs/design/protocol-design.md, "Two layers"): svcs and
+// Icaro's engine layer (docs/wiki/net.md, "Two layers"): svcs and
 // clcs 96 to 127 are Icaro's own, the same for every game profile. 0 to 95
 // belong to the game, since QuakeC writes them by hand. 96 to 126 carry no
 // length, so the client must know each one a revision sends; 127 is the
@@ -413,49 +438,68 @@ export const QCREQUEST_UINT32 = 9;
 // which is FitzQuake's svc_spawnbaseline2.
 export const svc_playerinfo = 96;
 
-// playerinfo flags from server
-// playerinfo always sends: playernum, flags, origin[] and frame (a short
-// here, QW: a byte; PF_WEAPONFRAME is a short too)
-export const PF_MSEC = 1 << 0;
-export const PF_COMMAND = 1 << 1;
-export const PF_VELOCITY1 = 1 << 2;
-export const PF_VELOCITY2 = 1 << 3;
-export const PF_VELOCITY3 = 1 << 4;
-export const PF_MODEL = 1 << 5;
-export const PF_SKINNUM = 1 << 6;
-export const PF_EFFECTS = 1 << 7;
-export const PF_WEAPONFRAME = 1 << 8; // only sent for view player
-export const PF_DEAD = 1 << 9; // don't block movement any more
-export const PF_GIB = 1 << 10; // offset the view height differently
-// Not in QW: the view player's NQ movetype, for prediction (view player only)
-export const PF_FLY = 1 << 11; // MOVETYPE_FLY
-export const PF_NOCLIP = 1 << 12; // MOVETYPE_NOCLIP
-// Not in QW: [byte] ent->v.teleport_time - sv.time in 10 ms units (view player
-// only), for the teleporter back-move lock and waterjump in prediction
-export const PF_TELEPORT = 1 << 13;
-// Not in QW: [byte] the player's alpha (ENTALPHA_ENCODE), not sent if
-// ENTALPHA_DEFAULT. Ironwail sends player entities with U_ALPHA.
+// An entity's baseline, and a static entity, as a packet entity delta from an
+// empty state (FTEQW sv_ents.c SVFTE_EmitBaseline), in the signon
+export const svc_icaro_baseline = 100; // [short] entity, then the delta
+export const svc_icaro_static = 101; // the delta
+
+// playerinfo flags from server (revision 21). The header is the svc, the
+// slot, a short of bits, PF_EXTEND's byte of bits 16 to 23 and PF_EXTEND2's
+// of bits 24 to 31; the fields follow in bit order. A delta bit says the field
+// differs from the player's state in the snapshot svc_serversequence names
+// (from the default state below when the player wasn't in it, or there is
+// none), and its value follows. A value bit is the state in every message, as
+// SU_ONGROUND is: PF_MSEC and PF_TELEPORT carry a byte while they are nonzero.
+// QW's bits mean "not the default"; their names stay, their numbers don't.
+export const PF_ORIGIN1 = 1 << 0; // delta: [float] origin[0]
+export const PF_ORIGIN2 = 1 << 1; // delta: [float] origin[1]
+export const PF_ORIGIN3 = 1 << 2; // delta: [float] origin[2]
+export const PF_FRAME = 1 << 3; // delta: [short] frame (QW: always a byte)
+// delta: the usercmd, CM_* bits against the base's (other players only)
+export const PF_COMMAND = 1 << 4;
+// value: [byte] how old the state is, in ms, while nonzero (other players)
+export const PF_MSEC = 1 << 5;
+export const PF_VELOCITY1 = 1 << 6; // delta: [short]
+export const PF_VELOCITY2 = 1 << 7; // delta: [short]
+export const PF_VELOCITY3 = 1 << 8; // delta: [short]
+export const PF_WEAPONFRAME = 1 << 9; // delta: [short] (the receiver only)
+export const PF_DEAD = 1 << 10; // value: don't block movement any more
+export const PF_EFFECTS = 1 << 11; // delta: [byte]
+export const PF_MODEL = 1 << 12; // delta: [short] (default: the player model)
+export const PF_SKINNUM = 1 << 13; // delta: [byte]
+// Not in QW: delta: [byte] the player's alpha (ENTALPHA_ENCODE, default
+// ENTALPHA_DEFAULT). Ironwail sends player entities with U_ALPHA.
 export const PF_ALPHA = 1 << 14;
-// Not in QW: a byte of PF_* bits 16 to 23 follows the flags short. The fields
-// it names are written after PF_ALPHA's, and the byte is sent only when one of
-// them is set. Bits 21 to 23 are reserved.
+// Not in QW: a byte of PF_* bits 16 to 23 follows the flags short
 export const PF_EXTEND = 1 << 15;
-// Not in QW: the server doesn't move this player by pmove, or not as the
-// client can (SV_PlayerPhysics, .customphysics, a pause, a hull or movetype
-// it doesn't predict), so the client takes the server's position and does
-// not extrapolate it (every player's entry)
-export const PF_NOPREDICT = 1 << 16;
-// [byte] the player's scale (ENTSCALE_ENCODE), not sent if ENTSCALE_DEFAULT
-export const PF_SCALE = 1 << 17;
-// [short] the moment of the player's next think, as PE_LERPFINISH's
-export const PF_LERPFINISH = 1 << 18;
-// [short] .traileffectnum, then (PF_EMITEFFECT) [short] .emiteffectnum: the
-// numbers svcdp_precache names
-export const PF_TRAILEFFECT = 1 << 19;
-export const PF_EMITEFFECT = 1 << 20;
-/** The bits of PF_EXTEND's byte this revision defines (bit 15 is PF_EXTEND) */
-export const PF_EXTEND_KNOWN = PF_NOPREDICT | PF_SCALE | PF_LERPFINISH |
-  PF_TRAILEFFECT | PF_EMITEFFECT;
+export const PF_GIB = 1 << 16; // value: offset the view height differently
+// Not in QW: value: the receiver's NQ movetype, for prediction
+export const PF_FLY = 1 << 17; // MOVETYPE_FLY
+export const PF_NOCLIP = 1 << 18; // MOVETYPE_NOCLIP
+// Not in QW: value: the server doesn't move this player by pmove, or not as
+// the client can (SV_PlayerPhysics, .customphysics, a pause, a hull or
+// movetype it doesn't predict), so the client takes the server's position and
+// does not extrapolate it (every player's entry)
+export const PF_NOPREDICT = 1 << 19;
+// Not in QW: value: [byte] ent->v.teleport_time - sv.time in 10 ms units
+// (the receiver only), for the teleporter back-move lock and waterjump
+export const PF_TELEPORT = 1 << 20;
+// delta: [byte] the player's scale (ENTSCALE_ENCODE, default ENTSCALE_DEFAULT)
+export const PF_SCALE = 1 << 21;
+// delta: [short] the moment of the player's next think, as PE_LERPFINISH's
+export const PF_LERPFINISH = 1 << 22;
+// a byte of PF_* bits 24 to 31 follows PF_EXTEND's (which is then set too)
+export const PF_EXTEND2 = 1 << 23;
+// delta: [short] .traileffectnum and [short] .emiteffectnum, the numbers
+// svcdp_precache names
+export const PF_TRAILEFFECT = 1 << 24;
+export const PF_EMITEFFECT = 1 << 25;
+// Bits 26 to 30 are free; 31 is kept for a third byte of bits (rule 7)
+/** The PF_* bits this revision defines */
+export const PF_KNOWN = 0x03FFFFFF;
+/** The value bits: the player's state in every message they are in */
+export const PF_STATE = PF_DEAD | PF_GIB | PF_FLY | PF_NOCLIP | PF_NOPREDICT |
+  PF_TELEPORT;
 
 // command move bits (for delta compression of Usercmd)
 export const CM_ANGLE1 = 1 << 0;
@@ -481,7 +525,11 @@ export const CM_ANGLE2 = 1 << 7;
 // svc_updateplinfo and svc_rawprint.
 export const svc_packetentities = 97; // [...]
 export const svc_deltapacketentities = 98; // [...]
-export const svc_serversequence = 99; // [long] server frame sequence number
+// [long] the server's sequence for this snapshot, then (revision 21) [byte]
+// the age of the snapshot its players, client data and packet entities are
+// deltas from: 0 for none, else 1 to PE_UPDATE_BACKUP - 2 (the snapshot
+// sequence - age, which the client acknowledged with clc_delta)
+export const svc_serversequence = 99;
 // Revision 3. [short] the low 16 bits of the sequence of the newest clc_move
 // the server has read, as QW/client/net_chan.c acknowledges a sequence
 export const svc_moveack = 102;
@@ -489,17 +537,24 @@ export const svc_moveack = 102;
 // last one it sent: QuakeWorld's svc_chokecount (QW/server/sv_send.c), under
 // an Icaro number, since 42 is FitzQuake's svc_spawnbaseline2
 export const svc_chokecount = 103;
-// Revision 9. A turn of the player's view (svc_setangle) and how far the turns
-// so far have turned it: [byte] the turn's number, [float] x 3 the turns added
-// up (degrees, 0 to 360), [angle] x 3 the view angles it set, as svc_setangle
-// writes them. Sent in every
-// datagram until the client's moves carry its number (teleport.ts).
+// Revision 9, laid out as revision 19 sends it. The turns of the player's
+// view (svc_setangle, or a portal crossing) the client hasn't seen: [byte]
+// the newest one's number, [byte] how many follow, the newest ones, and each,
+// oldest first: [byte] TURN_SET or TURN_PORTAL (sim/teleport_turn.ts), then
+// for a TURN_SET [float] x 3 its Euler delta and [angle] x 3 the view angles
+// it set, as svc_setangle writes them, and for a TURN_PORTAL [short] the
+// sequence of the move that crossed and [float] x 4 its rotation (a
+// quaternion, x y z w). Sent in
+// every datagram until the client's moves carry the newest number
+// (teleport.ts).
 export const svc_icaro_teleport = 104;
 /**
  * Turns remembered: a move more turns behind than this isn't turned, on
  * either side. A power of two that divides 256.
  */
 export const TELEPORT_RING = 64;
+/** The most turns one svc_icaro_teleport carries (revision 19) */
+export const TELEPORT_WRITE_MAX = 8;
 
 // [short id] [short length] [length bytes]: an extension. id and
 // length are unsigned. Ids 0x0000 to 0x7fff are the engine's, 0x8000 to
@@ -509,7 +564,7 @@ export const TELEPORT_RING = 64;
 export const svc_icaro_ext = 127;
 export const ICARO_EXT_HEADER_BYTES = 1 + 2 + 2;
 
-// svc_icaro_ext ids (docs/design/protocol-design.md, "The escape message").
+// svc_icaro_ext ids (docs/wiki/net.md, "The escape message").
 // ICARO_EXT_CSDOWNLOAD (clc_icaro_ext, revision 12): [long hash] [long size],
 // the csprogs.dat identity the hello gave. It asks for that file and no other:
 // the server sends it only when both match the program it spawned with.
@@ -598,7 +653,7 @@ export const PE_EXTEND2_KNOWN = PE_SCALE | PE_LERPFINISH | PE_TRAILEFFECT |
   PE_EMITEFFECT | PE_PUSHSTOP;
 
 // PE_PUSHSTOP's values. It tells prediction where a lift or a door stops. The
-// server sends it for MOVETYPE_PUSH entities (svPushStopWire, entity_send.ts)
+// server sends it for MOVETYPE_PUSH entities (svPushStopWire, pusher_stop.ts)
 // and the client reads it as clPusherStopTime.
 /** An entity that isn't a pusher the server has seen move: extrapolate it */
 export const PUSHSTOP_NONE = 0;
@@ -661,195 +716,27 @@ export const PE_UPDATE_MASK = PE_UPDATE_BACKUP - 1;
  */
 export const CL_INTERP_RATIO_MAX = 4;
 
-// The bytes PacketEntities takes for each entity, and what a ring holds until
-// its first one: most rings are a client slot's that never connects
-const PE_ENTITY_BYTES = 83;
-const PE_NO_FLOATS = new Float32Array(0);
-const PE_NO_INTS = new Int32Array(0);
-const PE_NO_SHORTS = new Uint16Array(0);
-const PE_NO_BYTES = new Uint8Array(0);
-
-/**
- * PacketEntities - QW-style delta compressed entity snapshot
- * Ported from: QW/client/protocol.h. QW preallocates MAX_PACKET_ENTITIES
- * states; this grows on demand, since the cap is the edict limit and each
- * client keeps PE_UPDATE_BACKUP of these on the server.
- *
- * Deviation: not an array of entity_state_t but one block of memory, with a
- * typed array for each EntityState field, entity `i` being element `i` (three
- * elements from `3 * i` for a vector). `load` and `store` move an entity to
- * and from an EntityState.
- * @see QW/client/protocol.h packet_entities_t
- */
-export class PacketEntities {
-  /** @see QW/client/protocol.h packet_entities_t.num_entities */
-  numEntities = 0;
-  /** Entities the arrays have room for; it never shrinks. */
-  capacity = 0;
-  origin: Float32Array = PE_NO_FLOATS;
-  angles: Float32Array = PE_NO_FLOATS;
-  mins: Float32Array = PE_NO_FLOATS;
-  maxs: Float32Array = PE_NO_FLOATS;
-  // floats: the server stores QuakeC's own values, which need not be integers
-  modelindex: Float32Array = PE_NO_FLOATS;
-  frame: Float32Array = PE_NO_FLOATS;
-  colormap: Float32Array = PE_NO_FLOATS;
-  skin: Float32Array = PE_NO_FLOATS;
-  effects: Int32Array = PE_NO_INTS;
-  number: Uint16Array = PE_NO_SHORTS;
-  flags: Uint16Array = PE_NO_SHORTS;
-  lerpFinish: Uint16Array = PE_NO_SHORTS;
-  trailEffect: Uint16Array = PE_NO_SHORTS;
-  emitEffect: Uint16Array = PE_NO_SHORTS;
-  pushStop: Uint16Array = PE_NO_SHORTS;
-  solid: Uint8Array = PE_NO_BYTES;
-  alpha: Uint8Array = PE_NO_BYTES;
-  scale: Uint8Array = PE_NO_BYTES;
-
-  /** Makes room for `count` entities, keeping the ones stored */
-  private reserve(count: number): void {
-    if (count <= this.capacity) return;
-    // in steps of at least a quarter, so that filling one is not quadratic
-    const n = (Math.max(count, this.capacity + (this.capacity >> 2)) + 15) &
-      ~15;
-    const buffer = new ArrayBuffer(n * PE_ENTITY_BYTES);
-    let at = 0;
-    const floats = (old: Float32Array, size: number): Float32Array => {
-      const array = new Float32Array(buffer, at, n * size);
-      array.set(old);
-      at += array.byteLength;
-      return array;
-    };
-    const shorts = (old: Uint16Array): Uint16Array => {
-      const array = new Uint16Array(buffer, at, n);
-      array.set(old);
-      at += array.byteLength;
-      return array;
-    };
-    const bytes = (old: Uint8Array): Uint8Array => {
-      const array = new Uint8Array(buffer, at, n);
-      array.set(old);
-      at += n;
-      return array;
-    };
-    // widest elements first, which keeps each array aligned
-    this.origin = floats(this.origin, 3);
-    this.angles = floats(this.angles, 3);
-    this.mins = floats(this.mins, 3);
-    this.maxs = floats(this.maxs, 3);
-    this.modelindex = floats(this.modelindex, 1);
-    this.frame = floats(this.frame, 1);
-    this.colormap = floats(this.colormap, 1);
-    this.skin = floats(this.skin, 1);
-    const effects = new Int32Array(buffer, at, n);
-    effects.set(this.effects);
-    this.effects = effects;
-    at += effects.byteLength;
-    this.number = shorts(this.number);
-    this.flags = shorts(this.flags);
-    this.lerpFinish = shorts(this.lerpFinish);
-    this.trailEffect = shorts(this.trailEffect);
-    this.emitEffect = shorts(this.emitEffect);
-    this.pushStop = shorts(this.pushStop);
-    this.solid = bytes(this.solid);
-    this.alpha = bytes(this.alpha);
-    this.scale = bytes(this.scale);
-    this.capacity = n;
-  }
-
-  /** Copies `state` into entity `i` */
-  store(i: number, state: EntityState): void {
-    if (i >= this.capacity) this.reserve(i + 1);
-    const at = 3 * i;
-    this.number[i] = state.number;
-    this.flags[i] = state.flags;
-    this.origin[at] = state.origin[0];
-    this.origin[at + 1] = state.origin[1];
-    this.origin[at + 2] = state.origin[2];
-    this.angles[at] = state.angles[0];
-    this.angles[at + 1] = state.angles[1];
-    this.angles[at + 2] = state.angles[2];
-    this.modelindex[i] = state.modelindex;
-    this.frame[i] = state.frame;
-    this.colormap[i] = state.colormap;
-    this.skin[i] = state.skin;
-    this.effects[i] = state.effects;
-    this.solid[i] = state.solid;
-    this.mins[at] = state.mins[0];
-    this.mins[at + 1] = state.mins[1];
-    this.mins[at + 2] = state.mins[2];
-    this.maxs[at] = state.maxs[0];
-    this.maxs[at + 1] = state.maxs[1];
-    this.maxs[at + 2] = state.maxs[2];
-    this.alpha[i] = state.alpha;
-    this.scale[i] = state.scale;
-    this.lerpFinish[i] = state.lerpFinish;
-    this.trailEffect[i] = state.trailEffect;
-    this.emitEffect[i] = state.emitEffect;
-    this.pushStop[i] = state.pushStop;
-  }
-
-  /** Copies entity `i` into `out`, and returns it */
-  load(i: number, out: EntityState): EntityState {
-    const at = 3 * i;
-    out.number = this.number[i];
-    out.flags = this.flags[i];
-    out.origin[0] = this.origin[at];
-    out.origin[1] = this.origin[at + 1];
-    out.origin[2] = this.origin[at + 2];
-    out.angles[0] = this.angles[at];
-    out.angles[1] = this.angles[at + 1];
-    out.angles[2] = this.angles[at + 2];
-    out.modelindex = this.modelindex[i];
-    out.frame = this.frame[i];
-    out.colormap = this.colormap[i];
-    out.skin = this.skin[i];
-    out.effects = this.effects[i];
-    out.solid = this.solid[i];
-    out.mins[0] = this.mins[at];
-    out.mins[1] = this.mins[at + 1];
-    out.mins[2] = this.mins[at + 2];
-    out.maxs[0] = this.maxs[at];
-    out.maxs[1] = this.maxs[at + 1];
-    out.maxs[2] = this.maxs[at + 2];
-    out.alpha = this.alpha[i];
-    out.scale = this.scale[i];
-    out.lerpFinish = this.lerpFinish[i];
-    out.trailEffect = this.trailEffect[i];
-    out.emitEffect = this.emitEffect[i];
-    out.pushStop = this.pushStop[i];
-    return out;
-  }
-
-  /** Copies entity `j` of `from` into entity `i` */
-  copy(i: number, from: PacketEntities, j: number): void {
-    if (i >= this.capacity) this.reserve(i + 1);
-    const at = 3 * i;
-    const of = 3 * j;
-    this.number[i] = from.number[j];
-    this.flags[i] = from.flags[j];
-    for (let k = 0; k < 3; k++) {
-      this.origin[at + k] = from.origin[of + k];
-      this.angles[at + k] = from.angles[of + k];
-      this.mins[at + k] = from.mins[of + k];
-      this.maxs[at + k] = from.maxs[of + k];
-    }
-    this.modelindex[i] = from.modelindex[j];
-    this.frame[i] = from.frame[j];
-    this.colormap[i] = from.colormap[j];
-    this.skin[i] = from.skin[j];
-    this.effects[i] = from.effects[j];
-    this.solid[i] = from.solid[j];
-    this.alpha[i] = from.alpha[j];
-    this.scale[i] = from.scale[j];
-    this.lerpFinish[i] = from.lerpFinish[j];
-    this.trailEffect[i] = from.trailEffect[j];
-    this.emitEffect[i] = from.emitEffect[j];
-    this.pushStop[i] = from.pushStop[j];
-  }
-}
-
-// DarkPlaces' rain and snow temp entities: here with the engine, because its
-// builtins send them (the rest are in games/shared/protocol.ts)
+// The temp entity events the engine's builtins send: id's, then DarkPlaces'
+// (the rest are in games/shared/protocol.ts)
+export const TE_SPIKE = 0;
+export const TE_SUPERSPIKE = 1;
+export const TE_GUNSHOT = 2;
+export const TE_EXPLOSION = 3;
+export const TE_TAREXPLOSION = 4;
+export const TE_LIGHTNING1 = 5;
+export const TE_LIGHTNING2 = 6;
+export const TE_WIZSPIKE = 7;
+export const TE_KNIGHTSPIKE = 8;
+export const TE_LIGHTNING3 = 9;
+export const TE_LAVASPLASH = 10;
+export const TE_TELEPORT = 11;
+export const TE_EXPLOSION2 = 12;
+export const TE_BEAM = 13;
+export const TEDP_SPARK = 51;
+export const TEDP_BLOODSHOWER = 52;
+export const TEDP_EXPLOSIONRGB = 53;
+export const TEDP_PARTICLECUBE = 54;
 export const TEDP_PARTICLERAIN = 55;
 export const TEDP_PARTICLESNOW = 56;
+export const TEDP_SMALLFLASH = 72;
+export const TEDP_CUSTOMFLASH = 73;

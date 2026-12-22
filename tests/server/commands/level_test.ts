@@ -17,7 +17,12 @@ import { conSetPrintFunctions } from "../../../src/console/print.ts";
 import { sprintf } from "../../../src/console/sprintf.ts";
 import { SizeBuf, szAlloc } from "../../../src/net/sizebuf.ts";
 import { msgWriteAngle, msgWriteByte } from "../../../src/net/msg_write.ts";
-import { sv, svs } from "../../../src/server/state.ts";
+import { Client, sv, svs } from "../../../src/server/state.ts";
+import { assertEquals, assertNotEquals } from "@std/assert";
+import {
+  svNotePusherThink,
+  svPusherMovesOn,
+} from "../../../src/server/pusher_stop.ts";
 import { loopbackPeer, serverPeer } from "../../support/net_driver.ts";
 import {
   svc_cutscene,
@@ -30,14 +35,13 @@ import {
 } from "../../../src/games/shared/protocol.ts";
 import { localClient, setLocalClient } from "../../../src/host/local_player.ts";
 import { svConnectClient } from "../../../src/server/signon.ts";
-import { svExecuteUserCommand } from "../../../src/server/player.ts";
+import { svExecuteUserCommand } from "../../../src/server/client_messages.ts";
 import {
   svChangelevelF,
   svReconnect,
 } from "../../../src/server/commands/level.ts";
 import { OFS_PARM0 } from "../../../src/vm/opcodes.ts";
-import { prSetGlobalInt } from "../../../src/vm/progs.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+import { prSetGlobalInt, qcvm } from "../../../src/vm/progs.ts";
 import { GD_BASE_MAPS } from "../../../src/platform/deno/game_data.ts";
 
 // two players, for what a reconnect leaves alone
@@ -77,7 +81,7 @@ Deno.test("reconnect signs the local client on again, its player as it was", () 
   const length = client.message.cursize;
   svReconnect();
   assertEqual(client.message.cursize, length, "sent twice");
-  assert(client.serverinfoHeld === false, "held for a second signon");
+  assert(client.signon.serverinfoHeld === false, "held for a second signon");
 
   local.signon();
   assertEqual(v.health, 55, "the health");
@@ -113,8 +117,8 @@ Deno.test("a client that connects again after a reconnect isn't rejoining", () =
     svReconnect(); // and the game ends before its spawn
     page.intermission = 0;
     svConnectClient(0);
-    assert(client.rejoining === false, "rejoining");
-    assertEqual(client.rejoinIntermission, 0, "in an intermission");
+    assert(client.hold.rejoining === false, "rejoining");
+    assertEqual(client.hold.rejoinIntermission, 0, "in an intermission");
     local.signon();
     assert(client.edict.v.health > 0, "not put in the level");
   } finally {
@@ -134,11 +138,11 @@ Deno.test("a level change before a reconnect's spawn puts the player in the new 
 
 Deno.test("reconnect in a loaded game keeps its pause", () => {
   sv.loadgame = true;
-  sv.paused = 1;
+  sv.paused = true;
   try {
     svReconnect();
     local.signon();
-    assertEqual(sv.paused, 1, "the pause");
+    assertEqual(sv.paused, true, "the pause");
   } finally {
     sv.loadgame = false;
     sv.paused = false;
@@ -201,7 +205,7 @@ Deno.test("reconnect brings back a pause and an intermission", () => {
     client.edict.v.v_angle[0] = 0;
     const extra = (message) => message.slice(neither.length).join();
 
-    sv.paused = 1;
+    sv.paused = true;
     assertEqual(extra(rejoin()), [svc_setpause, 1].join(), "the pause");
     sv.paused = false;
 
@@ -216,7 +220,7 @@ Deno.test("reconnect brings back a pause and an intermission", () => {
 
     // the next level has none
     spawnMap(GD_BASE_MAPS.hub);
-    assertEqual(client.rejoinIntermission, 0, "on the next level");
+    assertEqual(client.hold.rejoinIntermission, 0, "on the next level");
   } finally {
     setLocalClient(null);
     sv.paused = false;
@@ -281,4 +285,63 @@ Deno.test("a server with a map list plays the next map, whatever QuakeC asks for
   } finally {
     svs.mapRotation = [];
   }
+});
+
+// PE_PUSHSTOP: a pusher's think marks it moving on (svNotePusherThink), and a
+// never-freed edict has freetime 0 on every level, so the mark must not outlive
+// the level
+Deno.test("a new level starts with no pusher marked as moving on", () => {
+  const num = svs.maxclients + 1;
+  const mark = () => {
+    const ent = sv.edicts[num];
+    ent.freetime = 0;
+    ent.v.velocity.set([0, 0, 40]);
+    svNotePusherThink(ent, true);
+    return ent;
+  };
+  assertEqual(svPusherMovesOn(mark()), true, "marked");
+  changeLevel(sv.name);
+  const ent = sv.edicts[num];
+  ent.freetime = 0;
+  assertEqual(svPusherMovesOn(ent), false, "the same edict on the new level");
+});
+
+/** Changes every field of a record, to a value its constructor doesn't give */
+function dirty(record) {
+  for (const key of Object.keys(record)) {
+    const value = record[key];
+    if (typeof value === "number") record[key] = value + 7;
+    else if (typeof value === "boolean") record[key] = !value;
+    else if (value === null) record[key] = new Uint32Array(2).fill(5);
+    else if (ArrayBuffer.isView(value)) value.fill(3);
+    else if (typeof value === "object") dirty(value);
+  }
+}
+
+Deno.test("svConnectClient resets every record of the slot", () => {
+  const records = [
+    "hold",
+    "signon",
+    "pmove",
+    "teleport",
+    "antilag",
+    "move",
+    "rate",
+    "csqc",
+    "flood",
+  ];
+  const client = local.client;
+  for (const key of records) dirty(client[key]);
+  for (const key of records) assertNotEquals(client[key], new Client()[key]);
+  const dirtied = records.map((key) => client[key]);
+
+  svConnectClient(0);
+
+  const fresh = new Client();
+  fresh.signon.owed = true; // the signon it starts is waiting for its answer
+  records.forEach((key, i) => {
+    assertEquals(client[key], fresh[key], key);
+    assert(client[key] !== dirtied[i], key + " is a new record");
+  });
+  local.signon();
 });

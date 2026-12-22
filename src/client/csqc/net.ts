@@ -1,4 +1,6 @@
 /**
+ * Origin: Quakespasm-Spiked Quake/cl_parse.c; Quakespasm-Spiked Quake/cl_tent.c; Quakespasm-Spiked Quake/pr_ext.c; FTEQW engine/client/pr_clcmd.c; FTEQW engine/client/pr_csqc.c
+ *
  * CSQC's network side: the server's entities in the program (CSQC_Ent_Spawn,
  * CSQC_Ent_Update and CSQC_Ent_Remove, run from svcdp_csqcentities), the
  * builtins that read what the server's program wrote (`readbyte` to
@@ -24,8 +26,6 @@
  * - `ReadPicture` reads the picture's name and skips its data; nothing is
  *   downloaded or precached.
  *
- * Origin: Quakespasm-Spiked Quake/cl_parse.c; Quakespasm-Spiked Quake/cl_tent.c; Quakespasm-Spiked Quake/pr_ext.c; FTEQW engine/client/pr_clcmd.c; FTEQW engine/client/pr_csqc.c
- *
  * @module
  */
 
@@ -39,6 +39,7 @@ import {
   msgReadLong,
   msgReadShort,
   msgReadString,
+  msgState,
 } from "../../net/msg_read.ts";
 import {
   msgWriteByte,
@@ -49,7 +50,6 @@ import {
 } from "../../net/msg_write.ts";
 import { SizeBuf, szWrite } from "../../net/sizebuf.ts";
 import { MAX_EDICTS } from "../../sim/limits.ts";
-import { msgState } from "../../net/msg_state.ts";
 import {
   clc_icaro_ext,
   clcfte_qcrequest,
@@ -73,18 +73,17 @@ import {
 } from "../../vm/opcodes.ts";
 import { edAlloc, edFree } from "../../vm/edict.ts";
 import { prRunError } from "../../vm/exec.ts";
+import { prEdictNum, prGlobalEdict } from "../../vm/edict_mem.ts";
 import {
-  prEdictNum,
-  prGlobalEdict,
   prGlobalFloat,
   prGlobalInt,
-  prGlobalString,
+  prGlobalStruct,
   prGlobalVector,
   prSetGlobalFloat,
   prSetGlobalInt,
-  prSetTempString,
+  qcvm,
 } from "../../vm/progs.ts";
-import { prGlobalStruct, qcvm } from "../../vm/progs_state.ts";
+import { prGlobalString, prSetTempString } from "../../vm/progs_strings.ts";
 import { cls } from "../session.ts";
 
 type Builtin = () => void;

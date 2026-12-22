@@ -8,7 +8,7 @@ const { clParseServerMessage } = await import(
 );
 const { cl } = await import("../../../src/client/session.ts");
 const net_framing = await import("../../../src/net/framing.ts");
-const { msgState } = await import("../../../src/net/msg_state.ts");
+const { msgState } = await import("../../../src/net/msg_read.ts");
 const common = await import("../../../src/net/sizebuf.ts");
 const { TC_InitClMain } = await import("../../support/client_bind.ts");
 await import("../../support/client_calls.ts");
@@ -22,8 +22,8 @@ const {
   r_particledesc,
 } = await import("../../../src/fx/particle_script.ts");
 const { comAddVirtualFile } = await import("../../../src/fs/game_files.ts");
-const { qcvm } = await import("../../../src/vm/progs_state.ts");
-const { prSetStringsData } = await import("../../../src/vm/progs.ts");
+const { qcvm } = await import("../../../src/vm/progs.ts");
+const { prSetStringsData } = await import("../../../src/vm/progs_strings.ts");
 const { OFS_PARM0, OFS_PARM1, OFS_PARM2, OFS_PARM3, OFS_RETURN } = await import(
   "../../../src/vm/opcodes.ts"
 );
@@ -43,9 +43,8 @@ const {
   svSaveParticlePrecaches,
   svSendParticlePrecaches,
 } = await import("../../../src/server/builtins/particles.ts");
-const { prAllocEdicts, prExtfields } = await import(
-  "../../../src/vm/edict.ts"
-);
+const { prAllocEdicts } = await import("../../../src/vm/progs_init.ts");
+const { prExtfields } = await import("../../../src/vm/edict.ts");
 const { MAX_PARTICLETYPES } = await import(
   "../../../src/sim/limits.ts"
 );
@@ -262,26 +261,32 @@ Deno.test("trailparticles draws along the line, in either argument order", () =>
   svSendParticlePrecaches(joiner);
   parse(joiner.message);
 
-  qcvm.edictTable = {
-    edicts: [{ index: 0 }],
-    numEdicts: 1,
-    maxEdicts: 1,
-  };
-  const f = qcvm.prGlobalsFloat;
-  for (const entityFirst of [false, true]) {
-    szClear(sv.datagram);
-    // the entity is world, whose number reads the same as an int or a float
-    f[entityFirst ? OFS_PARM0 : OFS_PARM1] = 0;
-    f[entityFirst ? OFS_PARM1 : OFS_PARM0] = thread;
-    f.set([0, 0, 0], OFS_PARM2);
-    f.set([100, 0, 0], OFS_PARM3);
-    pfTrailparticles();
-    assertEqual(sv.datagram.data[0], 60, "svcdp_trailparticles");
-    particles.count = 0;
-    cl.time += 1;
-    parse(sv.datagram);
-    assert(particles.count >= 10, "one every 10 units");
-    assertNear(particles.org[3 * (particles.count - 1)], 95, 15, "to the end");
+  const { edicts, numEdicts, maxEdicts } = sv;
+  Object.assign(sv, { edicts: [{ index: 0 }], numEdicts: 1, maxEdicts: 1 });
+  try {
+    const f = qcvm.prGlobalsFloat;
+    for (const entityFirst of [false, true]) {
+      szClear(sv.datagram);
+      // the entity is world, whose number reads the same as an int or a float
+      f[entityFirst ? OFS_PARM0 : OFS_PARM1] = 0;
+      f[entityFirst ? OFS_PARM1 : OFS_PARM0] = thread;
+      f.set([0, 0, 0], OFS_PARM2);
+      f.set([100, 0, 0], OFS_PARM3);
+      pfTrailparticles();
+      assertEqual(sv.datagram.data[0], 60, "svcdp_trailparticles");
+      particles.count = 0;
+      cl.time += 1;
+      parse(sv.datagram);
+      assert(particles.count >= 10, "one every 10 units");
+      assertNear(
+        particles.org[3 * (particles.count - 1)],
+        95,
+        15,
+        "to the end",
+      );
+    }
+  } finally {
+    Object.assign(sv, { edicts, numEdicts, maxEdicts });
   }
 });
 

@@ -5,11 +5,10 @@ import {
   svDropClient,
   svExpireHeldClients,
   svHoldClient,
-  svSecretsEqual,
 } from "./client_drop.ts";
 import { svTeleportReset } from "./teleport.ts";
-import type { SizeBufLike } from "../net/framing.ts";
-import { createMovevars, type Movevars } from "../sim/pmove/pmove.ts";
+import { netSecretsEqual, type SizeBufLike } from "../net/framing.ts";
+import { createMovevars, type Movevars } from "../sim/pmove/pmove_state.ts";
 import { svPlayerGravity } from "./pmove_driver.ts";
 import { conDPrintf } from "../console/print.ts";
 import {
@@ -51,18 +50,20 @@ import { coop, deathmatch } from "../sim/rules_cvars.ts";
 import { netCheckNewConnections, netClose } from "../net/driver.ts";
 import { joinLog } from "../platform/join_log.ts";
 import { netState } from "../net/globals.ts";
-import { prEdictNum, prGetString } from "../vm/progs.ts";
+import { prEdictNum } from "../vm/edict_mem.ts";
+import { prGetString } from "../vm/progs_strings.ts";
+import { prGlobalStruct, qcvm } from "../vm/progs.ts";
 import { svCsqcReset } from "./csqc.ts";
+import { svWriteFullServerinfo } from "./serverinfo.ts";
 import {
   svFillMovevars,
   svMovefixMask,
   svPredictedWaterdrag,
-} from "./physics.ts";
+} from "./movevars.ts";
 import { sv_gravity, sv_maxvelocity } from "../sim/phys_cvars.ts";
 import { prExecuteProgram } from "../vm/exec.ts";
 import { prParmKey } from "../vm/progdefs.ts";
 
-import { prGlobalStruct, qcvm } from "../vm/progs_state.ts";
 import { svGame } from "./server_init.ts";
 import {
   pm_bunnyspeedcap,
@@ -88,7 +89,7 @@ export function svSendServerinfo(client: Client): void {
   msgWriteString(client.message, message);
 
   // the client restarts its move sequences with the level
-  client.moveSequence = -1;
+  client.move.sequence = -1;
   // and no snapshot of the old level is a base: it refuses a delta from one
   client.deltaSequence = -1;
   // and a clc_delta that was sent before this, for a snapshot sent before it,
@@ -97,14 +98,14 @@ export function svSendServerinfo(client: Client): void {
   // and its turns of the view
   svTeleportReset(client);
   // and its snapshots: sv.time starts again
-  client.antilagAckTime = -1;
+  client.antilag.ackTime = -1;
   // and its player runs with the frame until its first move of the level
-  client.runsMoves = false;
+  client.move.runs = false;
   // and its budget: the last level's bytes are long gone
-  client.cleartime = 0;
-  client.chokecount = 0;
+  client.rate.cleartime = 0;
+  client.rate.chokecount = 0;
   // and a program it was being sent is for the old level's identity
-  client.csdownloadPos = CSDOWNLOAD_NONE;
+  client.csqc.downloadPos = CSDOWNLOAD_NONE;
 
   msgWriteByte(client.message, svc_serverinfo);
   msgWriteLong(client.message, PROTOCOL_ICARO); // C: PROTOCOL_VERSION (see protocol.ts)
@@ -147,6 +148,8 @@ export function svSendServerinfo(client: Client): void {
   }
   msgWriteByte(client.message, 0);
 
+  svWriteFullServerinfo(client.message); // Quakespasm-Spiked
+
   // send music
   msgWriteByte(client.message, svc_cdtrack);
   msgWriteByte(client.message, sv.edicts![0].v.sounds);
@@ -159,15 +162,16 @@ export function svSendServerinfo(client: Client): void {
 
   // send movevars for client-side prediction (matches QW sv_user.c:98-108)
   svWriteMovevars(client.message);
-  client.entgravitySent = 1;
+  client.pmove.entgravitySent = 1;
 
   msgWriteByte(client.message, svc_signonnum);
   msgWriteByte(client.message, 1);
 
-  client.onladder = false;
+  client.pmove.onladder = false;
   client.sendsignon = PRESPAWN_FLUSH;
-  client.signonOwed = true;
-  client.serverinfoHeld = false;
+  client.signon.owed = true;
+  client.signon.stage = 0;
+  client.signon.serverinfoHeld = false;
   client.spawned = false; // need prespawn, spawn, etc
   client.knowntoqc = false;
   // its program starts again with the level, and says so (enablecsqc)
@@ -274,10 +278,10 @@ export function svCheckMovevars(): boolean {
  * says that it carried entgravity 1.
  */
 export function svCheckEntGravity(client: Client, resent: boolean): void {
-  if (resent) client.entgravitySent = 1;
+  if (resent) client.pmove.entgravitySent = 1;
   const gravity = svPlayerGravity(client.edict!);
-  if (gravity === client.entgravitySent) return;
-  client.entgravitySent = gravity;
+  if (gravity === client.pmove.entgravitySent) return;
+  client.pmove.entgravitySent = gravity;
   svWriteMovevars(client.message, gravity);
 }
 
@@ -299,17 +303,17 @@ export function svCheckEntGravity(client: Client, resent: boolean): void {
  * @see QW/server/sv_user.c SV_Spawn_f
  */
 export function svStartSignon(client: Client, rejoining = false): void {
-  client.rejoining = rejoining;
-  if (rejoining === false) client.rejoinIntermission = 0;
-  if (client.signonOwed === true && client.sendsignon === PRESPAWN_DONE) {
-    client.serverinfoHeld = true;
+  client.hold.rejoining = rejoining;
+  if (rejoining === false) client.hold.rejoinIntermission = 0;
+  if (client.signon.owed === true && client.sendsignon === PRESPAWN_DONE) {
+    client.signon.serverinfoHeld = true;
     client.spawned = false;
     client.knowntoqc = false;
     return;
   }
   // one still in its message isn't sent: it would follow the "reconnect", and
   // the client refuses a 1 after it
-  if (client.signonOwed === true) szClear(client.message);
+  if (client.signon.owed === true) szClear(client.message);
   svSendServerinfo(client);
 }
 
@@ -320,8 +324,8 @@ export function svStartSignon(client: Client, rejoining = false): void {
  * @see QW/server/sv_user.c SV_Spawn_f
  */
 export function svTakeSignonAnswer(client: Client): boolean {
-  client.signonOwed = false;
-  if (client.serverinfoHeld === false) return true;
+  client.signon.owed = false;
+  if (client.signon.serverinfoHeld === false) return true;
 
   // what has gathered since the level changed, as hostSpawnF clears it
   szClear(client.message);
@@ -362,11 +366,11 @@ export function svConnectClient(
   client.name = place !== null ? place.name : "unconnected";
   client.colors = place !== null ? place.colors : client.colors;
   // the hello's secret stays with the client, which holds its place by it
-  client.resumeSecret = netconnection !== null ?
+  client.hold.secret = netconnection !== null ?
     netconnection.resumeSecret :
     null;
   client.active = true;
-  client.enteredGame = place !== null && place.entered;
+  client.hold.enteredGame = place !== null && place.entered;
   client.spawned = false;
   client.knowntoqc = false;
   client.edict = prEdictNum(edictnum);
@@ -409,20 +413,39 @@ interface HeldPlace {
 }
 
 /**
- * The client whose place secret is: held, or still connected but silent, in
- * which case its old connection is closed and handed over at once (a reload
- * or a network change leaves it up until net_messagetimeout). Compares every
- * client with no early exit. Null when it is nobody's.
+ * Index of the client whose place secret is, held or still connected, or -1.
+ * Compares every client with no early exit. The one matching rule: svFindPlace
+ * and svHoldsPlace both use it.
  */
-function svFindPlace(secret: Uint8Array | null): number {
+function svPlaceIndex(secret: Uint8Array | null): number {
   let found = -1;
   for (let i = 0; i < svs.maxclients; i++) {
-    if (svSecretsEqual(svs.clients[i].resumeSecret, secret)) found = i;
+    if (netSecretsEqual(svs.clients[i].hold.secret, secret)) found = i;
   }
+  return found;
+}
+
+/**
+ * Web-only: whether secret names a place the server holds or still has
+ * connected. The net layer asks (netState.holdsPlace) so a full room lets its
+ * guest in to take that place back.
+ */
+export function svHoldsPlace(secret: Uint8Array | null): boolean {
+  return svPlaceIndex(secret) !== -1;
+}
+
+/**
+ * The client whose place secret is: held, or still connected but silent, in
+ * which case its old connection is closed and handed over at once (a reload
+ * or a network change leaves it up until net_messagetimeout). Null when it is
+ * nobody's.
+ */
+function svFindPlace(secret: Uint8Array | null): number {
+  const found = svPlaceIndex(secret);
   if (found === -1) return -1;
 
   const old = svs.clients[found];
-  if (old.held) return found;
+  if (old.hold.held) return found;
   // still connected: mid-signon it never was in the game, so it only goes
   if (svHoldClient(old, true)) return found;
   svDropClient(old, true, "replaced by its new connection");
@@ -447,22 +470,22 @@ export function svCheckForNewClients() {
         name: held.name,
         colors: held.colors,
         spawnParms: held.spawnParms.slice(),
-        inLevel: held.heldInLevel,
-        entered: held.enteredGame,
+        inLevel: held.hold.inLevel,
+        entered: held.hold.enteredGame,
       };
     } else {
       // init a new client structure: a free slot, else the held place that
       // has waited longest, whose hold ends with the normal drop
       for (i = 0; i < svs.maxclients; i++) {
-        if (!svs.clients[i].active && !svs.clients[i].held) break;
+        if (!svs.clients[i].active && !svs.clients[i].hold.held) break;
       }
       if (i === svs.maxclients) {
         let oldest = -1;
         for (let j = 0; j < svs.maxclients; j++) {
           const c = svs.clients[j];
           if (
-            c.held &&
-            (oldest === -1 || c.heldSince < svs.clients[oldest].heldSince)
+            c.hold.held &&
+            (oldest === -1 || c.hold.since < svs.clients[oldest].hold.since)
           ) {
             oldest = j;
           }

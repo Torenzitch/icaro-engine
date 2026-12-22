@@ -4,11 +4,14 @@
 // @ts-nocheck: converted from JavaScript, not typed yet
 
 import { assertEqual, assertThrows } from "../support/assert.ts";
+// registers the unload hook that saves open files
+import "../../src/vm/builtins/files.ts";
 import * as common from "../../src/console/print.ts";
 import {
   ev_float,
   ev_function,
   ev_string,
+  MAX_PARMS,
   OFS_RETURN,
   OP_ADD_F,
   OP_ADDRESS,
@@ -19,6 +22,7 @@ import {
   OP_IF,
   OP_IFNOT,
   OP_LOADP_I,
+  OP_POP,
   OP_RETURN,
   OP_STORE_ENT,
   OP_STORE_F,
@@ -26,49 +30,44 @@ import {
   OP_STOREP_F,
   OP_SUB_F,
 } from "../../src/vm/opcodes.ts";
-import {
-  pfEtos,
-  pfFixme,
-  pfFtos,
-  pfStrzone,
-  pfTokenize,
-  pr_no_playerphysics,
-} from "../../src/vm/builtins/core.ts";
+import { pfEtos, pfFtos, pfStrzone } from "../../src/vm/builtins/strings.ts";
+import { pfFixme } from "../../src/vm/builtins/core.ts";
+import { pfTokenize } from "../../src/vm/builtins/tokenize.ts";
+import { pr_no_playerphysics } from "../../src/vm/progs_init.ts";
 import {
   edAlloc,
   edFindFunction,
   max_edicts,
+  prExtfields,
+} from "../../src/vm/edict.ts";
+import {
   prAllocClientEdicts,
   prAllocEdicts,
-  prExtfields,
   prExtfuncs,
   prLoadClientProgs,
   prLoadProgs,
-} from "../../src/vm/edict.ts";
+} from "../../src/vm/progs_init.ts";
 import { prExecuteProgram } from "../../src/vm/exec.ts";
 import { prHeapAlloc, prPtrGetInt, prPtrSetInt } from "../../src/vm/pointer.ts";
-import {
-  prEdictNum,
-  prEdicts,
-  prEdictTable,
-  prGetString,
-  prGlobalVector,
-  prProfile,
-  prUnzoneString,
-  prZoneString,
-} from "../../src/vm/progs.ts";
 import {
   clQcvm,
   prClearProgs,
   prGlobalStruct,
+  prGlobalVector,
+  progsDeps,
+  prProfile,
   prSwitchQCVM,
   qcvm,
   svQcvm,
-} from "../../src/vm/progs_state.ts";
+} from "../../src/vm/progs.ts";
+import { prEdictNum, prEdicts, prEdictTable } from "../../src/vm/edict_mem.ts";
+import {
+  prGetString,
+  prUnzoneString,
+  prZoneString,
+} from "../../src/vm/progs_strings.ts";
 import { serverState } from "../support/server_state.ts";
-import { svServer, svServerStatic } from "../../src/vm/progs.ts";
 import { parm, ProgsWriter } from "../support/synthetic_progs.ts";
-import { progsDeps } from "../../src/vm/progs.ts";
 
 const printed = [];
 common.conSetPrintFunctions(
@@ -478,6 +477,9 @@ function badProgs() {
   fewGlobals.numglobals = 91;
   // nor the EntVars fields of an edict
   const fewFields = new ProgsWriter();
+  // an opcode the VM has no meaning for, in a version 7 progs
+  const badOpcode = new ProgsWriter();
+  badOpcode.function("f", {}, () => [[OP_POP], [OP_DONE]]);
 
   return [
     ["version", set(0, 8), "ABI set not supported"],
@@ -489,6 +491,11 @@ function badProgs() {
     ["string offset", set(40, 1 << 30), "truncated or malformed"],
     ["entity fields", set(56, 1 << 24), "truncated or malformed"],
     ["field def", saveglobal.build({ crc: CRC }), "DEF_SAVEGLOBAL"],
+    [
+      "opcode",
+      badOpcode.build({ crc: CRC, bits: 32 }),
+      "csprogs.dat: statement 1: opcode " + OP_POP + " is not supported\n",
+    ],
     [
       "few globals",
       fewGlobals.build({ crc: CRC }),
@@ -533,6 +540,52 @@ Deno.test("a bad second progs is not fatal", () => {
   });
 });
 
+Deno.test("a bad def or function names the file being loaded", () => {
+  withTwoVMs(({ errors }) => {
+    const field = new ProgsWriter();
+    field.field("f", ev_float, ENTITYFIELDS);
+    const fn = new ProgsWriter();
+    fn.function("f", { locals: 1 }, () => [[OP_DONE]]);
+    const cases = [
+      ["field def", field, "field def 1 (128) is outside the 128 fields"],
+      ["function", fn, "function 1 has -4 locals at "],
+    ];
+    for (const [name, p, message] of cases) {
+      const data = p.build({ crc: CRC, entityfields: ENTITYFIELDS });
+      if (p === fn) {
+        // function 1's locals, in the record at the header's ofsFunctions
+        const view = new DataView(data);
+        view.setInt32(
+          view.getInt32(8 + 3 * 8, true) + 28 + MAX_PARMS + 8,
+          -4,
+          true,
+        );
+      }
+
+      printed.length = 0;
+      inClientVM(() => {
+        assertEqual(prLoadClientProgs(data, "csprogs.dat"), false, name);
+      });
+      const text = printed.join("");
+      assertEqual(text.includes("csprogs.dat: " + message), true, text);
+      assertEqual(
+        text.includes("progs.dat"),
+        text.includes("csprogs.dat"),
+        text,
+      );
+      assertEqual(/(^|[^s])progs\.dat/.test(text), false, `${name}: ${text}`);
+
+      errors.length = 0;
+      assertThrows(() => prLoadProgs(data), /progs\.dat/, name);
+      assertEqual(
+        errors.join().startsWith("progs.dat " + message),
+        true,
+        errors.join(),
+      );
+    }
+  });
+});
+
 Deno.test("a bad server progs is a Host_Error and leaves the last one loaded", () => {
   withTwoVMs(({ errors }) => {
     const fields = { ...svQcvm };
@@ -551,6 +604,8 @@ Deno.test("a bad server progs is a Host_Error and leaves the last one loaded", (
         "string offset": malformed,
         "entity fields": malformed,
         "field def": "PR_LoadProgs: pr_fielddefs[i].type & DEF_SAVEGLOBAL",
+        opcode: "progs.dat statement 1: opcode " + OP_POP +
+          " is not supported",
         "few globals":
           "progs.dat has 91 globals, fewer than the 92 system globals",
         "few fields":
@@ -640,10 +695,6 @@ Deno.test("state read before it is set throws an error that names it", () => {
     assertThrows(() => prGlobalStruct(), /no progs loaded/);
     serverState.sv = { edicts: null };
     assertThrows(() => prEdicts(), /no map loaded/);
-    serverState.sv = null;
-    serverState.svs = null;
-    assertThrows(() => svServer(), /SV_Server: /);
-    assertThrows(() => svServerStatic(), /SV_ServerStatic: /);
   } finally {
     qcvm.prGlobalStruct = saved.globals;
     serverState.sv = saved.sv;
@@ -766,4 +817,49 @@ Deno.test("a csprogs.dat load takes max_edicts rows", () => {
   } finally {
     max_edicts.value = saved;
   }
+});
+
+Deno.test("the server's next progs saves the last one's files and frees its builtins' state, but keeps hash table 0", () => {
+  withTwoVMs(({ server }) => {
+    localStorage.clear();
+    const state = svQcvm.builtinState;
+    const table0 = {
+      defaultType: 1,
+      entries: [{ key: "ab", type: 1, text: "cde", words: null, index: 0 }],
+      byKey: new Map(),
+    };
+    state.strbuf.chars = 12345;
+    state.strbuf.table0 = table0;
+    state.strbuf.buffers.push([]);
+    state.strbuf.tables.push(table0);
+    state.json.nodes.set(1, {});
+    state.searches.push({ flags: 0, entries: [] });
+    state.files.handles.push({
+      key: "qcvm-reload-test",
+      folder: null,
+      keepEnd: false,
+      data: "kept",
+      offset: 4,
+      refused: false,
+    });
+
+    prLoadProgs(server.data);
+
+    assertEqual(localStorage.getItem("qcvm-reload-test"), "kept", "saved");
+    assertEqual(svQcvm.builtinState.files.handles.length, 0, "files");
+    assertEqual(svQcvm.builtinState.searches.length, 0, "searches");
+    assertEqual(svQcvm.builtinState.strbuf.buffers.length, 0, "buffers");
+    assertEqual(svQcvm.builtinState.strbuf.tables.length, 0, "tables");
+    assertEqual(svQcvm.builtinState.json.nodes.size, 0, "JSON");
+    assertEqual(svQcvm.builtinState.strbuf.table0 === table0, true, "table 0");
+    assertEqual(
+      svQcvm.builtinState.strbuf.chars,
+      2 + 3 + 16,
+      "table 0 still counts against the cap, and the buffers' count is gone",
+    );
+
+    prClearProgs(svQcvm);
+    assertEqual(svQcvm.builtinState.strbuf.table0, null, "gone at unload");
+    localStorage.clear();
+  });
 });

@@ -1,8 +1,10 @@
 /**
  * Shared command state (`cmdState`), command/alias tables, and core command
- * types defined by `cmd.c` / `cmd.h`, collected onto one object. Imports only
- * types so `cmd.ts`, `cmd_args.ts`, `cvar.ts`, `console.ts`, and game modules
- * can import it without altering module load order or creating import cycles.
+ * types defined by `cmd.c` / `cmd.h`, collected onto one object with the
+ * command line, the command buffer and the execution context. Imports only
+ * types and the leaf modules `cbuf.ts` and `cmd_args.ts`, so `cmd.ts`, `cvar.ts`,
+ * `console.ts`, and game modules can import it without altering module load
+ * order or creating import cycles.
  *
  * Origin: WinQuake/cmd.c; WinQuake/cmd.h; Quakespasm-Spiked Quake/cmd.h
  *
@@ -11,6 +13,8 @@
 
 import type { TrustFlags } from "../platform/trust.ts";
 import type { Client } from "../server/state.ts";
+import { CommandBuffer } from "./cbuf.ts";
+import { CommandLine } from "./cmd_args.ts";
 
 /**
  * Command came in over a net connection as a `clc_stringcmd` (WinQuake `cmd.h`).
@@ -39,7 +43,7 @@ export type CmdSource = typeof srcClient | typeof srcCommand;
  */
 export type XCommand = (ctx: CmdExecutionContext) => void;
 
-/** Signature of `cmdAddCommand`, passed into `cvarInit` to avoid an import cycle. */
+/** Signature of `cmdAddCommand`, passed to `cvarRegisterCommands`. */
 export type CmdAddCommand = (
   cmdName: string,
   fn: XCommand | null,
@@ -101,6 +105,81 @@ export interface CmdExecutionContext {
   readonly csqcUntrusted: boolean;
 }
 
+/** Rewrites script text loaded by `exec`; `text` is the file's contents, or null when missing. */
+export type CmdExecFilter = (
+  name: string,
+  text: string | null,
+) => string | null;
+
+/** Mutable internal mirror of `CmdExecutionContext` reused as scratch state. */
+export interface MutableCmdExecutionContext {
+  source: CmdSource;
+  client: Client | null;
+  textSource: string;
+  fromServer: boolean;
+  csqcUntrusted: boolean;
+}
+
+/**
+ * Web-only: pairs an exact-keyed Map on `CmdState` with a lowercased lookup
+ * Map for O(1) case-insensitive matching. A later registration whose lowercased
+ * name matches replaces the earlier, and deleting it restores the newest
+ * remaining twin, matching WinQuake's prepended linked-list search.
+ */
+export class CaseInsensitiveIndex<T extends { readonly name: string }> {
+  readonly #primary: Map<string, T>;
+  readonly #byLower = new Map<string, T>();
+
+  constructor(primary: Map<string, T>) {
+    this.#primary = primary;
+    for (const entry of primary.values()) {
+      this.#byLower.set(entry.name.toLowerCase(), entry);
+    }
+  }
+
+  has(name: string): boolean {
+    return this.#primary.has(name);
+  }
+
+  get(name: string): T | undefined {
+    return this.#primary.get(name);
+  }
+
+  getByLower(lower: string): T | undefined {
+    return this.#byLower.get(lower);
+  }
+
+  hasIgnoreCase(name: string): boolean {
+    return this.#byLower.has(name.toLowerCase());
+  }
+
+  set(entry: T): void {
+    this.#primary.set(entry.name, entry);
+    this.#byLower.set(entry.name.toLowerCase(), entry);
+  }
+
+  delete(name: string): boolean {
+    if (this.#primary.delete(name) === false) return false;
+    const lower = name.toLowerCase();
+    let found: T | null = null;
+    for (const entry of this.#primary.values()) {
+      if (entry.name.toLowerCase() === lower) found = entry;
+    }
+    if (found !== null) this.#byLower.set(lower, found);
+    else this.#byLower.delete(lower);
+    return true;
+  }
+
+  clear(): void {
+    this.#primary.clear();
+    this.#byLower.clear();
+  }
+
+  values(): IterableIterator<T> {
+    return this.#primary.values();
+  }
+}
+
 /** Shared command and alias tables plus web-only execution state (WinQuake `cmd.h` / `cmd.c`). */
 export interface CmdState {
   /**
@@ -113,16 +192,62 @@ export interface CmdState {
    * @see WinQuake/cmd.c cmd_functions
    */
   cmdFunctions: Map<string, CmdFunction>;
+  /** Case-insensitive lookup over `cmdFunctions` (the table's writer). */
+  readonly cmdIndex: CaseInsensitiveIndex<CmdFunction>;
+  /** Case-insensitive lookup over `cmdAlias` (the table's writer). */
+  readonly aliasIndex: CaseInsensitiveIndex<CmdAlias>;
+  /** Active tokenized command line (`cmdArgc`, `cmdArgv`, `cmdArgs`). */
+  readonly line: CommandLine;
+  /** Queued command buffer (`Cbuf_*`). */
+  readonly cbuf: CommandBuffer;
   /**
-   * Web-only: true while a command from `cbufAddServerText` runs
-   * (`cmd_system.ts`); `cmdFromServer` reads it.
+   * Scratch context for the buffered line being run (Golden Rule #4:
+   * pre-allocated; nested calls save and restore primitive fields on the JS
+   * call stack).
    */
-  cmdServerText: boolean;
+  readonly bufCtx: MutableCmdExecutionContext;
+  /** The context of the command running now, handed to its handler. */
+  readonly execCtx: MutableCmdExecutionContext;
+  // Runaway alias and exec loops (CMD_MAX_ALIAS_EXPANSIONS): counted per
+  // outermost cbufExecute, so a command that runs the buffer itself
+  // (svLoadLastSave) doesn't reset the count
+  /** Nesting depth of `cbufExecute`. */
+  executeDepth: number;
+  /** Alias expansions in the outermost `cbufExecute`. */
+  aliasExpansions: number;
+  /** `exec` calls in the outermost `cbufExecute`. */
+  execs: number;
   /**
-   * Web-only: origin of the running command's text (the `exec` file name or `"console"`).
-   * `cmdTextSource` reads it.
+   * Web-only: names of `CLIENT_OK` commands in registration order, so
+   * `svClientCommandAllowed` doesn't walk every command for each stringcmd.
    */
-  cmdTextSource: string;
+  readonly clientNames: string[];
+  /** The game's fallback default.cfg (`GameManifest.defaultCfg`), from `cmdInit`. */
+  gameDefaultCfg: string | null;
+  /** Rewrites script text `exec` loads, or null. */
+  execFilter: CmdExecFilter | null;
+  /** The client program's CSQC_ConsoleCommand, or null. */
+  qcConsoleHook: ((text: string) => boolean) | null;
+  /**
+   * Web-only: lowercased names whose blocked server line has printed its
+   * notice, so each prints once (cleared on disconnect).
+   */
+  readonly blockedServerNames: Set<string>;
+  /**
+   * Web-only: lowercased names whose blocked demo line has printed its notice;
+   * a looping demo's stay until the page reloads.
+   */
+  readonly blockedDemoNames: Set<string>;
+}
+
+function createContext(): MutableCmdExecutionContext {
+  return {
+    source: srcCommand,
+    client: null,
+    textSource: "console",
+    fromServer: false,
+    csqcUntrusted: false,
+  };
 }
 
 /**
@@ -134,13 +259,28 @@ export function cmdIsReservedName(name: string): boolean {
   return name.charCodeAt(0) === 95 && name.charCodeAt(1) === 95; // '_'
 }
 
-/** Creates a fresh, empty `CmdState` instance for isolated console systems. */
+/** Creates a fresh, empty `CmdState` instance (the shared one is created below). */
 export function createCmdState(): CmdState {
+  const cmdAlias = new Map<string, CmdAlias>();
+  const cmdFunctions = new Map<string, CmdFunction>();
   return {
-    cmdAlias: new Map(),
-    cmdFunctions: new Map(),
-    cmdServerText: false,
-    cmdTextSource: "console",
+    cmdAlias,
+    cmdFunctions,
+    cmdIndex: new CaseInsensitiveIndex(cmdFunctions),
+    aliasIndex: new CaseInsensitiveIndex(cmdAlias),
+    line: new CommandLine(),
+    cbuf: new CommandBuffer(),
+    bufCtx: createContext(),
+    execCtx: createContext(),
+    executeDepth: 0,
+    aliasExpansions: 0,
+    execs: 0,
+    clientNames: [],
+    gameDefaultCfg: null,
+    execFilter: null,
+    qcConsoleHook: null,
+    blockedServerNames: new Set(),
+    blockedDemoNames: new Set(),
   };
 }
 

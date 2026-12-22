@@ -6,10 +6,11 @@
 // @ts-nocheck: converted from JavaScript, not typed yet
 
 import { assertEqual } from "../../support/assert.ts";
+import { handPack } from "../../support/hand_pack.ts";
 
 // Bootstrap the renderer's existing circular module graph in its safe order.
 await import("../../../src/render/world_surfaces.ts");
-const types_mod = await import("../../../src/sim/model/types.ts");
+const types_mod = await import("../../../src/sim/model/types_alias.ts");
 const model_mod = await import("../../../src/sim/model/load.ts");
 const { TR_AsDedicated, TR_BindClient } = await import(
   "../../support/render_bind.ts"
@@ -87,10 +88,10 @@ function loadAlias(dedicated) {
   const load = () => {
     const bytes = buildMdl();
     const name = "progs/__ded_" + (serial++) + ".mdl";
-    comAddPack({
+    comAddPack(handPack({
       files: [{ name: name, filepos: 0, filelen: bytes.length }],
       data: bytes.buffer,
-    });
+    }));
     const mod = model_mod.modForName(name, true);
     return { mod, hdr: model_mod.modExtradata(mod) };
   };
@@ -151,10 +152,10 @@ Deno.test("a brush model keeps its hulls in both modes, and what only a renderer
   for (const dedicated of [true, false]) {
     const load = () => {
       const name = "maps/__ded_" + (serial++) + ".bsp";
-      comAddPack({
+      comAddPack(handPack({
         files: [{ name: name, filepos: 0, filelen: bytes.length }],
         data: bytes.buffer,
-      });
+      }));
       const mod = model_mod.modForName(name, true);
       results.push({ mod });
     };

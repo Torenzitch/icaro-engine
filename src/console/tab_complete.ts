@@ -10,14 +10,13 @@
  */
 
 import {
-  createKeyTables,
   KEY_COUNT,
   keyKeynumToString,
   keyLineString,
-  type KeyTables,
   MAXCMDLINE,
 } from "./keys/tables.ts";
 import { createKeyState, type KeyState } from "./keys/key_state.ts";
+import { MIN_MAP_SIZE } from "../fs/readers.ts";
 import { CommandLine } from "./cmd_args.ts";
 import {
   type CmdAlias,
@@ -55,12 +54,8 @@ interface TabCompleterSources {
   lineWidth: () => number;
   /** The `con_maxcols` value. */
   maxCols: () => number;
-  /** Key/edit-line state read and updated during tab completion. */
+  /** Key/edit-line state read and updated during tab completion, with the edit lines and the keybinding table `bind`/`unbind` completion inspects. */
   keyState: KeyState;
-  /** Console edit-line ring buffer (`keyLines`). */
-  keyLines: readonly Uint8Array[];
-  /** Keybinding table (`keybindings`, length 256) inspected by `bind`/`unbind` completion. */
-  keyBindings: readonly (string | null)[];
 }
 
 const EMPTY_LIST: readonly never[] = [];
@@ -91,7 +86,7 @@ function lowerBound(list: readonly Tab[], name: string): number {
 
 /**
  * QuakeSpasm/Ironwail console tab-completion state and cycling logic.
- * Instantiable for isolated testing; `ConsoleHost` owns the live instance.
+ * Instantiable for isolated testing; `console.ts` holds the live instance.
  */
 export class TabCompleter {
   /**
@@ -120,11 +115,6 @@ export class TabCompleter {
 
   /** Creates a tab completer using optional source overrides for isolated testing. */
   constructor(sources?: Partial<TabCompleterSources>) {
-    let defaultTables: KeyTables | null = null;
-    const getDefaultTables = (): KeyTables => {
-      if (defaultTables === null) defaultTables = createKeyTables();
-      return defaultTables;
-    };
     this.#sources = {
       findVar: sources?.findVar ?? (() => null),
       cvars: sources?.cvars ?? (() => EMPTY_LIST),
@@ -135,8 +125,6 @@ export class TabCompleter {
       lineWidth: sources?.lineWidth ?? (() => DEFAULT_LINE_WIDTH),
       maxCols: sources?.maxCols ?? (() => 0),
       keyState: sources?.keyState ?? createKeyState(),
-      keyLines: sources?.keyLines ?? getDefaultTables().keyLines,
-      keyBindings: sources?.keyBindings ?? getDefaultTables().keybindings,
     };
     this.#parseLine = new CommandLine();
   }
@@ -204,7 +192,7 @@ export class TabCompleter {
   parseCommand(): void {
     const keyState = this.#sources.keyState;
     const str = keyLineString(
-      this.#sources.keyLines[keyState.editLine],
+      keyState.keyLines[keyState.editLine],
       1,
     ).substring(
       0,
@@ -263,7 +251,7 @@ export class TabCompleter {
   // LibreQuake's item models are up to 42k and are listed
   #completeMaps(partialLower: string): boolean {
     if (this.tabArgc < 3) {
-      this.#completeFileList(partialLower, "maps", "bsp", 32 * 1024);
+      this.#completeFileList(partialLower, "maps", "bsp", MIN_MAP_SIZE);
     }
     return true;
   }
@@ -281,7 +269,7 @@ export class TabCompleter {
       return false;
     }
 
-    const bindings = this.#sources.keyBindings;
+    const bindings = this.#sources.keyState.keybindings;
     for (let i = 0; i < KEY_COUNT; i++) {
       const name = keyKeynumToString(i);
       if (name !== "<UNKNOWN KEYNUM>") {
@@ -303,7 +291,7 @@ export class TabCompleter {
       return true;
     }
 
-    const bindings = this.#sources.keyBindings;
+    const bindings = this.#sources.keyState.keybindings;
     for (let i = 0; i < KEY_COUNT; i++) {
       const binding = bindings[i];
       if (binding !== null && binding.length > 0) {
@@ -352,12 +340,7 @@ export class TabCompleter {
       const name = this.#parseLine.argv(0);
       const cvar = this.#sources.findVar(name);
       if (cvar !== null) {
-        // cvars can only have one argument
-        if (this.tabArgc === 2 && typeof cvar.completion === "function") {
-          cvar.completion(cvar, partial, (entry, p, type) => {
-            this.add(entry, p, type);
-          });
-        }
+        // cvars can only have one argument; Icaro completes no cvar values
         return;
       }
 
@@ -426,7 +409,7 @@ export class TabCompleter {
    */
   complete(): void {
     const keyState = this.#sources.keyState;
-    const line = this.#sources.keyLines[keyState.editLine];
+    const line = keyState.keyLines[keyState.editLine];
 
     // if editline is empty, return
     if (line[1] === 0) {

@@ -19,6 +19,11 @@ import {
   comModDirs,
   comSetLooseFileBasePaths,
 } from "../../src/fs/game_files.ts";
+import { comGameSettings } from "../../src/fs/game_settings.ts";
+import {
+  GAME_SETTINGS_FILE,
+  type GameSettings,
+} from "../../src/platform/game_settings.ts";
 import { saveSetGameDir } from "../../src/platform/save_names.ts";
 import {
   comGameDirArgs,
@@ -52,10 +57,10 @@ import {
   cvarRegisterVariable,
   cvarSetValue,
 } from "../../src/console/cvar.ts";
-import { gameContent } from "../../src/games/registry.ts";
-import { serverGame } from "../../src/games/server_games.ts";
+import type { GameChoice } from "../../src/game-api/game_module.ts";
+import { serverContentGame } from "../../src/games/server_games.ts";
 import { memoryInit } from "../../src/console/flush_command.ts";
-import { prInit } from "../../src/vm/edict.ts";
+import { prInit } from "../../src/vm/progs_init.ts";
 import { svInit } from "../../src/server/server_init.ts";
 import { svSpawnServer } from "../../src/server/spawn.ts";
 import { serverFrame } from "../../src/server/server_frame.ts";
@@ -72,6 +77,7 @@ import {
   WS_CheckNewConnections,
   WS_Close,
   WS_Init as WS_Server_Init,
+  WS_IsDead,
   WS_Listen,
   WS_QGetMessage,
   WS_QSendMessage,
@@ -115,8 +121,10 @@ export interface GameServerConfig {
   certFile: string;
   keyFile: string;
   maxClients: number;
+  maxClientsGiven: boolean;
   maxPerIp: number;
   maps: string[];
+  mapGiven: boolean;
   gameFlags: GameFlag[];
   gameDir: string | null;
   conDebug: boolean;
@@ -134,8 +142,10 @@ export function createConfig(): GameServerConfig {
     certFile: "cert.pem",
     keyFile: "key.pem",
     maxClients: 4,
+    maxClientsGiven: false, // -maxclients or -dedicated <n>
     maxPerIp: 8, // -maxperip <n>: connections open from one address
     maps: [GD_MAPS.hub], // -map <name>[,<name>...]: several are played in turn
+    mapGiven: false, // without -map, the game's icaro.json names the map
     gameFlags: [], // -rogue, -hipnotic, -quoth: load <basedir>/<name> too
     gameDir: null, // -game <dir>: load <basedir>/<dir> too (mg1, a mod...)
     conDebug: false, // -condebug: log the console to <gamedir>/qconsole.log
@@ -171,6 +181,7 @@ export function parseArgs(
       }
     } else if (arg === "-maxclients" && args[i + 1]) {
       config.maxClients = clampMaxClients(args[++i]);
+      config.maxClientsGiven = true;
     } else if (arg === "-dedicated") {
       // The server is always dedicated; the flag only sets the player count,
       // as host.c Host_Init: atoi of the next token, 8 when there is none or
@@ -181,8 +192,11 @@ export function parseArgs(
       config.maxClients = n >= 1 ?
         Math.min(MAX_PLAYERS_LIMIT, n) :
         Math.min(MAX_PLAYERS_LIMIT, 8);
+      // bare -dedicated only says to serve: the game may set the count
+      config.maxClientsGiven ||= n >= 1;
     } else if (arg === "-map" && args[i + 1]) {
       config.maps = args[++i].split(",").map((name) => name.trim());
+      config.mapGiven = true;
     } else if (arg === "-pak" && args[i + 1]) {
       config.pakPath = args[++i];
     } else if (arg === "-cert" && args[i + 1]) {
@@ -326,9 +340,35 @@ export function Room_RegisterRuleCvars(): void {
   cvarSetValue("deathmatch", 1);
 }
 
-async function Host_Init_Server() {
+/** What the mounted game's icaro.json decides that no argument did. */
+export function Room_ApplyGameSettings(
+  config: GameServerConfig,
+  settings: GameSettings,
+): void {
+  if (config.mapGiven === false && settings.firstMap !== null) {
+    config.maps = [settings.firstMap];
+  }
+  const { players } = settings;
+  if (config.maxClientsGiven === false) {
+    // default is at most max already (gameSettingsParse); max caps the
+    // server's own count too
+    config.maxClients = players.default ?? config.maxClients;
+    if (players.max !== null && config.maxClients > players.max) {
+      config.maxClients = players.max;
+    }
+  }
+  // several maps are a deathmatch rotation (configError)
+  if (
+    settings.rooms.type === "coop" && config.gameOptions.coop === undefined &&
+    config.maps.length === 1
+  ) {
+    config.gameOptions.coop = 1;
+  }
+}
+
+async function Host_Init_Server(choice: GameChoice) {
   // Only the game arguments go to comInitArgv (see gameArgv)
-  comSetContent(gameContent);
+  comSetContent(choice.content);
   comInitArgv(gameArgv(CONFIG));
   // The paks come first: they may name the game (icaro-module.txt)
   // pak0.pak plus any pak1.pak, pak2.pak... next to it
@@ -363,8 +403,11 @@ async function Host_Init_Server() {
 
   saveSetGameDir(comModDirs()[0]?.name ?? null); // as hostInit does
 
+  await comEnsureFile(GAME_SETTINGS_FILE); // a loose one, as the maps below
+  Room_ApplyGameSettings(CONFIG, comGameSettings());
+
   // The game the paks name, with no client (server_games.ts)
-  const chosen = serverGame(null);
+  const chosen = choice.choose();
   sysPrintf("Game module: %s\n", chosen.manifest.name);
   const game = chosen.server;
   if (game === null) throw new Error(chosen.manifest.name + " has no server");
@@ -421,6 +464,7 @@ async function Host_Init_Server() {
     canSendMessage: WS_CanSendMessage,
     canSendUnreliableMessage: WS_CanSendUnreliableMessage,
     close: WS_Close,
+    isDead: WS_IsDead,
   };
   netDrivers[1].initialized = netDrivers[1].init(1);
   // The driver takes its sockets from the shared pool
@@ -648,9 +692,10 @@ async function runServerLoop() {
 }
 
 /**
- * Entry point
+ * Runs the server until the process ends, with the settings on the command
+ * line. choice: the game to run and its content.
  */
-async function main() {
+export async function roomServerMain(choice: GameChoice) {
   // Reduce log write volume in production. Keep only allowlisted lines.
   (globalThis as { __ICARO_QUIET_LOGS?: boolean }).__ICARO_QUIET_LOGS = true;
 
@@ -668,7 +713,7 @@ async function main() {
   }
 
   try {
-    await Host_Init_Server();
+    await Host_Init_Server(choice);
     await runServerLoop();
   } catch (error) {
     console.error("Fatal error:", error);
@@ -677,5 +722,5 @@ async function main() {
 }
 
 if (import.meta.main) {
-  main();
+  roomServerMain(serverContentGame);
 }

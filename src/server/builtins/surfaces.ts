@@ -12,26 +12,22 @@ import {
   OFS_PARM2,
   OFS_RETURN,
 } from "../../vm/opcodes.ts";
+import { prGlobalEdict } from "../../vm/edict_mem.ts";
 import {
-  prGlobalEdict,
   prGlobalFloat,
   prGlobalVector,
   prSetGlobalFloat,
   prSetGlobalInt,
-  prSetTempString,
 } from "../../vm/progs.ts";
-import {
-  mod_brush,
-  type Model,
-  SURF_PLANEBACK,
-  surfaceVertex,
-} from "../../sim/model/types.ts";
-import { progsDeps } from "../../vm/progs.ts";
+import { prSetTempString } from "../../vm/progs_strings.ts";
+import { mod_brush, type Model, surfaceVertex } from "../../sim/model/types.ts";
+import { SURF_PLANEBACK } from "../../sim/model/types_brush.ts";
+import { svServer } from "../state.ts";
 
 // the entity's model, when it is a brush model
 function prBrushModel(): Model | null {
   const modelindex = Math.trunc(prGlobalEdict(OFS_PARM0).v.modelindex);
-  const model = progsDeps.sv?.models[modelindex] ?? null;
+  const model = svServer().models[modelindex] ?? null;
   return model !== null && model.type === mod_brush ? model : null;
 }
 

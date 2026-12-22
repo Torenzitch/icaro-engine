@@ -4,7 +4,11 @@
 
 import { assert, assertEqual, assertThrows } from "../support/assert.ts";
 import { FZ_BoundReads } from "../support/fuzz.ts";
-import { createParseState, parseState } from "../../src/util/tokenize_state.ts";
+import {
+  createParseState,
+  parseState,
+  scanComToken,
+} from "../../src/util/tokenize.ts";
 import {
   MSG_ANGLE_16,
   MSG_ANGLE_8,
@@ -15,9 +19,8 @@ import {
   MSG_COORD_INT32_16,
   MSG_COORD_INT32_8,
   msgState,
-} from "../../src/net/msg_state.ts";
+} from "../../src/net/msg_read.ts";
 import { comArgsState } from "../../src/console/args_state.ts";
-import { scanComToken } from "../../src/util/tokenize.ts";
 import {
   comFileBase,
   comSkipPath,
@@ -25,7 +28,7 @@ import {
 } from "../../src/fs/path.ts";
 import { comAdvanceLineWrapped, comWordWrap } from "../../src/ui/wordwrap.ts";
 import { SizeBuf } from "../../src/net/sizebuf.ts";
-import { CommandArgs } from "../../src/console/args_host.ts";
+import { resetComArgs } from "../support/console.ts";
 import {
   crcBlock,
   crcInit,
@@ -40,7 +43,7 @@ const tokenize = await import("../../src/util/tokenize.ts");
 const sizebuf = await import("../../src/net/sizebuf.ts");
 const msgIo = await import("../../src/net/msg_write.ts");
 const msgModule = await import("../../src/net/msg_read.ts");
-const { defaultComArgs } = await import("../../src/console/args.ts");
+const args = await import("../../src/console/args.ts");
 await import("../../src/fs/game_files.ts");
 const cmd = await import("../../src/console/cmd.ts");
 const zone = await import("../../src/console/flush_command.ts");
@@ -742,15 +745,9 @@ Deno.test("MSG_ReadString handles 512-byte chunk boundaries and high-bit bytes a
   }
 });
 
-Deno.test("SizeBuf instances operate independently with isolated onHostError without mutating szHooks", () => {
-  const customErrors = [];
-  const bufA = new SizeBuf({
-    size: 256,
-    onHostError(msg) {
-      customErrors.push(msg);
-      throw new Error("isolated: " + msg);
-    },
-  });
+Deno.test("SizeBuf instances operate independently; overflow uses the comSetHostError hook", () => {
+  const customErrors: string[] = [];
+  const bufA = new SizeBuf({ size: 256 });
   const bufB = new SizeBuf({ size: 256, allowoverflow: true });
 
   // common re-exports SizeBuf, with identical zero-arg defaults
@@ -762,43 +759,39 @@ Deno.test("SizeBuf instances operate independently with isolated onHostError wit
   assertEqual(legacy.cursize, 0, "default cursize");
   assertEqual(legacy.data.byteLength, 0, "default data length");
 
-  bufA.write(new Uint8Array([1, 2, 3]));
-  bufA.write([4, 5], 2);
-  bufA.write("AB");
-  bufA.print("ok");
+  sizebuf.szWrite(bufA, new Uint8Array([1, 2, 3]), 3);
+  sizebuf.szWrite(bufA, [4, 5], 2);
+  sizebuf.szWrite(bufA, "AB", 2);
+  sizebuf.szPrint(bufA, "ok");
   assertEqual(bufA.cursize, 10, "bufA cursize");
 
-  bufB.print("hello");
-  bufB.clear();
-  bufB.write("XY");
+  sizebuf.szPrint(bufB, "hello");
+  sizebuf.szClear(bufB);
+  sizebuf.szWrite(bufB, "XY", 2);
   assertEqual(bufB.cursize, 2, "bufB cursize independent");
   assertEqual(bufA.cursize, 10, "bufA cursize untouched by bufB");
 
-  // Overflowing bufA invokes its isolated onHostError without calling global hostError
+  // Overflowing bufA (no allowoverflow) goes through the installed hook
   bufA.cursize = 255;
-  client.cl.intermission = 1;
-  assertThrows(
-    () => bufA.getSpace(2),
-    /^isolated: SZ_GetSpace: overflow/,
-    "bufA.getSpace uses custom onHostError",
-  );
-  assertThrows(
-    () => sizebuf.szGetSpace(bufA, 2),
-    /^isolated: SZ_GetSpace: overflow/,
-    "SZ_GetSpace(bufA) also uses custom onHostError",
-  );
-  assertEqual(customErrors.length, 2, "custom handler invoked twice");
-  assertEqual(
-    client.cl.intermission,
-    1,
-    "global Host_Error was not triggered",
-  );
-  client.cl.intermission = 0;
+  sizebuf.comSetHostError((msg) => {
+    customErrors.push(msg);
+    throw new Error("hook: " + msg);
+  });
+  try {
+    assertThrows(
+      () => sizebuf.szGetSpace(bufA, 2),
+      /^hook: SZ_GetSpace: overflow/,
+      "szGetSpace(bufA) uses the host error hook",
+    );
+  } finally {
+    sizebuf.comSetHostError(null);
+  }
+  assertEqual(customErrors.length, 1, "hook invoked once");
 
   // Overflowing bufB clears and marks overflowed without affecting bufA
   bufB.cursize = 255;
   assertEqual(
-    output(() => bufB.getSpace(2)),
+    output(() => sizebuf.szGetSpace(bufB, 2)),
     "SZ_GetSpace: overflow\n",
     "bufB overflow message",
   );
@@ -806,7 +799,7 @@ Deno.test("SizeBuf instances operate independently with isolated onHostError wit
   assertEqual(bufA.overflowed, false, "bufA overflowed untouched");
 });
 
-Deno.test("FZ_BoundReads property traps on msg_state observe MSG_Read*", () => {
+Deno.test("FZ_BoundReads property traps on msgState observe MSG_Read*", () => {
   const savedNet = msgState.netMessage;
   const guard = FZ_BoundReads(msgState, 4);
   try {
@@ -840,19 +833,7 @@ Deno.test("FZ_BoundReads property traps on msg_state observe MSG_Read*", () => {
   }
 });
 
-Deno.test("CommandArgs instances parse independent argv arrays without touching global com_args_state", () => {
-  const savedArgc = comArgsState.comArgc;
-  const savedArgv = comArgsState.comArgv;
-  const savedCmdline = comArgsState.comCmdLine;
-  const savedMissionPack = comArgsState.missionPack;
-  const savedContent = comArgsState.content;
-
-  assertEqual(
-    defaultComArgs.state === comArgsState,
-    true,
-    "defaultComArgs binds exact com_args_state identity",
-  );
-
+Deno.test("comInitArgv parses argv into comArgsState; a fresh state is a complete reset", () => {
   const recordedDirs = [];
   const fakeContent = {
     missionPacks: [{ dir: "pack1", label: "Pack 1" }],
@@ -862,70 +843,56 @@ Deno.test("CommandArgs instances parse independent argv arrays without touching 
     },
   };
 
-  const args1 = new CommandArgs();
-  args1.setContent(fakeContent);
-  args1.initArgv([
-    "quake",
-    "-pack1",
-    "-map",
-    "e1m1",
-    "-dedicated",
-    "4",
-    "-game",
-    "modA",
-  ]);
+  try {
+    resetComArgs();
+    args.comSetContent(fakeContent);
+    args.comInitArgv([
+      "quake",
+      "-pack1",
+      "-map",
+      "e1m1",
+      "-dedicated",
+      "4",
+      "-game",
+      "modA",
+    ]);
 
-  const args2 = new CommandArgs();
-  args2.initArgv(["quake", "-game", "modB", "-flag", "-trailing"]);
+    assertEqual(args.comCheckParm("-pack1"), 1, "has -pack1");
+    assertEqual(args.comCheckParm("-flag"), 0, "lacks -flag");
+    assertEqual(args.comCheckParm("-map"), 2, "checkParm -map");
+    assertEqual(comArgsState.comArgc, 8, "comArgc");
+    assertEqual(
+      comArgsState.comCmdLine,
+      "quake -pack1 -map e1m1 -dedicated 4 -game modA ",
+      "comCmdLine",
+    );
+    assertEqual(
+      args.comGameDirArgs(comArgsState.comArgv).join(","),
+      "pack1,modA",
+      "gameDirArgs",
+    );
+    assertEqual(comArgsState.missionPack, true, "mission_pack");
+    assertEqual(
+      recordedDirs[0].join(","),
+      "pack1,moda",
+      "setGameDirs called",
+    );
 
-  assertEqual(args1.has("-pack1"), true, "args1 has -pack1");
-  assertEqual(args1.has("-flag"), false, "args1 lacks -flag");
-  assertEqual(args1.checkParm("-map"), 2, "args1 checkParm -map");
-  assertEqual(args1.value("-map"), "e1m1", "args1 value -map");
-  assertEqual(args1.value("-dedicated"), "4", "args1 value -dedicated");
-  assertEqual(args1.value("-missing"), null, "args1 missing value");
-  assertEqual(
-    args1.gameDirArgs().join(","),
-    "pack1,modA",
-    "args1 gameDirArgs",
-  );
-  assertEqual(args1.state.missionPack, true, "args1 mission_pack");
-  assertEqual(
-    recordedDirs[0].join(","),
-    "pack1,moda",
-    "args1 setGameDirs called",
-  );
-
-  assertEqual(args2.has("-flag"), true, "args2 has -flag");
-  assertEqual(args2.has("-pack1"), false, "args2 lacks -pack1");
-  assertEqual(args2.checkParm("-game"), 1, "args2 checkParm -game");
-  assertEqual(args2.value("-game"), "modB", "args2 value -game");
-  assertEqual(
-    args2.value("-trailing"),
-    null,
-    "args2 trailing flag has null value",
-  );
-  assertEqual(args2.gameDirArgs().join(","), "modB", "args2 gameDirArgs");
-  assertEqual(args2.state.missionPack, false, "args2 mission_pack");
-
-  // Ambient comArgsState untouched
-  assertEqual(comArgsState.comArgc, savedArgc, "global com_argc untouched");
-  assertEqual(comArgsState.comArgv, savedArgv, "global com_argv untouched");
-  assertEqual(
-    comArgsState.comCmdLine,
-    savedCmdline,
-    "global com_cmdline untouched",
-  );
-  assertEqual(
-    comArgsState.missionPack,
-    savedMissionPack,
-    "global mission_pack untouched",
-  );
-  assertEqual(
-    comArgsState.content,
-    savedContent,
-    "global content untouched",
-  );
+    resetComArgs();
+    assertEqual(comArgsState.content, null, "reset drops the content");
+    args.comInitArgv(["quake", "-game", "modB", "-flag", "-trailing"]);
+    assertEqual(args.comCheckParm("-pack1"), 0, "no stale -pack1");
+    assertEqual(args.comCheckParm("-flag"), 3, "checkParm -flag");
+    assertEqual(
+      args.comGameDirArgs(comArgsState.comArgv).join(","),
+      "modB",
+      "gameDirArgs",
+    );
+    assertEqual(comArgsState.missionPack, false, "mission_pack");
+    assertEqual(recordedDirs.length, 1, "no content, no setGameDirs");
+  } finally {
+    resetComArgs();
+  }
 });
 
 Deno.test("CRC_Block matches CRC_Init + CRC_ProcessByte + CRC_Value across full and sliced ranges", () => {
@@ -979,13 +946,17 @@ Deno.test("CRC_Block matches CRC_Init + CRC_ProcessByte + CRC_Value across full 
 });
 
 Deno.test("-game alone marks the game modified (common.c COM_InitFilesystem)", () => {
-  const plain = new CommandArgs();
-  plain.initArgv(["quake", "-rogue", "-dedicated", "-game"]);
-  assertEqual(plain.state.comModified, false, "no -game directory");
+  try {
+    resetComArgs();
+    args.comInitArgv(["quake", "-rogue", "-dedicated", "-game"]);
+    assertEqual(comArgsState.comModified, false, "no -game directory");
 
-  const mod = new CommandArgs();
-  mod.initArgv(["quake", "-game", "mymod"]);
-  assertEqual(mod.state.comModified, true, "-game");
+    resetComArgs();
+    args.comInitArgv(["quake", "-game", "mymod"]);
+    assertEqual(comArgsState.comModified, true, "-game");
+  } finally {
+    resetComArgs();
+  }
 });
 
 Deno.test("COM_StripExtension strips only a filename's extension (QuakeSpasm)", () => {

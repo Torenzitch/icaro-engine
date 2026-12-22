@@ -26,9 +26,11 @@ import {
   sv_cheats,
 } from "../../src/sim/rules_cvars.ts";
 import { cvarRegisterVariable } from "../../src/console/cvar.ts";
-import { prInit } from "../../src/vm/edict.ts";
+import { prInit } from "../../src/vm/progs_init.ts";
 import { prExecuteProgram } from "../../src/vm/exec.ts";
-import { prEdictNum, prEdictToProg, prGetString } from "../../src/vm/progs.ts";
+import { prEdictNum, prEdictToProg } from "../../src/vm/edict_mem.ts";
+import { prGetString } from "../../src/vm/progs_strings.ts";
+import { qcvm } from "../../src/vm/progs.ts";
 import {
   svClearDatagram,
   svSendClientMessages,
@@ -48,8 +50,7 @@ import {
 } from "../../src/sim/model/load.ts";
 import { GD_BENCH_MAPS } from "../../src/platform/deno/game_data.ts";
 import { hostTiming } from "../../src/sim/frame_clock.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
-import { msgState } from "../../src/net/msg_state.ts";
+import { msgState } from "../../src/net/msg_read.ts";
 import { arg, median, mulberry32 } from "./args.js";
 import { bench_mount } from "./mount.js";
 
@@ -210,7 +211,7 @@ function connectClients() {
       connecttime: 0,
     };
     client.cmd = { forwardmove: 0, sidemove: 0, upmove: 0 };
-    client.lastcmd = {
+    client.move.last = {
       angles: new Float32Array(3),
       forwardmove: 0,
       sidemove: 0,
@@ -234,7 +235,7 @@ function connectClients() {
 function driveClients(frame) {
   for (let i = 0; i < svs.maxclients; i++) {
     const client = svs.clients[i];
-    const lc = client.lastcmd;
+    const lc = client.move.last;
     lc.angles[1] = (frame * 3 + i * 40) % 360;
     lc.forwardmove = 200;
     lc.sidemove = ((frame >> 4) & 1) === 0 ? 100 : -100;
@@ -265,6 +266,15 @@ async function initClient() {
   msgState.netMessage = msg;
   // a particle or a centerprint in the stream calls up through these
   (await import("../../src/wire/client_calls.ts")).wireClientCalls();
+  // the Quake profile, as src/wire/client_setup.ts installs a game's
+  const { gameClientState } = await import("../../src/host/game_client.ts");
+  const { clParseSvcClientdataIcaro } = await import(
+    "../../src/client/net/parse/svc.ts"
+  );
+  gameClientState.svcs = [[
+    C.protocol.svc_clientdata,
+    clParseSvcClientdataIcaro,
+  ]];
   C.pred.clInitPrediction(); // cvars and the pmove box hull
 }
 
@@ -453,7 +463,7 @@ for (const spec of MAPS) {
       sendCount = 0;
       // frames run back to back here: no client's rate budget holds one back
       for (const c of svs.clients) {
-        c.cleartime = 0;
+        c.rate.cleartime = 0;
       }
       const t = performance.now();
       svSendClientMessages();

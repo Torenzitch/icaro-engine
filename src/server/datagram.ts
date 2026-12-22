@@ -34,6 +34,7 @@ import {
 } from "../net/protocol/protocol_defs.ts";
 import {
   Client,
+  DropHold,
   NUM_PING_TIMES,
   PRESPAWN_DONE,
   PRESPAWN_FLUSH,
@@ -59,17 +60,17 @@ import {
 } from "./messages.ts";
 import { vectorAdd } from "../sim/mathlib.ts";
 import { prExtfields } from "../vm/edict.ts";
-import { prNextEdict } from "../vm/progs.ts";
+import { prNextEdict } from "../vm/edict_mem.ts";
 import {
   svCsqcActive,
   svCsqcCarryFlags,
   svCsqcSnapshot,
   svCsqcWriteEntities,
 } from "./csqc.ts";
-import { svPlayerTickOrigin } from "./player.ts";
+import { svPlayerTickOrigin } from "./client_move.ts";
 import { svAntilagRecordPlayer, svAntilagRecordTick } from "./antilag.ts";
 import { hostTiming } from "../sim/frame_clock.ts";
-import { svAddSkyRoomToPVS, svFatPVS } from "./pvs.ts";
+import { svAddPortalsToPVS, svAddSkyRoomToPVS, svFatPVS } from "./pvs.ts";
 import {
   svBuildEntityCandidates,
   svEcValid,
@@ -79,7 +80,11 @@ import {
   svWriteEntitiesToClient,
   svWritePlayersToClient,
 } from "./entity_send.ts";
-import { svWriteClientdataToMessage } from "./client_data.ts";
+import { svSnapshotBaseAge } from "./entity_delta.ts";
+import {
+  svClientdataFields,
+  svWriteClientdataToMessage,
+} from "./client_data.ts";
 import { svWriteStats } from "./stats.ts";
 import { svSendCsprogs } from "./csprogs_send.ts";
 import { svCheckEntGravity, svCheckMovevars } from "./signon.ts";
@@ -184,7 +189,7 @@ export function svSendClientMessages() {
           msgWriteByte(client.message, svc_signonnum);
           msgWriteByte(client.message, 2);
           client.sendsignon = PRESPAWN_FLUSH;
-          client.signonOwed = true;
+          client.signon.owed = true;
         }
       }
     }
@@ -209,7 +214,7 @@ export function svSendClientMessages() {
         // low rate would stall the first snapshots behind it.
         const length = client.message.cursize;
         if (netSendMessage(client.netconnection, client.message) === -1) {
-          svDropClient(client, true, "", "silent"); // lost: hold the place
+          svDropClient(client, true, "", DropHold.Silent); // lost: hold the place
         } else if (client.spawned) {
           svRateCharge(client, length);
         }
@@ -364,7 +369,8 @@ const RATE_PACKET_OVERHEAD = 10;
  * another packet at `now`
  */
 export function svRateCanPacket(client: Client, now: number): boolean {
-  return client.cleartime < now + RATE_MAX_BACKUP / client.rate;
+  return client.rate.cleartime <
+    now + RATE_MAX_BACKUP / client.rate.bytesPerSec;
 }
 
 /**
@@ -380,11 +386,11 @@ export function svRateCharge(
   const sock = client.netconnection;
   if (sock === null || sock.driver === 0) return;
   if (sv.paused) {
-    client.cleartime = now;
+    client.rate.cleartime = now;
     return;
   }
-  const time = (length + RATE_PACKET_OVERHEAD) / client.rate;
-  client.cleartime = Math.max(client.cleartime, now) + time;
+  const time = (length + RATE_PACKET_OVERHEAD) / client.rate.bytesPerSec;
+  client.rate.cleartime = Math.max(client.rate.cleartime, now) + time;
 }
 
 /**
@@ -403,7 +409,7 @@ function svChokeClient(client: Client): boolean {
   ) {
     return false;
   }
-  client.chokecount++;
+  client.rate.chokecount++;
   return true;
 }
 
@@ -430,27 +436,43 @@ function svSendClientDatagram(client: Client): boolean {
   msgWriteByte(_scdMsg, svc_time);
   msgWriteFloat(_scdMsg, sv.time);
 
-  // Write server sequence number for delta compression
+  // Write server sequence number for delta compression, and (revision 21)
+  // the age of the snapshot the players, the client data and the packet
+  // entities are deltas from (svSnapshotBaseAge, which each writer asks)
+  const age = svSnapshotBaseAge(client);
   msgWriteByte(_scdMsg, svc_serversequence);
   msgWriteLong(_scdMsg, client.outgoingSequence);
+  msgWriteByte(_scdMsg, age);
 
   // before svc_clientdata, whose reader takes the acknowledgement
-  if (client.moveSequence >= 0) {
+  if (client.move.sequence >= 0) {
     msgWriteByte(_scdMsg, svc_moveack);
-    msgWriteShort(_scdMsg, client.moveSequence);
+    msgWriteShort(_scdMsg, client.move.sequence);
   }
 
   // Not in a loopback stream: nothing there counts it
-  if (client.chokecount > 0) {
+  if (client.rate.chokecount > 0) {
     msgWriteByte(_scdMsg, svc_chokecount);
-    msgWriteByte(_scdMsg, Math.min(client.chokecount, 255));
-    client.chokecount = 0;
+    msgWriteByte(_scdMsg, Math.min(client.rate.chokecount, 255));
+    client.rate.chokecount = 0;
   }
 
+  // this frame's record of the client data, and the base's
+  const frame = client.frames[client.outgoingSequence & PE_UPDATE_MASK];
+  const fields = svClientdataFields();
+  if (frame.clientdata.length !== fields) {
+    frame.clientdata = new Int32Array(fields); // once, or a new game profile
+  }
+  const from = age !== 0 ?
+    client.frames[(client.outgoingSequence - age) & PE_UPDATE_MASK]
+      .clientdata :
+    null;
   svWriteClientdataToMessage(
     client.edict!,
     _scdMsg,
     !_idealPitchSet || !svEcValid,
+    from !== null && from.length === fields ? from : null,
+    frame.clientdata,
   );
   _idealPitchSet = true;
 
@@ -475,6 +497,7 @@ function svSendClientDatagram(client: Client): boolean {
   vectorAdd(client.edict!.v.origin, client.edict!.v.view_ofs, _scdOrg);
   const pvs = svFatPVS(_scdOrg);
   svAddSkyRoomToPVS(_scdOrg);
+  svAddPortalsToPVS(pvs);
   svWritePlayersToClient(client, client.edict!, pvs, _scdMsg);
 
   // the program's own entities (SendEntity), before the packet entities
@@ -495,7 +518,7 @@ function svSendClientDatagram(client: Client): boolean {
   svCopyServerDatagram(_scdMsg);
 
   // Record frame senttime and increment sequence
-  client.frames[client.outgoingSequence & PE_UPDATE_MASK].senttime = sv.time;
+  frame.senttime = sv.time;
   client.outgoingSequence++;
 
   // send the datagram
@@ -505,7 +528,7 @@ function svSendClientDatagram(client: Client): boolean {
       "SV_SendClientDatagram: NET_SendUnreliableMessage returned -1, dropping client %s\n",
       client.name,
     );
-    svDropClient(client, true, "", "silent"); // lost: hold the place
+    svDropClient(client, true, "", DropHold.Silent); // lost: hold the place
     return false;
   }
   svRateCharge(client, _scdMsg.cursize);
@@ -525,7 +548,7 @@ function svSendNop(client: Client): void {
   msgWriteChar(_sendNopMsg, svc_nop);
 
   if (netSendUnreliableMessage(client.netconnection, _sendNopMsg) === -1) {
-    svDropClient(client, true, "", "silent"); // lost: hold the place
+    svDropClient(client, true, "", DropHold.Silent); // lost: hold the place
   }
   client.lastMessage = hostTiming.realtime;
 }

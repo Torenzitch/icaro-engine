@@ -4,7 +4,7 @@
  * String buffers (`DP_QC_STRINGBUFFERS`: `buf_create` and the `bufstr_*`
  * family) and FTE's hash tables (`FTE_QC_HASHTABLES`), for any VM. Both are
  * the active VM's: a handle names a slot in the table of the VM that made it,
- * and `prStrbufClear` frees them when the program unloads. The VM is
+ * and unloading the VM (prClearProgs) frees them, hash table 0 with them. The VM is
  * untrusted, so the counts and sizes are capped where the references' are
  * not.
  * @module
@@ -23,14 +23,17 @@ import {
 import {
   prGlobalFloat,
   prGlobalInt,
-  prGlobalString,
   prGlobalVector,
   prSetGlobalFloat,
   prSetGlobalInt,
+  type Qcvm,
+  qcvm,
+} from "./progs.ts";
+import {
+  prGlobalString,
   prSetTempString,
   STRINGTEMP_LENGTH,
-} from "./progs.ts";
-import { qcvm } from "./progs_state.ts";
+} from "./progs_strings.ts";
 
 /** Buffers a program may hold (QSS: `NUMSTRINGBUFS`) */
 export const MAX_STRBUFS = 64;
@@ -56,38 +59,35 @@ interface HashEntry {
   type: number;
   /** a string's text; unused for the other types */
   text: string;
-  /** the three floats of the other types */
-  vec: [number, number, number];
+  /**
+   * the three words of the other types, raw: a float view would quiet a
+   * signalling NaN, and so change an int
+   */
+  words: Int32Array | null;
+  /** its place in the table's `entries` */
+  index: number;
 }
 
-interface HashTable {
+export interface HashTable {
   defaultType: number;
   entries: HashEntry[];
   byKey: Map<string, HashEntry[]>;
 }
 
-interface StrbufState {
+/** A VM's string buffers and hash tables (Qcvm.builtinState.strbuf) */
+export interface StrbufState {
   buffers: (Array<string | null> | null)[];
   tables: (HashTable | null)[];
-  /** the game-persistent table, #0, made on first use */
+  /**
+   * the game-persistent table, #0, made on first use. It outlives the
+   * server's map change (prLoadProgs) and goes when the VM unloads.
+   */
   table0: HashTable | null;
   chars: number;
 }
 
-const states = new WeakMap<object, StrbufState>();
-
 function state(): StrbufState {
-  let s = states.get(qcvm);
-  if (s === undefined) {
-    s = { buffers: [], tables: [], table0: null, chars: 0 };
-    states.set(qcvm, s);
-  }
-  return s;
-}
-
-/** Frees a VM's buffers and hash tables (the program unloads) */
-export function prStrbufClear(vm: object = qcvm): void {
-  states.delete(vm);
+  return qcvm.builtinState.strbuf;
 }
 
 // buffers -- Quakespasm-Spiked pr_ext.c
@@ -408,11 +408,39 @@ function entryChars(e: HashEntry): number {
   return e.key.length + e.text.length + 16;
 }
 
-function removeEntry(table: HashTable, entry: HashEntry): void {
-  table.entries.splice(table.entries.indexOf(entry), 1);
+/** A VM's hash table 0, or null if the program never used it */
+export function prStrbufTable0(vm: Qcvm): HashTable | null {
+  return vm.builtinState.strbuf.table0;
+}
+
+/**
+ * Gives a VM that was just cleared (prClearProgs) the hash table 0 it had,
+ * with its text counted against the character cap again
+ */
+export function prStrbufRestoreTable0(vm: Qcvm, table: HashTable | null): void {
+  const s = vm.builtinState.strbuf;
+  s.table0 = table;
+  s.chars = 0;
+  if (table === null) return;
+  for (const e of table.entries) s.chars += entryChars(e);
+}
+
+// Takes the last entry into the freed place, so the cost is constant. FTEQW
+// lists keys in its bucket order, which a game cannot rely on either.
+function unlinkEntry(table: HashTable, entry: HashEntry): void {
+  const entries = table.entries;
+  const last = entries.pop()!;
+  if (last !== entry) {
+    entries[entry.index] = last;
+    last.index = entry.index;
+  }
   const list = table.byKey.get(entry.key)!;
   list.splice(list.indexOf(entry), 1);
   if (list.length === 0) table.byKey.delete(entry.key);
+}
+
+function removeEntry(table: HashTable, entry: HashEntry): void {
+  unlinkEntry(table, entry);
   charge(-entryChars(entry));
 }
 
@@ -427,7 +455,10 @@ export function pfHashCreatetab(): void {
   let i = tables.findIndex((t) => t === null || t === undefined);
   if (i < 0) {
     if (tables.length >= MAX_HASHTABLES) {
-      prSetGlobalFloat(OFS_RETURN, 0);
+      // Deviation: FTEQW grows without a bound and returns 0 only when out of
+      // memory, which is its persistent table's handle. -1 is no table, and
+      // every builtin treats it as one that holds nothing.
+      prSetGlobalFloat(OFS_RETURN, -1);
       return;
     }
     i = tables.length;
@@ -465,24 +496,35 @@ export function pfHashAdd(): void {
   let type = flags & 0xff;
   if (type === 0) type = table.defaultType;
 
-  const entry: HashEntry = { key, type, text: "", vec: [0, 0, 0] };
+  const entry: HashEntry = {
+    key,
+    type,
+    text: "",
+    words: null,
+    index: 0,
+  };
   if (type === EV_STRING) {
     entry.text = prGlobalString(OFS_PARM2);
   } else {
-    const v = prGlobalVector(OFS_PARM2);
-    entry.vec = [v[0], v[1], v[2]];
+    entry.words = new Int32Array(3);
+    for (let i = 0; i < 3; i++) entry.words[i] = prGlobalInt(OFS_PARM2 + i);
   }
 
   const existing = table.byKey.get(key);
-  if (
-    existing !== undefined &&
-    ((flags & HASH_ADD) === 0 || (flags & HASH_REPLACE) !== 0)
-  ) {
-    removeEntry(table, existing[0]);
-  }
-  if (table.entries.length >= MAX_HASH_ENTRIES || !charge(entryChars(entry))) {
+  const old = existing !== undefined &&
+      ((flags & HASH_ADD) === 0 || (flags & HASH_REPLACE) !== 0) ?
+    existing[0] :
+    undefined;
+  // Deviation: the caps are checked with the old entry's room freed, before
+  // it is taken out, so a refused replace keeps the old value.
+  if (table.entries.length - (old === undefined ? 0 : 1) >= MAX_HASH_ENTRIES) {
     return;
   }
+  if (!charge(entryChars(entry) - (old === undefined ? 0 : entryChars(old)))) {
+    return;
+  }
+  if (old !== undefined) unlinkEntry(table, old);
+  entry.index = table.entries.length;
   table.entries.push(entry);
   const list = table.byKey.get(key);
   if (list === undefined) table.byKey.set(key, [entry]);
@@ -494,10 +536,8 @@ function returnEntry(e: HashEntry): void {
   if (e.type === EV_STRING) {
     prSetGlobalInt(OFS_RETURN, prSetTempString(e.text));
   } else {
-    const r = prGlobalVector(OFS_RETURN);
-    r[0] = e.vec[0];
-    r[1] = e.vec[1];
-    r[2] = e.vec[2];
+    const words = e.words!;
+    for (let i = 0; i < 3; i++) prSetGlobalInt(OFS_RETURN + i, words[i]);
   }
 }
 

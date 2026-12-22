@@ -4,8 +4,7 @@
 // replace.
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
-import type { Server } from "../../src/server/state.ts";
-import { prAllocEdicts } from "../../src/vm/edict.ts";
+import { prAllocEdicts } from "../../src/vm/progs_init.ts";
 import {
   edFindFlags,
   edFindFloat,
@@ -16,11 +15,14 @@ import {
   type Edict,
   prEdictNum,
   prEdicts,
-  prGetString,
+} from "../../src/vm/edict_mem.ts";
+import { prGetString, prSetStringsData } from "../../src/vm/progs_strings.ts";
+import {
+  prNewEdictTable,
   progsDeps,
-  prSetStringsData,
+  qcvm,
+  svQcvm,
 } from "../../src/vm/progs.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
 import { FZ_Rng } from "../support/fuzz.ts";
 
 // "mon" at 1 and 5, "monster" at 9, "ster" at 12 (its tail), "" at 0 and 4
@@ -43,14 +45,14 @@ function withEdicts(
   fn: () => void,
   numEdicts = edicts.length,
 ): void {
-  const { sv, hostError } = progsDeps;
+  const { hostError } = progsDeps;
+  const table = svQcvm.edictTable;
   const strings = qcvm.prStringsData;
-  progsDeps.sv = {
-    time: 0,
-    edicts,
+  svQcvm.edictTable = {
+    ...prNewEdictTable(edicts),
     numEdicts,
     maxEdicts: numEdicts + 1,
-  } as unknown as Server;
+  };
   progsDeps.hostError = (message: string) => {
     throw new Error(message);
   };
@@ -58,7 +60,7 @@ function withEdicts(
   try {
     fn();
   } finally {
-    progsDeps.sv = sv;
+    svQcvm.edictTable = table;
     progsDeps.hostError = hostError;
     prSetStringsData(strings);
   }
@@ -66,7 +68,7 @@ function withEdicts(
 
 /** The search as it was: every edict's record, and its own view */
 function reference(from: number, test: (ed: Edict) => boolean): number {
-  for (let e = from; e < progsDeps.sv!.numEdicts; e++) {
+  for (let e = from; e < svQcvm.edictTable.numEdicts; e++) {
     const ed = prEdictNum(e);
     if (!ed.free && test(ed)) return e;
   }
@@ -80,7 +82,7 @@ function compare(name: string): number {
     assertEquals(got, want, name + ": " + label);
     if (want >= 0) found++;
   };
-  for (let from = 0; from <= progsDeps.sv!.numEdicts + 1; from++) {
+  for (let from = 0; from <= svQcvm.edictTable.numEdicts + 1; from++) {
     for (const f of FIELDS) {
       for (const s of OFFSETS) {
         check(
@@ -200,7 +202,7 @@ Deno.test("edict searches: an edict below the first or past the most is prEdictN
   });
   const edicts = prAllocEdicts(10, WORDS);
   withEdicts(edicts, () => {
-    progsDeps.sv!.maxEdicts = 8;
+    svQcvm.edictTable.maxEdicts = 8;
     edicts[9]._intView[50] = MON;
     assertThrows(
       () => edFindString(0, 50, MON),

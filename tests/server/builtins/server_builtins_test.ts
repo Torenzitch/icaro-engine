@@ -15,6 +15,7 @@ import {
   cvarFindVar,
   cvarRegisterVariable,
   cvarSet,
+  cvarSetCallback,
 } from "../../../src/console/cvar.ts";
 import {
   pfLeafIndexForPoint,
@@ -31,20 +32,22 @@ import {
   OP_ADD_F,
   OP_DONE,
 } from "../../../src/vm/opcodes.ts";
-import {
-  edLoadFromFile,
-  prAllocEdicts,
-  prLoadProgs,
-} from "../../../src/vm/edict.ts";
-import { prEdictToProg } from "../../../src/vm/progs.ts";
+import { edLoadFromFile } from "../../../src/vm/edict_text.ts";
+import { prAllocEdicts, prLoadProgs } from "../../../src/vm/progs_init.ts";
+import { prEdictToProg } from "../../../src/vm/edict_mem.ts";
 import {
   prGetString,
   prSetStringsData,
   STRINGTEMP_BUFFERS,
   STRINGTEMP_LENGTH,
-} from "../../../src/vm/progs.ts";
+} from "../../../src/vm/progs_strings.ts";
+import { progsDeps, qcvm } from "../../../src/vm/progs.ts";
 import { SOLID_BBOX, SOLID_BSP } from "../../../src/sim/limits.ts";
 import { sv, svs } from "../../../src/server/state.ts";
+import {
+  svServerinfoInit,
+  svUpdateServerinfo,
+} from "../../../src/server/serverinfo.ts";
 import { teamplay } from "../../../src/sim/rules_cvars.ts";
 import {
   FL_FLY,
@@ -53,28 +56,22 @@ import {
   ss_active,
 } from "../../../src/sim/edict_constants.ts";
 
-import {
-  svClearWorld,
-  svFindTouchedLeafs,
-  svLinkEdict,
-} from "../../../src/sim/world.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+import { svClearWorld, svLinkEdict } from "../../../src/sim/world.ts";
+import { svFindTouchedLeafs } from "../../../src/sim/world_link.ts";
 import { serverState } from "../../support/server_state.ts";
 import { modForName, modPointInLeaf } from "../../../src/sim/model/load.ts";
 import {
-  ICARO_BASELINE_BITS,
   PROTOCOL_ICARO,
-  svc_spawnstatic2,
+  svc_icaro_static,
 } from "../../../src/net/protocol/protocol_defs.ts";
 import { ProgsWriter } from "../../support/synthetic_progs.ts";
-import { msgState } from "../../../src/net/msg_state.ts";
+import { msgState } from "../../../src/net/msg_read.ts";
 import { comArgsState } from "../../../src/console/args_state.ts";
 import { Room_Build, Room_Parse } from "../../../content/base/gen/room.js";
 import { SizeBuf, szAlloc } from "../../../src/net/sizebuf.ts";
 import { MAX_LIGHTSTYLES } from "../../../src/games/quake/constants.ts";
 import "../../../src/server/physics.ts";
 import "../../../src/host/startup.ts";
-import { progsDeps } from "../../../src/vm/progs.ts";
 import { sv_aim } from "../../../src/sim/server_cvars.ts";
 import { makeHull } from "../../support/hull.ts";
 
@@ -86,6 +83,7 @@ const msgIo = await import("../../../src/net/msg_write.ts");
 const net_framing = await import("../../../src/net/framing.ts");
 const { OFS_PARM1 } = await import("../../../src/vm/opcodes.ts");
 const progs = await import("../../../src/vm/progs.ts");
+const pr_strings = await import("../../../src/vm/progs_strings.ts");
 const server = await import("../../../src/server/state.ts");
 const rules = await import("../../../src/sim/rules_cvars.ts");
 const { cl } = await import("../../../src/client/session.ts");
@@ -391,7 +389,7 @@ function localsound(entnum, sample, left = null) {
     const buffer = new ArrayBuffer(64 * 4);
     qcvm.prGlobalsFloat = new Float32Array(buffer);
     qcvm.prGlobalsInt = new Int32Array(buffer);
-    progs.prSetStringsData(new TextEncoder().encode("\0" + sample + "\0"));
+    pr_strings.prSetStringsData(new TextEncoder().encode("\0" + sample + "\0"));
     prInitBuiltins();
 
     const edicts = [];
@@ -428,7 +426,7 @@ function localsound(entnum, sample, left = null) {
     qcvm.prNumbuiltins = saved.numbuiltins;
     qcvm.prGlobalsFloat = saved.float;
     qcvm.prGlobalsInt = saved.int;
-    progs.prSetStringsData(saved.strings);
+    pr_strings.prSetStringsData(saved.strings);
     serverState.sv = saved.progs_sv;
     serverState.svs = saved.progs_svs;
     svs.maxclients = saved.maxclients;
@@ -590,7 +588,7 @@ function precacheModel(name) {
     const globals = new ArrayBuffer(64 * 4);
     qcvm.prGlobalsFloat = new Float32Array(globals);
     qcvm.prGlobalsInt = new Int32Array(globals);
-    progs.prSetStringsData(new TextEncoder().encode("\0" + name + "\0"));
+    pr_strings.prSetStringsData(new TextEncoder().encode("\0" + name + "\0"));
     prInitBuiltins();
     serverState.sv = sv;
     sv.state = ss_loading;
@@ -604,7 +602,7 @@ function precacheModel(name) {
     qcvm.prNumbuiltins = old.numbuiltins;
     qcvm.prGlobalsFloat = old.globalsFloat;
     qcvm.prGlobalsInt = old.globalsInt;
-    progs.prSetStringsData(old.strings);
+    pr_strings.prSetStringsData(old.strings);
     serverState.sv = old.sv;
     sv.state = old.state;
     sv.modelPrecache = old.precache;
@@ -721,19 +719,18 @@ Deno.test("ED_LoadFromFile prefers spawnfunc_ functions and spawns detail entiti
 
     assertEqual(qcvm.prGlobalsFloat[total], 11, "spawn functions run");
     assertEqual(sv.modelPrecache.join(), "," + ROOM, "precached once");
-    assertEqual(signon.data[0], svc_spawnstatic2, "misc_model is static");
-    assertEqual(signon.data[1], ICARO_BASELINE_BITS, "wide indexes");
+    assertEqual(signon.data[0], svc_icaro_static, "misc_model is static");
 
     const left = sv.edicts.slice(2, sv.numEdicts).filter((e) => !e.free);
     const detail = left.filter((e) =>
-      progs.prGetString(e.v.classname) === "func_detail"
+      pr_strings.prGetString(e.v.classname) === "func_detail"
     );
     assertEqual(detail.length, 1, "func_detail stays");
     assertEqual(detail[0].v.solid, SOLID_BSP, "solid");
     assertEqual(detail[0].v.movetype, MOVETYPE_PUSH, "movetype");
     assertEqual(detail[0].v.modelindex, 1, "modelindex");
     assert(
-      !left.some((e) => progs.prGetString(e.v.classname) === "misc_model"),
+      !left.some((e) => pr_strings.prGetString(e.v.classname) === "misc_model"),
       "misc_models freed",
     );
   } finally {
@@ -1270,16 +1267,23 @@ Deno.test("infokey reads a player's keys, and the serverinfo for world", () => {
   for (const cvar of [rules.deathmatch, sv_aim]) {
     if (cvarFindVar(cvar.name) === null) cvarRegisterVariable(cvar);
   }
-  assertEqual(infokey(0, "sv_aim"), null, "a cvar that isn't serverinfo");
   const old = rules.deathmatch.string;
+  const oldInfo = svs.serverinfo;
   try {
+    svServerinfoInit(); // svHostInit's: the cvars' values, and their changes
+    assertEqual(infokey(0, "sv_aim"), null, "a cvar that isn't serverinfo");
     cvarSet("deathmatch", "2");
     assertEqual(infokey(0, "deathmatch"), "2", "serverinfo cvar");
     assertEqual(infokey(0, "deathmatch", true), 2, "infokeyf of a cvar");
     cvarSet("deathmatch", "");
     assertEqual(infokey(0, "deathmatch"), null, "an empty value is no key");
+    svUpdateServerinfo("dq", "1"); // serverinfo dq 1
+    assertEqual(infokey(0, "dq"), "1", "a key serverinfo set");
+    assertEqual(infokey(0, "dq", true), 1, "infokeyf of a key");
   } finally {
     cvarSet("deathmatch", old);
+    cvarSetCallback(rules.deathmatch, null);
+    svs.serverinfo = oldInfo;
   }
 });
 
@@ -1563,7 +1567,7 @@ Deno.test("a precache after loading accepts a name already precached", () => {
     const buffer = new ArrayBuffer(64 * 4);
     qcvm.prGlobalsFloat = new Float32Array(buffer);
     qcvm.prGlobalsInt = new Int32Array(buffer);
-    progs.prSetStringsData(
+    pr_strings.prSetStringsData(
       new TextEncoder().encode("\0misc/talk.wav\0misc/new.wav\0"),
     );
     prInitBuiltins();
@@ -1583,8 +1587,99 @@ Deno.test("a precache after loading accepts a name already precached", () => {
     qcvm.prNumbuiltins = saved.numbuiltins;
     qcvm.prGlobalsFloat = saved.float;
     qcvm.prGlobalsInt = saved.int;
-    progs.prSetStringsData(saved.strings);
+    pr_strings.prSetStringsData(saved.strings);
     server.sv.state = saved.state;
     server.sv.soundPrecache = saved.precache;
+  }
+});
+
+Deno.test("tracebox, findchain and copyentity work on the server's edicts", () => {
+  const qcGlobals = {
+    trace_endpos: new Float32Array(3),
+    trace_plane_normal: new Float32Array(3),
+  };
+  const restore = setupGlobals(qcGlobals);
+  const oldEdicts = sv.edicts;
+  const oldNumEdicts = sv.numEdicts;
+  const oldMaxEdicts = sv.maxEdicts;
+  const oldModels = sv.models;
+  const oldWorldmodel = sv.worldmodel;
+  const oldArgc = qcvm.prArgc;
+
+  const emptyHull = makeHull({
+    firstclipnode: CONTENTS_EMPTY,
+    lastclipnode: CONTENTS_EMPTY,
+    clipnodes: [],
+    planes: [],
+    clipMins: new Float32Array(3),
+  });
+  const worldmodel = {
+    type: 0,
+    hulls: [emptyHull, emptyHull, emptyHull],
+    mins: new Float32Array([-4096, -4096, -4096]),
+    maxs: new Float32Array([4096, 4096, 4096]),
+  };
+
+  try {
+    sv.edicts = prAllocEdicts(4, 105);
+    sv.numEdicts = 3;
+    sv.maxEdicts = 4;
+    sv.models = new Array(256).fill(null);
+    sv.models[1] = worldmodel;
+    sv.worldmodel = worldmodel;
+    serverState.sv = sv;
+    const [world, box, other] = sv.edicts;
+    world.v.solid = SOLID_BSP;
+    world.v.movetype = MOVETYPE_PUSH;
+    world.v.modelindex = 1;
+    svClearWorld(sv.world);
+    box.v.solid = SOLID_BBOX;
+    box.v.origin.set([50, 30, 0]);
+    box.v.mins.set([-8, -8, -8]);
+    box.v.maxs.set([8, 8, 8]);
+    svLinkEdict(sv.world, box, false);
+
+    const gf = qcvm.prGlobalsFloat;
+    const gi = qcvm.prGlobalsInt;
+
+    // a line misses the box, which a wide trace hits
+    gf.set([0, 0, 0], OFS_PARM0);
+    gf.set([-32, -32, -32], OFS_PARM1);
+    gf.set([32, 32, 32], OFS_PARM0 + 6);
+    gf.set([100, 0, 0], OFS_PARM0 + 9);
+    gf[OFS_PARM0 + 12] = 0;
+    gi[OFS_PARM0 + 15] = prEdictToProg(other); // world would skip box, its own
+    qcvm.prBuiltins[90]();
+    assert(qcGlobals.trace_fraction < 1, "hit");
+    assertEqual(qcGlobals.trace_ent, prEdictToProg(box), "trace_ent");
+
+    // findchainfloat through .chain, the last found at the head
+    const field = 100;
+    box._floatView[field] = 7;
+    other._floatView[field] = 7;
+    qcvm.prArgc = 2;
+    gi[OFS_PARM0] = field;
+    gf[OFS_PARM1] = 7;
+    qcvm.prBuiltins[403]();
+    assertEqual(gi[OFS_RETURN], prEdictToProg(other), "head");
+    assertEqual(other.v.chain, prEdictToProg(box), "next");
+    assertEqual(box.v.chain, prEdictToProg(world), "end");
+
+    // copyentity copies the fields and links the copy
+    qcvm.prArgc = 2;
+    gi[OFS_PARM0] = prEdictToProg(box);
+    gi[OFS_PARM1] = prEdictToProg(other);
+    qcvm.prBuiltins[400]();
+    assertEqual(Array.from(other.v.origin).join(), "50,30,0", "origin");
+    assertEqual(Array.from(other.v.absmin).join(), "41,21,-9", "linked");
+  } finally {
+    qcvm.prArgc = oldArgc;
+    sv.edicts = oldEdicts;
+    sv.numEdicts = oldNumEdicts;
+    sv.maxEdicts = oldMaxEdicts;
+    sv.models = oldModels;
+    sv.worldmodel = oldWorldmodel;
+    svClearWorld(sv.world);
+    restore();
   }
 });

@@ -13,11 +13,11 @@ await import("../../src/fs/game_files.ts");
 const cmd = await import("../../src/console/cmd.ts");
 const cmd_state = await import("../../src/console/cmd_state.ts");
 const { quakeGame } = await import("../../src/games/quake/game.ts");
-const pr_edict = await import("../../src/vm/edict.ts");
-const progs = await import("../../src/vm/progs.ts");
+const pr_edict = await import("../../src/vm/progs_init.ts");
+const edict_mem = await import("../../src/vm/edict_mem.ts");
 const server_init = await import("../../src/server/server_init.ts");
 await import("../../src/server/physics.ts");
-const sv_user = await import("../../src/server/player.ts");
+const sv_user = await import("../../src/server/client_messages.ts");
 const model_mod = await import("../../src/sim/model/load.ts");
 const server = await import("../../src/server/state.ts");
 const client = await import("../../src/client/session.ts");
@@ -92,7 +92,7 @@ async function setupOnce() {
     c.message.data = c.msgbuf;
     c.message.maxsize = c.msgbuf.length;
     c.message.allowoverflow = true;
-    c.edict = progs.prEdictNum(i + 1);
+    c.edict = edict_mem.prEdictNum(i + 1);
     c.name = names[i];
   }
 }
@@ -106,13 +106,13 @@ export function reset() {
     c.privileged = false;
     c.edict.v.flags = 0;
     c.edict.v.movetype = MOVETYPE_WALK;
-    c.lockedtill = 0;
-    c.whensaid.fill(0);
-    c.whensaidhead = 0;
-    c.lastnametime = 0;
-    c.lastnamecount = 0;
-    c.lastcolortime = 0;
-    c.lastcolorcount = 0;
+    c.flood.lockedtill = 0;
+    c.flood.whensaid.fill(0);
+    c.flood.whensaidhead = 0;
+    c.flood.lastnametime = 0;
+    c.flood.lastnamecount = 0;
+    c.flood.lastcolortime = 0;
+    c.flood.lastcolorcount = 0;
     sizebuf.szClear(c.message);
   }
   server.sv.paused = false;

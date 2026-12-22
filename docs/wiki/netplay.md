@@ -22,8 +22,8 @@ leaves.
   your own machine and `lan.ts` on a local network.
 - `src/platform/browser/net/`: WebRTC, the lobby's connection and WebSocket.
 - `src/net/`: packets (`framing.ts`, `channel.ts`), rooms and `fake_link.ts`.
-- `src/client/predict/prediction.ts`, and `src/client/lerp.ts`, which draws other
-  players between two snapshots.
+- `src/client/predict/prediction.ts`, its metric rings in `metrics.ts`, and
+  `src/client/lerp.ts`, which draws other players between two snapshots.
 - `src/server/antilag.ts`: lag compensation.
 - `apps/room-server/`: one room without a browser.
 - `tools/netplay/`: the test harness, which plays several clients over a bad
@@ -51,8 +51,13 @@ play, so without the lobby a relayed player drops when theirs run out.
   code, so old links work. The lobby holds a lost room's code for 50 to 60 minutes;
   until the host is back, a joiner waits and joins again by itself. A room the host ends is
   forgotten at once. With Turnstile on, the host sees the check again, over its game.
-  See [the design](../design/browser-hosted-rooms.md#a-host-that-loses-the-lobby).
-- A room holds up to 16 players: _Max players_ in Start Game, which starts at 4.
+  Taking the code back needs the ticket the lobby gave the host, which the page keeps
+  in memory, so a reload starts a new room (except the reload after a lost graphics
+  device). The ticket isn't tied to an address, and coming back has its own limit.
+  Someone who knows only the code can join, but can't take, end or free it.
+- A room holds up to 16 players, or a game's `players.max`: _Max players_ in
+  Start Game, which starts at the game's `players.default` (`icaro.json`), else 4,
+  never above its `players.max`.
 - When a room starts, an invite screen shows its link as a QR code, and its code, and
   shares or copies the link. The Multiplayer menu opens it again, and so does a map
   with a [`trigger_invite`](trenchbroom.md). The link also names
@@ -74,6 +79,39 @@ play, so without the lobby a relayed player drops when theirs run out.
   `sv_guestcheats 1`, and never sees another player's address in `status`.
 - The lobby limits how fast one address can open rooms, join or guess codes, and
   holds 500 rooms. The numbers are in `apps/lobby/lobby_rtc.ts`.
+
+### How a browser hosts
+
+- **The lobby.** Its logic is a plain module (`apps/lobby/lobby_rtc.ts`) that the
+  Durable Object and the local lobby share, so tests need no network. It relays
+  offers, answers and candidates by peer id without reading them: a joiner may
+  signal only its room's host, and a host only its joiners. The Durable Object
+  sleeps between messages, so each socket's session is in its attachment and the
+  per-address limits in its storage. A closed socket isn't always reported, so
+  stale rooms are pruned on each request and by an alarm set while sockets are open.
+  `Origin` only filters browsers; Turnstile and the per-address limits hold back a
+  script. What a host says about its room is not checked.
+- **Routers.** The lobby passes on the ICE servers as they are, with TURN over TCP
+  and TLS on 443 for networks that block UDP. A joiner renews its relay credentials
+  halfway through their life and restarts ICE onto them, and also restarts when its
+  connection has been disconnected for 3 s or has failed; either end closes a failed
+  one after 10 s. The restart's offer and answer cross the open reliable channel as
+  strings (game packets are binary), so nothing reconnects.
+- **The host's server** runs in the host's page, as a NetQuake listen server does.
+  Every page has 16 slots, whatever `-listen` says, because a page opens before its
+  player decides to host; `?listen=N` stands for `-listen N`. A host whose page
+  goes away tries `svc_disconnect` once, without waiting (`hostPageHide`), but a
+  closing page may not get it out, so joiners also go by the channel closing.
+- **A hidden host.** A hidden tab gets no animation frames and runs its own timers
+  once a second, but a Worker's 20 Hz timer keeps going in desktop Chrome. So while
+  a room is hosted, a Worker ticks the frame loop when the tab is hidden, or when it
+  is shown but its frames have stalled (`src/platform/browser/host_hidden.ts`). The
+  host holds a wake lock, and joiners are told when the host goes quiet.
+  `deno task netplay-browser` checks it.
+- **Message sizes.** A reliable message is one data-channel message of at most
+  64,009 bytes, under the 65,536 that a peer stating no limit accepts. An
+  unreliable one is kept to 1,200 bytes, so it isn't split: losing one piece would
+  lose all of it.
 
 ### Official servers
 
@@ -164,20 +202,35 @@ another revision (or a hello of the wrong length) is refused at once, with a mes
 older, and again in the hello of `svc_serverinfo`, which loopback and demos have
 instead. There are no capability lists: a revision fixes every layout.
 
+The hello also names a game profile, what about the wire depends on the game;
+Quake, its mods and Icaro are all `quake`. A profile is its temp entities and
+`svc_clientdata`: the client's half is `ClientGame.protocol` (`tempEntities`, and
+`svcs` for the handlers it lays over the engine's table), the server's is
+`GameModule.writeClientdata` (`src/game-api/game_module.ts`). A client refuses a
+profile it doesn't have. Demos of 15, 666 and 999 keep their own tables.
+
 An entity's scale, think moment, particle effects and pusher stop are fields of
-its snapshot entry, and of `svc_playerinfo` and `svc_spawnstatic2`, so they cost
-nothing while they keep their value (see
-[protocol-design](../design/protocol-design.md)). A player's own are sent in every
-snapshot while they aren't the default, as `svc_playerinfo` isn't a delta. Its
-origin is three floats (4 bytes each, as the 1/8 coordinates were) and its velocity
-whole units in shorts. `svc_clientdata` is FitzQuake's layout: ammo and armour
-are a byte, and a count over 255 adds its high byte under `SU_SHELLS2` and its
-kin, up to 65535. A mission pack's weapon is the number of its bit, or 255 for
-none.
+its snapshot entry, and of `svc_playerinfo` and `svc_icaro_static`, so they cost
+nothing while they keep their value (`PE_EXTEND2` and `PF_EXTEND`,
+`src/net/protocol/protocol_defs.ts`). The baselines and static entities of a
+level's signon are snapshot entries too, changes from an empty one
+(`svc_icaro_baseline`, `svc_icaro_static`), so every field has a baseline.
+`svc_playerinfo` and `svc_clientdata` are changes from the snapshot the client
+acknowledged too ([net](net.md#snapshot-deltas)). A player's origin is three
+floats (4 bytes each, as the 1/8 coordinates were) and its velocity whole units in
+shorts. In `svc_clientdata` the counts and armour are shorts, and a mission
+pack's weapon is the number of its bit, or 255 for none.
 
 The server runs each move as it arrives, for the time it covers, and tells
 the client when it can't predict. Prediction errors of up to 64 units fade out
-(128 beside a moving door or lift); larger ones, such as a teleport, snap.
+(128 beside a moving door or lift); larger ones, such as a teleport, snap. A
+turn of the view is numbered and sent until the client's moves have seen it,
+and the server turns a move made before it by it
+(`svc_icaro_teleport`, `src/net/protocol/protocol_defs.ts`): a
+teleporter's by the angles it added, a portal's as a rotation. A portal
+crossing the client predicted turns its view once, then; one it missed turns
+it when the server's turn comes, and one the server never makes is turned
+back. The roll a floor-to-wall exit gives the view eases back to level.
 
 ## Reconnecting
 
@@ -245,7 +298,10 @@ host answers their next join with "The host removed you", and their
 client stops retrying. Level changes keep this; `map`, `load`, `disconnect` and
 reloading the host's page end it, including the reload that follows a lost
 graphics device ([renderer](renderer.md)), which keeps the room's code. A
-WebSocket room server only drops the player, as Quake does.
+WebSocket room server drops a connected player, as Quake does, and keeps out a
+*held* one (`netRefuseSecret`): that player's next hello gets the same "The host
+removed you" (`NET_REMOVED_REASON`, `src/net/framing.ts`) before "Server is
+full", and its client stops retrying.
 
 The host also has a menu for it: Multiplayer, then Remove a player
 (`src/ui/menu/players.ts`). It lists the other players with their slot numbers,
@@ -275,8 +331,9 @@ day, the certificate expires and the player gets back in.
 | Lifts and doors predicted to where they will stop | Icaro | done | |
 | Other players drawn between snapshots | id, IW | done | `cl_predict_players 1` guesses ahead, as QuakeWorld does |
 | A mod's own movement predicted | QSS, FTE | partial | with `SV_RunClientCommand`; see [server](server.md) |
-| Lag compensation for guns that hit at once (`sv_antilag`) | FTE | done | a client can't claim to be further behind than it draws |
+| Lag compensation for guns that hit at once (`sv_antilag`) | FTE | done | a client can't claim to be further behind than it draws; only `traceline` and `aim` are rewound, not `tracebox` (owner, 21 December 2026, as QSS) |
 | A player with a high ping leaves a teleporter facing forward | MVDSV | done | |
+| A player goes through a portal pair predicted, the view turned once at any ping | FTE, Icaro | done | pairs sent as the [portal contract](quakec.md#portals) has them, by its half turn, not a client program's `camera_transform`; `tools/netplay/scenarios/portal.js`; see Open issues |
 | `rate`, and limits on floods of moves, names and chat | QW, Icaro | done | |
 | `r_netgraph`, `showpackets`, `showdrop` | QW | done | packets received only |
 | Fake lag and loss, and the harness | Icaro | done | |
@@ -285,38 +342,57 @@ day, the certificate expires and the player gets back in.
 | Rooms on a local network, without the internet (`deno task lan`) | Icaro | done | tried only between two Chromiums on one machine (unchecked) |
 | Up to 16 players in a room in a browser | Icaro | done | with 15 busy guests the host sent 5.4 Mbit/s; tried on one machine only (unchecked) |
 | A host that loses the lobby gets its room back | Icaro | done | needs the lobby and the page redeployed. Not tried: the deployed lobby, Turnstile, a real network drop (unchecked) |
-| Joining a room on the game data its host runs | Icaro | done | works on the public site once the lobby and the page are redeployed. Not tried: that lobby with Turnstile, a move that has to download LibreQuake, a code typed in Join Game, a phone, Safari or Firefox (unchecked) |
-| A failed join says which step failed, with one thing to try | Icaro | done | the robot check and a lobby refusal not tried in a browser; no phone (unchecked) |
+| Joining a room on the game data its host runs | Icaro | done | works on the public site once the lobby and the page are redeployed. Not tried: that lobby with Turnstile, a move that has to download LibreQuake, a phone, Safari or Firefox (unchecked) |
+| A failed join says which step failed, with one thing to try | Icaro | done | a dead room code and a full room shown in desktop Chromium with a local lobby (21 December 2026); the robot check not tried in a browser; no phone (unchecked) |
 | Relay-only connections, so players don't see each other's address | Icaro | missing | |
 | Reporting a host | Icaro | missing | the maintainer can block one, and there is a name filter |
 | More than one lobby server | Icaro | missing | one Cloudflare Durable Object holds every room |
 
 ## In flight and planned
 
-- Planned: sending `svc_playerinfo` and `svc_clientdata` as changes from the last one
-  the client acknowledged, as entities already are, and a profile for each game,
-  the next steps of [protocol-design](../design/protocol-design.md).
+- Planned: an entity's `colormod` on the wire, with the renderer drawing it
+  ([renderer](renderer.md)). It needs free `PE_*` and `PF_*` bits and a new
+  revision ([net](net.md#versioning-rules)).
+- Planned, optional: a desktop app that hosts rooms. The Electron app that stood in
+  for one is on the branch `archive/desktop-electron`.
 
 ## Open issues
 
-- The [netplay baseline](../netplay-baseline-2026-12.md) was run again on 16 December
+- The Phase 9 netplay baseline (#611, `tools/netplay/scenarios/baseline.js`) was run again on 16 December
   2026 at commit ef1fd14, all 505 runs. 95% of prediction errors are under 0.2 units
   (about 5 before), also on `lqdm2` and with `rate` at 2000, and every impulse and
   tapped jump arrives (29% and 25% before). A player uploads about 6 KB/s, up from 2,
   because moves are repeated. One target is narrowly missed: at 20 Hz without loss,
   other players' steps between frames reach 7.2 units for 95 frames in 100, against a
-  target of 7 (13 to 18 before).
+  target of 7 (13 to 18 before). That was revision 14; the whole matrix hasn't been run
+  since. Part of it was run for revision 20 (#1661), with the same prediction errors,
+  and #1670 ran a smaller matrix of its own on `lqdm1` for revision 21: the same errors
+  and upload (6.2 to 6.7 KB/s), and 27 to 30% fewer bytes down.
+- The harness's loss drops unreliable frames, as WebRTC's unreliable channel does.
+  An official server's WebSocket loses none but holds back what follows a lost
+  segment, and nothing measures play on one over a lossy network.
 
 Connecting:
 
-- A host's mod isn't named to the joiner. The join stops if a model is missing or the map
-  has another number of submodels, and says that the server may run a mod. A mod that
-  replaces a map with one of the same number still loads the wrong map.
+- An ICE restart can't repair a dead path, such as Wi-Fi to mobile: its offer
+  can't arrive, and the connection closes 10 s later than it would without one. The
+  player then joins again by itself and keeps its place ([holding a place](#holding-a-place)).
+- A shown host whose frames come more than 100 ms apart but leave the page idle for
+  under 40 ms isn't treated as stalled, so its room can run slow.
+- A room's link names the host's mod (`?game=`), but the lobby doesn't: its room list
+  and a typed code give only the base data, so those joiners start without the mod. The
+  join stops if a model is missing or the map has another number of submodels, and says
+  that the server may run a mod. A mod that replaces a map with one of the same number
+  still loads the wrong map.
 - A link to a mission pack or a mod stops with a "not found" error for a player who has
   id's data but not that pack. The launcher asks only for the base data that is missing.
-- Players behind one address can't fill a 16-player room at once: the lobby takes 10 joins
-  a minute from an address, 2 at a time to one room, and 16 connections. The rest go back
-  to the menu. An [official server](#official-servers) doesn't use the lobby.
+- Players behind one address can't fill a 16-player room at once. The lobby takes 10
+  joins a minute from an address, 8 joining at once (2 of them to one room), and 16
+  connections, of which only 4 may be neither hosting nor joining, as a player looking
+  at the room list is. Cloudflare's filter in front of it takes 30 connections a
+  minute, and past 10 relay credentials a minute gives STUN only. The rest go back to
+  the menu. An [official server](#official-servers) doesn't use the lobby; its
+  `-maxperip` is the answer for a venue.
 - No official server is set up and no event has been run: the link and 16 players from one
   address were tried only on one machine.
 - On LibreQuake's `start`, which has few spawn points, players who join together telefrag
@@ -338,11 +414,10 @@ Connecting:
   are Icaro's own, because Cloudflare has none for its relay's use, and go only to
   a webhook or the Worker's log. A host may renew its credentials for as long as
   its room lives, within the limit for its address.
-- The "Connecting to" message gives the room's code but doesn't name the lobby that a link uses, though
-  the question before it does for a lobby that isn't the default.
 - The lobby's first filter counts in each Cloudflare location on its own. Its
-  limit on messages starts again when it wakes from sleep, and what it writes past
-  the free plan's daily quota is kept only in memory. A firewall rule in
+  limit on messages is kept only in memory, so it starts again when the lobby wakes
+  from sleep; its other rate limits are stored, but past the free plan's daily quota of
+  writes only in memory. A firewall rule in
   Cloudflare's dashboard would be an optional extra. (unchecked)
 
 Prediction, in units, with lag as each way:
@@ -366,7 +441,7 @@ Prediction, in units, with lag as each way:
   22 such errors were dead players in lava, which nobody sees; the other 9 were on
   one staircase of `lqdm7`, where the server climbed a step and the client didn't.
   Other players' old positions in the client's replay are part of it, and rounding
-  of the position is another; the rest isn't explained.
+  of the position, which revision 17 removed, was another; the rest isn't explained.
 - With 200 ms of lag, the runs of 11 December 2026 corrected the view by more than
   30 units 280 times. 112 were respawns or teleports, which nobody can predict. The
   other 168 (half of them under 65 units) aren't explained. Some are a player
@@ -379,14 +454,71 @@ Prediction, in units, with lag as each way:
 - A client can't see the packets it loses towards the server, or other players'
   loss. That needs a change to the protocol.
 
+Portal crossings (`src/client/predict/portals.ts`, `clReplayCrossing` in
+`prediction.ts`, revision 19's `svc_icaro_teleport`):
+
+- The wire has no bit for `SOLID_PORTAL`, so the client takes any two oriented
+  sprites sharing a nonzero `skin` for a pair: content that gives two such
+  sprites one skin would draw and predict as portals. Quake's sprites have no
+  skins, so content rarely sets one. A `PS_` bit would close it.
+- `tools/netplay/scenarios/portal.js` keeps prediction errors under 0.7 units,
+  but for a rare one of about 550 when falling through a floor portal out of a
+  wall. It may be the player dropping into the portal the moment it opens,
+  before the client has it; not traced.
+- With more than 8 turns unseen (`TELEPORT_WRITE_MAX`), the client takes the
+  ones it never got as no turn, so its late moves can differ from the server's,
+  and forgets the crossings it predicted before the first one whose turn it got,
+  without turning them back. With a set turn among those it got, a crossing
+  predicted within two moves before the first one's can be counted lost when a
+  later crossing's turn would have matched it; the moves already sent are then
+  turned one crossing off until acknowledged.
+- Turns are matched by count, not by crossing: a move whose client missed a
+  crossing and predicted a later one is run with the later one's turn in place
+  of the first's, on both sides, until the client catches up.
+- Moves made after an undone crossing still count it, on both sides, so a later
+  crossing in them is left out of their turn. A move made with the turned view
+  before a crossing that a correction moved later runs turned on the server
+  too.
+- The partial move between ticks can cross without turning the view; the next
+  tick's prediction turns it.
+- The client's portals have byte angles, the server's their exact vectors, so a
+  pair at angles off multiples of 90° predicts a turn up to about 1.4° off,
+  which the server's turn then corrects. The portal game rounds a floor or
+  ceiling portal's yaw to a byte, but a wall's forward is its face's normal.
+- A crossing's turn is the same on both sides only if `Math.sin`, `cos` and
+  `atan2` round alike in browsers and in Deno; nobody has checked. A set turn's
+  is addition.
+- The roll a floor-to-wall crossing gives the view doesn't ease back in WebXR:
+  `vCalcViewRoll` adds neither it nor `cl_rollangle`'s there. Outside WebXR the
+  crossing's frame has about 2° of roll for one frame, then 0: `cl_rollangle`'s
+  full value, as if velocity and view were 90° apart while the predicted turn
+  lands a frame from the move.
+- A turn that leaves the view past `cl_minpitch`/`cl_maxpitch` is clamped by the
+  next input frame. A view straight up or down has no yaw of its own, so turning
+  back from there (an undone crossing) may leave it rolled about its forward.
+
 Safety:
 
-- Of the files a server names and the client fetches, only maps, skies and alias
-  models are known to have their names checked.
-- The limits of the packet readers for the lobby and WebRTC haven't been fuzzed.
-- A host notices a lost lobby when its browser closes the socket. A connection that
-  dies silently is noticed late, and the room is gone from the lobby after 90 seconds
-  until then. (unchecked)
+- The host's own page runs the server, so a host has no ping and can cheat with a
+  modified client.
+- A name the file system probes or fetches for is refused if it has a `..` part,
+  starts with a slash or has a colon (#1605). A map a server names has the stricter
+  check of `urlCfgMapPathIsSafe`, and a sky or an alias model's MD5 replacement that
+  of `urlCfgAssetPathIsSafe`. The rest, such as sounds and the `.mdl` itself, are
+  fetched as
+  `basePath + name` from a game directory that has no listing, so a `%2e%2e`, `?`,
+  `#` or control character in a name still reaches the URL parser: at worst another
+  file on the page's own site.
+- A link's lobby other than the page's own (`?server=`) is asked about once, with its
+  whole host. After the yes, nothing shown while joining names that lobby: the
+  "Connecting to" message and the console's `Auto-joining room` and `WebRTC
+  connecting to room` lines give the code only.
+- The limits of the packet readers for the lobby and WebRTC haven't been fuzzed;
+  only Quake's message parsers have (`tests/support/fuzz.ts`).
+- A host notices a lost lobby only when its browser closes the socket: it sends a
+  heartbeat every 30 seconds but waits for no answer. A connection that dies silently
+  is noticed late, and the lobby drops a room whose host it hasn't heard from for 90
+  seconds, so the room is missing from the list until the host notices. (unchecked)
 - The lobby of `deno task lan` keeps rooms in memory, so restarting it loses them.
 
 Not tried (unchecked):
@@ -396,14 +528,21 @@ Not tried (unchecked):
   and 0.02 for the guest.
 - A phone host hidden for over 20 seconds, locked, or on iOS; a host hidden in
   Firefox or Safari.
-- In a live room: the relay, a full room, Cloudflare's Turnstile check, snapshots
-  at 72 Hz, a host whose frame loop fails, the list of commands a server may send,
-  and the flood limits with `say_team`, `tell` or a mod that forces colours.
+- In a live room: the relay, a full room that holds a lost player's place,
+  Cloudflare's Turnstile check, snapshots at 72 Hz, a host whose frame loop fails,
+  the list of commands a server may send, and the flood limits with a mod that
+  forces colours.
 - Recent lobby changes on the deployed lobby, unreliable channels on iOS Safari,
   messages of 64,000 bytes, the 4 bytes that escaping adds to some, and loss near a network's packet size.
 
 ## Decisions
 
+- A deathmatch room keeps its map: `noexit 1` (an exit kills) and `samelevel 2`
+  (an intermission reloads the map), unlike a C listen server. A co-op room plays
+  through. A browser room and a room server set the same rules
+  (`src/games/shared/room_rules.ts`).
+- The relay is Cloudflare Realtime TURN. The lobby Worker holds its token as a
+  secret.
 - How often a joiner is sent a snapshot isn't fixed; their `rate` decides.
 - A server's commands to a client are limited to a list, and nothing they set is
   saved ([console](console.md)).
@@ -419,13 +558,10 @@ Not decided:
 - whether a demo should skip the rerelease's messages instead of ending on them;
 - whether to publish the protocol, and whether to reuse message numbers 128 to 255
   (advice: not now);
-- whether Hexen II's protocol is passed through or translated, and its demos read;
 - whether the harness should add lag with `net_fakelag` instead of at the socket.
 
 ## Design notes
 
-[browser-hosted-rooms](../design/browser-hosted-rooms.md): finding each other and
-getting through routers. [protocol-design](../design/protocol-design.md): the
-handshake and versions. [netplay-baseline](../netplay-baseline-2026-12.md): how
-netplay is measured; the harness is in
-[its README](../../tools/netplay/README.md).
+[net](net.md#the-wire-format): the layers of messages, the hello, the versioning
+rules and the game profiles. How netplay is measured: the harness's
+[README](../../tools/netplay/README.md).

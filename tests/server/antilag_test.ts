@@ -40,7 +40,7 @@ async function withPlayers(fn) {
   const s = await setup();
   const { sv, svs } = s;
   assert(svs.maxclients >= 2, "players " + svs.maxclients);
-  const { prGetString } = await import("../../src/vm/progs.ts");
+  const { prGetString } = await import("../../src/vm/progs_strings.ts");
   let start = null;
   for (let i = 1; i < sv.numEdicts; i++) {
     const e = sv.edicts[i];
@@ -77,7 +77,7 @@ async function withPlayers(fn) {
 
     // the world leaves both places open to the shooter
     for (const end of [then, now]) {
-      const tr = s.svMove(
+      const tr = s.svMoveInto(
         sv.world,
         start,
         [0, 0, 0],
@@ -85,6 +85,7 @@ async function withPlayers(fn) {
         end,
         s.MOVE_NOMONSTERS,
         shooter,
+        new s.Trace(),
       );
       assertEqual(tr.fraction, 1, "the world is in the way of " + end);
     }
@@ -233,8 +234,8 @@ Deno.test("a view time older than the acknowledged snapshot allows is held to th
   );
   const client = new Client();
   assertEqual(svAntilagClampViewtime(client, 3), 3, "no acknowledgement yet");
-  client.antilagAckTime = 10;
-  client.antilagInterval = 0.05;
+  client.antilag.ackTime = 10;
+  client.antilag.interval = 0.05;
   const earliest = 10 - (CL_INTERP_RATIO_MAX + 1) * 0.05 - 0.1;
   assertNear(svAntilagClampViewtime(client, 9.5), earliest, 1e-9, "held");
   assertEqual(svAntilagClampViewtime(client, 9.9), 9.9, "within the window");
@@ -259,9 +260,9 @@ Deno.test("an acknowledgement records its snapshot's send time and the interval 
   }
   client.outgoingSequence = 300;
   svAntilagNoteAck(client, 297 & 255);
-  assertNear(client.antilagAckTime, 297 / 60, 1e-9, "its send time");
-  assertNear(client.antilagInterval, 1 / 60, 1e-9, "the interval");
+  assertNear(client.antilag.ackTime, 297 / 60, 1e-9, "its send time");
+  assertNear(client.antilag.interval, 1 / 60, 1e-9, "the interval");
   svAntilagNoteAck(client, 300 & 255); // the frame being built
   svAntilagNoteAck(client, (300 - 60) & 255); // overwritten in the frames
-  assertNear(client.antilagAckTime, 297 / 60, 1e-9, "kept");
+  assertNear(client.antilag.ackTime, 297 / 60, 1e-9, "kept");
 });

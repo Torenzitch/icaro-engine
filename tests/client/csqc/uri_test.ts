@@ -40,14 +40,14 @@ import {
   OP_STORE_F,
 } from "../../../src/vm/opcodes.ts";
 import {
-  prAppendString,
-  prGetString,
+  clQcvm,
   prGlobalFloat,
   prGlobalInt,
   prSetGlobalFloat,
   prSetGlobalInt,
+  prSwitchQCVM,
 } from "../../../src/vm/progs.ts";
-import { clQcvm, prSwitchQCVM } from "../../../src/vm/progs_state.ts";
+import { prAppendString, prGetString } from "../../../src/vm/progs_strings.ts";
 
 await TD_WithBasePak((pak) =>
   headlessInit(contentGame, { pak, serverWorker: true, menuPorts: null })

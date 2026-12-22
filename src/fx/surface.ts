@@ -7,19 +7,14 @@
  */
 
 import { Cvar } from "../console/cvar_registry.ts";
-import { comParse } from "../util/tokenize.ts";
-import { createParseState } from "../util/tokenize_state.ts";
+import { comParse, createParseState } from "../util/tokenize.ts";
 import { conDPrintf } from "../console/print.ts";
 import type { Entity } from "../sim/entity_types.ts";
 import { angleVectors } from "../sim/mathlib.ts";
 import { CONTENTS_SOLID } from "../sim/model/bspfile.ts";
 import { modPointContents } from "../sim/model/load.ts";
-import {
-  mod_brush,
-  type Model,
-  SURF_PLANEBACK,
-  surfaceVertex,
-} from "../sim/model/types.ts";
+import { mod_brush, type Model, surfaceVertex } from "../sim/model/types.ts";
+import { SURF_PLANEBACK } from "../sim/model/types_brush.ts";
 import { cl, clEntities } from "../client/session.ts";
 import type { ParticleType } from "./particle_type.ts";
 import {

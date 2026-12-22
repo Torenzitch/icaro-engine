@@ -5,10 +5,14 @@
 import { assertEqual, assertThrows } from "../support/assert.ts";
 import { makeBrushModel } from "../support/brush_model.ts";
 import { glTexFilter } from "../../src/render/shared/texture_filter.ts";
+import { handPack } from "../support/hand_pack.ts";
 
 // Load the renderer's module cycle in its safe order.
 await import("../../src/render/world_surfaces.ts");
-const types_mod = await import("../../src/sim/model/types.ts");
+const types_mod = {
+  ...await import("../../src/sim/model/types.ts"),
+  ...await import("../../src/sim/model/types_alias.ts"),
+};
 const shared_mod = await import("../../src/sim/model/known.ts");
 const model_mod = await import("../../src/sim/model/load.ts");
 const glquake = await import("../../src/render/definitions.ts");
@@ -448,10 +452,10 @@ function skyBsp(width, height) {
 
 function loadSkyBsp(name, width, height) {
   const bytes = skyBsp(width, height);
-  comAddPack({
+  comAddPack(handPack({
     files: [{ name: name, filepos: 0, filelen: bytes.length }],
     data: bytes.buffer,
-  });
+  }));
   return model_mod.modForName(name, true);
 }
 
@@ -642,10 +646,10 @@ let pakSerial = 0;
 // Puts the BSP in a one-file pack at the front of the search path and loads it.
 function loadBsp(bytes) {
   const name = "maps/__ironwail_fix_" + (pakSerial++) + ".bsp";
-  comAddPack({
+  comAddPack(handPack({
     files: [{ name: name, filepos: 0, filelen: bytes.length }],
     data: bytes.buffer,
-  });
+  }));
   return model_mod.modForName(name, true);
 }
 

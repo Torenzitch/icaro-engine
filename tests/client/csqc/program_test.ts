@@ -48,7 +48,12 @@ import {
   csqcIsDownloaded,
 } from "../../../src/client/csqc/program.ts";
 import {
+  csqcView,
   csqcViewScale,
+  VF_ANGLES_X,
+  VF_CL_VIEWANGLES,
+  VF_CL_VIEWANGLES_Y,
+  VF_CL_VIEWANGLES_Z,
   VF_DRAWCROSSHAIR,
   VF_DRAWWORLD,
   VF_MIN,
@@ -90,7 +95,11 @@ import {
   svcfte_cgamepacket,
 } from "../../../src/net/protocol/protocol_defs.ts";
 import { clFte } from "../../../src/client/net/fte.ts";
-import { msgBeginReading, msgReadByte } from "../../../src/net/msg_read.ts";
+import {
+  msgBeginReading,
+  msgReadByte,
+  msgState,
+} from "../../../src/net/msg_read.ts";
 import { SizeBuf } from "../../../src/net/sizebuf.ts";
 import { ca_connected } from "../../../src/host/client_port.ts";
 import { clState } from "../../../src/client/client_state.ts";
@@ -130,8 +139,9 @@ import {
   cbufIsEmpty,
   cmdExecuteString,
   cmdFindCommand,
+  cmdFromServer,
 } from "../../../src/console/cmd.ts";
-import { cmdState, srcCommand } from "../../../src/console/cmd_state.ts";
+import { srcCommand } from "../../../src/console/cmd_state.ts";
 import {
   cvarFindVar,
   cvarRestoreServerChanges,
@@ -148,35 +158,35 @@ import {
 import {
   svExecuteUserCommand,
   svReadQcRequest,
-} from "../../../src/server/player.ts";
+} from "../../../src/server/client_messages.ts";
 import { serverState } from "../../support/server_state.ts";
 import { addStoredPak } from "../../support/stored_pak.ts";
-import {
-  prAllocEdicts,
-  prExtfields,
-  prLoadProgs,
-} from "../../../src/vm/edict.ts";
+import { prAllocEdicts, prLoadProgs } from "../../../src/vm/progs_init.ts";
+import { prExtfields } from "../../../src/vm/edict.ts";
 import { hostEnableCsqcF } from "../../../src/server/commands/cheats.ts";
 import { prInitBuiltins } from "../../../src/server/builtins/server_builtins.ts";
-import { progsDeps, progsInstall } from "../../../src/vm/progs.ts";
-import { prProfile, prSetStringsData } from "../../../src/vm/progs.ts";
+import {
+  clQcvm,
+  prProfile,
+  prSwitchQCVM,
+  qcvm,
+  svQcvm,
+} from "../../../src/vm/progs.ts";
+import { prSetStringsData } from "../../../src/vm/progs_strings.ts";
 import {
   comAddVirtualFile,
   comFindFile,
   comLoadFile,
 } from "../../../src/fs/game_files.ts";
+import { pr_checkextension } from "../../../src/vm/progs_init.ts";
 import {
-  pr_checkextension,
   prClientQcextensions,
   prQcextensions,
-} from "../../../src/vm/builtins/core.ts";
-import { clQcvm, qcvm, svQcvm } from "../../../src/vm/progs_state.ts";
+} from "../../../src/vm/builtins/extensions.ts";
 import { PROGHEADER_CRC } from "../../../src/vm/progdefs.ts";
 import { netMessage } from "../../../src/net/framing.ts";
-import { msgState } from "../../../src/net/msg_state.ts";
 import { clParseServerMessage } from "../../../src/client/net/parse/message.ts";
 import { edFree } from "../../../src/vm/edict.ts";
-import { prSwitchQCVM } from "../../../src/vm/progs_state.ts";
 import {
   K_ALT,
   K_ESCAPE,
@@ -190,12 +200,9 @@ import {
 } from "../../../src/platform/key_codes.ts";
 import {
   KEY_BINDMAPS,
-  keybindings,
   keyKeynumToString,
-  keyLayerMaps,
-  keyLayers,
 } from "../../../src/console/keys/tables.ts";
-import { keyEvent } from "../../../src/console/keys/keys.ts";
+import { keyEvent, keyOfferTouch } from "../../../src/console/keys/keys.ts";
 import {
   drawGetCanvasScale,
   drawGetVirtualHeight,
@@ -209,6 +216,7 @@ import {
   ev_float,
   ev_function,
   ev_string,
+  ev_vector,
   ev_void,
   OFS_PARM0,
   OFS_RETURN,
@@ -408,6 +416,7 @@ function program(functions, { crc = PROGHEADER_CRC } = {}) {
   for (const name of ["clientcommandframe", "servercommandframe"]) {
     ofs[name] = w.global(name, ev_float);
   }
+  ofs.view_angles = w.global("view_angles", ev_vector, 3);
   // the parms a function is called with, copied before a call overwrites them
   const incoming = w.global(null, 0, 12);
   ofs.incoming = incoming;
@@ -705,14 +714,14 @@ Deno.test("csqc: which file loads", () => {
 Deno.test("csqc trust: localcmd on the player's own server runs as typed", () => {
   try {
     runInit([["localcmd", 'bind F12 "impulse 9"\n']], false);
-    assertEqual(keybindings[K_F12], "impulse 9", "local bind");
+    assertEqual(keyState.keybindings[K_F12], "impulse 9", "local bind");
   } finally {
     cmdExecuteString("unbind F12", srcCommand);
   }
 });
 
 Deno.test("csqc trust: a remote server's localcmd is filtered, cmd allowed", () => {
-  const binding = keybindings[K_F11];
+  const binding = keyState.keybindings[K_F11];
   const refused = runInit([["localcmd", 'bind F11 "quit"\n']], true);
   assert(refused.out.includes("Server tried to bind"), refused.out);
 
@@ -728,7 +737,7 @@ Deno.test("csqc trust: a remote server's localcmd is filtered, cmd allowed", () 
     const r = runInit([["localcmd", text]], true);
     assert(r.forwarded.includes(sent), `${text}: forwarded ${r.forwarded}`);
     assertEqual(r.forwarded === "", sent === "", text + " forwarded");
-    assertEqual(keybindings[K_F11], binding, text + " rebound F11");
+    assertEqual(keyState.keybindings[K_F11], binding, text + " rebound F11");
   }
 
   // a server's stuffcmd still may not use cmd, whatever it begins with
@@ -789,7 +798,11 @@ Deno.test("csqc trust: a program's cmd lines wait for begin, the rest runs", () 
           "a cmd line went before begin, remote " + remote,
         );
         if (remote === false) {
-          assertEqual(keybindings[K_F10], "impulse 7", "a plain line was held");
+          assertEqual(
+            keyState.keybindings[K_F10],
+            "impulse 7",
+            "a plain line was held",
+          );
         }
 
         cls.signon = 3;
@@ -965,7 +978,7 @@ Deno.test("csqc identity: stuffed lines nothing answers go to CSQC_Parse_StuffCm
 });
 
 Deno.test("csqc trust: local at load and at the call, or untrusted", () => {
-  const binding = keybindings[K_F11];
+  const binding = keyState.keybindings[K_F11];
   const calls = [["localcmd", "bind F11 quit\n"]];
   for (const remoteAtLoad of [true, false]) {
     const at = (remote, fn) => remote ? asRemote(fn) : fn();
@@ -978,7 +991,11 @@ Deno.test("csqc trust: local at load and at the call, or untrusted", () => {
     } finally {
       clShutdownCSProgs();
     }
-    assertEqual(keybindings[K_F11], binding, "remote at load " + remoteAtLoad);
+    assertEqual(
+      keyState.keybindings[K_F11],
+      binding,
+      "remote at load " + remoteAtLoad,
+    );
   }
 });
 
@@ -996,7 +1013,7 @@ Deno.test("csqc trust: cvar_set", () => {
     assertEqual(sensitivity.string, saved[0], "not SERVER_OK");
     assert(r.out.includes("Server tried to set sensitivity"), r.out);
     assertEqual(skyfog.string, "0.125", "SERVER_OK");
-    assert(cmdState.cmdServerText === false, "flag left set");
+    assert(cmdFromServer() === false, "flag left set");
     cvarRestoreServerChanges();
     assertEqual(skyfog.string, saved[1], "not put back");
 
@@ -1468,19 +1485,19 @@ Deno.test("csqc hooks: centerprint and damage are the program's to take", () => 
   }
 });
 
-Deno.test("csqc hooks: keys are offered to CSQC_InputEvent, never Escape or the console's", () => {
+Deno.test("csqc hooks: keys are offered to CSQC_InputEvent, never the console's", () => {
   const key = (down, k) => keyEvent(k, down);
   const g = load({
     CSQC_DrawHud: [],
     CSQC_InputEvent: { calls: [], returns: 1 },
   });
   const savedDest = keyState.keyDest;
-  const savedBinding = keybindings[113];
-  const savedTilde = keybindings[96];
+  const savedBinding = keyState.keybindings[113];
+  const savedTilde = keyState.keybindings[96];
   try {
     keyState.keyDest = key_game;
-    keybindings[113] = "echo csqctest_key";
-    keybindings[96] = "toggleconsole";
+    keyState.keybindings[113] = "echo csqctest_key";
+    keyState.keybindings[96] = "toggleconsole";
     while (!cbufIsEmpty()) cbufExecute();
 
     key(true, 113);
@@ -1492,9 +1509,6 @@ Deno.test("csqc hooks: keys are offered to CSQC_InputEvent, never Escape or the 
     key(true, 96); // the console's key
     key(false, 96);
     assertEqual(g("n_input"), 2, "the console's key offered");
-    key(true, K_ESCAPE);
-    key(false, K_ESCAPE);
-    assertEqual(g("n_input"), 2, "Escape offered");
 
     // only a release is offered outside the game
     keyState.keyDest = key_console;
@@ -1505,8 +1519,8 @@ Deno.test("csqc hooks: keys are offered to CSQC_InputEvent, never Escape or the 
   } finally {
     clShutdownCSProgs();
     keyState.keyDest = savedDest;
-    keybindings[113] = savedBinding;
-    keybindings[96] = savedTilde;
+    keyState.keybindings[113] = savedBinding;
+    keyState.keybindings[96] = savedTilde;
     while (!cbufIsEmpty()) cbufExecute();
   }
   assert(keyState.csqcKeyHook === null, "hook left");
@@ -1518,15 +1532,54 @@ Deno.test("csqc hooks: keys are offered to CSQC_InputEvent, never Escape or the 
   });
   try {
     keyState.keyDest = key_game;
-    keybindings[113] = "echo csqctest_key";
+    keyState.keybindings[113] = "echo csqctest_key";
     key(true, 113);
     assertEqual(g2("n_input"), 1);
     assert(!cbufIsEmpty(), "the binding didn't run");
   } finally {
     clShutdownCSProgs();
     keyState.keyDest = savedDest;
-    keybindings[113] = savedBinding;
+    keyState.keybindings[113] = savedBinding;
     key(false, 113);
+    while (!cbufIsEmpty()) cbufExecute();
+  }
+});
+
+Deno.test("csqc hooks: the program may take Escape once, and the next in a row opens the menu", () => {
+  const g = load({
+    CSQC_DrawHud: [],
+    CSQC_InputEvent: { calls: [], returns: 1 },
+  });
+  const savedDest = keyState.keyDest;
+  try {
+    keyState.keyDest = key_game;
+    keyEvent(K_ESCAPE, true);
+    assertEqual(g("n_input"), 1, "the press is offered");
+    assertEqual(keyState.keyDest, key_game, "taken: no menu");
+    keyEvent(K_ESCAPE, false);
+    assertEqual(g("n_input"), 2, "and its release");
+    // another key between: the next Escape is offered again
+    keyEvent(113, true);
+    keyEvent(113, false);
+    keyEvent(K_ESCAPE, true);
+    keyEvent(K_ESCAPE, false);
+    assertEqual(g("n_input"), 6, "offered after another key");
+    assertEqual(keyState.keyDest, key_game);
+    // so does a finger the program was offered
+    keyOfferTouch(true, 1);
+    keyOfferTouch(false, 1);
+    keyEvent(K_ESCAPE, true);
+    keyEvent(K_ESCAPE, false);
+    assertEqual(g("n_input"), 10, "offered after a tap");
+    assertEqual(keyState.keyDest, key_game);
+    // a second in a row isn't offered: the engine's own
+    keyEvent(K_ESCAPE, true);
+    keyEvent(K_ESCAPE, false);
+    assertEqual(g("n_input"), 10, "the second in a row isn't offered");
+    assert(keyState.keyDest !== key_game, "it opened the menu");
+  } finally {
+    clShutdownCSProgs();
+    keyState.keyDest = savedDest;
     while (!cbufIsEmpty()) cbufExecute();
   }
 });
@@ -1564,8 +1617,8 @@ Deno.test("csqc hooks: a key press gives CSQC_InputEvent the character it types"
 });
 
 Deno.test("csqc builtins: key names, bindings and server keys", () => {
-  const saved = keybindings[113];
-  keybindings[113] = "+csqctest";
+  const saved = keyState.keybindings[113];
+  keyState.keybindings[113] = "+csqctest";
   const results = [];
   const show = (name, ...args) => [
     [name, ...args],
@@ -1601,7 +1654,7 @@ Deno.test("csqc builtins: key names, bindings and server keys", () => {
     results.push(...out.split("^")[1].split("|"));
   } finally {
     clShutdownCSProgs();
-    keybindings[113] = saved;
+    keyState.keybindings[113] = saved;
   }
   assertEqual(results[0], "q");
   assertEqual(results[1], keyKeynumToString(K_ALT));
@@ -1616,8 +1669,8 @@ Deno.test("csqc builtins: key names, bindings and server keys", () => {
 });
 
 Deno.test("csqc builtins: setkeybind writes the program's own layer, which unloads with it", () => {
-  const savedBind = keybindings[113];
-  keybindings[113] = "+csqcplayer";
+  const savedBind = keyState.keybindings[113];
+  keyState.keybindings[113] = "+csqcplayer";
   try {
     const show = (name, ...args) => [
       [name, ...args],
@@ -1644,22 +1697,38 @@ Deno.test("csqc builtins: setkeybind writes the program's own layer, which unloa
     assertEqual(g("r3"), 0, "a modifier is not supported");
     assertEqual(g("r4"), 1, "a map out of range is map 0");
     assertEqual(g("r5"), 0, "getbindmaps' first map");
-    assertEqual(keyLayers[0][113], "+csqcprogram");
-    assertEqual(keyLayers[2][100], "+csqcmap2");
-    assertEqual(keyLayers[0][102], "y");
-    assertEqual(keyLayers[0][27], null);
-    assertEqual(keyLayers[0][101], null);
-    assertEqual(keybindings[113], "+csqcplayer", "the player's bind is kept");
-    assertEqual(keyLayerMaps.join(), "2,0", "setbindmaps: 99 is map 0");
-    assertEqual(keyLayers.length, KEY_BINDMAPS);
+    assertEqual(keyState.keyLayers[0][113], "+csqcprogram");
+    assertEqual(keyState.keyLayers[2][100], "+csqcmap2");
+    assertEqual(keyState.keyLayers[0][102], "y");
+    assertEqual(keyState.keyLayers[0][27], null);
+    assertEqual(keyState.keyLayers[0][101], null);
+    assertEqual(
+      keyState.keybindings[113],
+      "+csqcplayer",
+      "the player's bind is kept",
+    );
+    assertEqual(
+      keyState.keyLayerMaps.join(),
+      "2,0",
+      "setbindmaps: 99 is map 0",
+    );
+    assertEqual(keyState.keyLayers.length, KEY_BINDMAPS);
   } finally {
     clShutdownCSProgs();
-    keybindings[113] = savedBind;
+    keyState.keybindings[113] = savedBind;
   }
-  assertEqual(keyLayers[0][113], null, "the layer unloads with the program");
-  assertEqual(keyLayers[2][100], null);
-  assertEqual(keyLayerMaps.join(), "0,1", "the bind maps are the default");
-  assertEqual(keybindings[113], savedBind);
+  assertEqual(
+    keyState.keyLayers[0][113],
+    null,
+    "the layer unloads with the program",
+  );
+  assertEqual(keyState.keyLayers[2][100], null);
+  assertEqual(
+    keyState.keyLayerMaps.join(),
+    "0,1",
+    "the bind maps are the default",
+  );
+  assertEqual(keyState.keybindings[113], savedBind);
 });
 
 Deno.test("csqc builtins: objerror prints and the program carries on, error is a program error", () => {
@@ -2087,6 +2156,55 @@ Deno.test("csqc view: properties read back, and clearscene resets them", () => {
     }));
 });
 
+Deno.test("csqc view: only the server's program may set the player's aim", async () => {
+  await headlessMap(GD_BASE_MAPS.hub);
+  const p = program({
+    CSQC_Init: [],
+    CSQC_DrawHud: [
+      ["setproperty", { f: VF_CL_VIEWANGLES }, { v: [10, 20, 0] }],
+      ["setproperty", { f: VF_CL_VIEWANGLES_Y }, { f: 30 }],
+      ["setproperty", { f: VF_CL_VIEWANGLES_Z }, { f: 40 }],
+      ["setproperty", { f: VF_ANGLES_X }, { f: 5 }],
+    ],
+  });
+  const bytes = new Uint8Array(p.data);
+  const server = { hash: comBlockChecksum(bytes), size: bytes.length };
+  const saved = cl.viewangles.slice();
+  const drawn = (identity) =>
+    withIdentity(identity, () => {
+      cl.viewangles.fill(0);
+      csqcView.angles.fill(0);
+      try {
+        assert(clLoadCSProgsFrom(() => p.data), "didn't load");
+        const out = captured(() => clDrawCSQCHud(false, false));
+        return { out, aim: [...cl.viewangles], scene: csqcView.angles[0] };
+      } finally {
+        clShutdownCSProgs();
+        cl.viewangles.set(saved);
+      }
+    });
+
+  const simple = drawn({ hash: server.hash ^ 1, size: server.size });
+  assertJson(simple.aim, [0, 0, 0], "a HUD-only program can't turn the player");
+  assert(
+    simple.out.includes(
+      `PF_setproperty(${VF_CL_VIEWANGLES}): not allowed to access game properties`,
+    ) &&
+      simple.out.includes(
+        `PF_setproperty(${VF_CL_VIEWANGLES_Y}): not allowed to access game properties`,
+      ) &&
+      simple.out.includes(
+        `PF_setproperty(${VF_CL_VIEWANGLES_Z}): not allowed to access game properties`,
+      ),
+    simple.out,
+  );
+  assertEqual(simple.scene, 5, "but may turn its own scene");
+
+  const full = drawn(server);
+  assertJson(full.aim, [10, 30, 40], "the server's program can");
+  assertEqual(full.scene, 5);
+});
+
 Deno.test("csqc view: a HUD-only program is never given the view, and one with no DrawHud needs to be full", () => {
   const p = program({ CSQC_Init: [], CSQC_DrawHud: [], CSQC_UpdateView: [] });
   withIdentity({ hash: 1, size: 1 }, () => {
@@ -2116,6 +2234,34 @@ Deno.test("csqc view: a HUD-only program is never given the view, and one with n
     }
     assertEqual(clState.csqcUpdateView, null, "gone with the program");
   });
+});
+
+Deno.test("csqc view: only the server's program is given the player's aim in view_angles", () => {
+  const p = program({ CSQC_Init: [], CSQC_DrawHud: [] });
+  const bytes = new Uint8Array(p.data);
+  const server = { hash: comBlockChecksum(bytes), size: bytes.length };
+  const saved = cl.viewangles.slice();
+  const seen = (identity) =>
+    withIdentity(identity, () => {
+      cl.viewangles.set([12.5, 80, -3]);
+      try {
+        assert(clLoadCSProgsFrom(() => p.data), "didn't load");
+        clDrawCSQCHud(false, false);
+        const at = p.ofs.view_angles;
+        return [...clQcvm.prGlobalsFloat.subarray(at, at + 3)];
+      } finally {
+        clShutdownCSProgs();
+        cl.viewangles.set(saved);
+      }
+    });
+
+  // the server's first, so the HUD-only load can't keep its aim
+  assertJson(seen(server), [12.5, 80, -3], "the server's program");
+  assertJson(
+    seen({ hash: server.hash ^ 1, size: server.size }),
+    [0, 0, 0],
+    "a HUD-only program",
+  );
 });
 
 Deno.test("csqc view: an error in UpdateView unloads the program and the engine's list comes back", () => {
@@ -2852,7 +2998,7 @@ Deno.test("csqc info: cl_cmd is the program's GameCommand while it is loaded", (
 });
 
 Deno.test("csqc info: getlocaluserinfo and setlocaluserinfo keep to keys the player could set", () => {
-  const saved = ["_cl_name", "_cl_color", "_cl_rate"].map((n) => [
+  const saved = ["_cl_name", "topcolor", "bottomcolor", "_cl_rate"].map((n) => [
     n,
     cvarVariableString(n),
   ]);
@@ -2899,7 +3045,8 @@ Deno.test("csqc info: getlocaluserinfo and setlocaluserinfo keep to keys the pla
     };
     change([set("NAME", "Zed"), set("topcolor", "9"), set("bottomcolor", "2")]);
     assertEqual(cvarVariableString("_cl_name"), "Zed", "case folded");
-    assertEqual(cvarVariableString("_cl_color"), "146", "colours");
+    assertEqual(cvarVariableString("topcolor"), "9", "top colour");
+    assertEqual(cvarVariableString("bottomcolor"), "2", "bottom colour");
 
     // a value that would carry a second command stays one name
     change([set("name", 'a"; quit; "b')]);
@@ -2918,12 +3065,12 @@ Deno.test("csqc info: getlocaluserinfo and setlocaluserinfo keep to keys the pla
     ]);
     assert(refused.includes("can't be set"), refused);
     assert(!cvarVariableString("_cl_name").includes("evil"), "name kept");
-    assertEqual(cvarVariableString("_cl_color"), "146", "colours kept");
+    assertEqual(cvarVariableString("topcolor"), "9", "colours kept");
 
     // a downloaded program may set nothing
     const before = [
       cvarVariableString("_cl_name"),
-      cvarVariableString("_cl_color"),
+      cvarVariableString("topcolor"),
     ];
     const denied = change(
       [set("name", "Hacked"), set("topcolor", "1"), set("rate", "1000")],
@@ -2931,7 +3078,7 @@ Deno.test("csqc info: getlocaluserinfo and setlocaluserinfo keep to keys the pla
     );
     assert(denied.includes("can't be set"), denied);
     assertJson(
-      [cvarVariableString("_cl_name"), cvarVariableString("_cl_color")],
+      [cvarVariableString("_cl_name"), cvarVariableString("topcolor")],
       before,
       "a downloaded program changed the player's info",
     );
@@ -3056,10 +3203,11 @@ Deno.test("csqc info: a teleport turns the moves once, even for a program that s
     buttons: 0,
   });
   const teleport = (count) => {
-    const m = [svc_icaro_teleport, count];
+    // one turn, a TURN_SET: yaw 90
+    const m = [svc_icaro_teleport, count, 1, 0];
     const f = new DataView(new ArrayBuffer(4));
-    for (let i = 0; i < 3; i++) {
-      f.setFloat32(0, i === 1 ? 90 : 0, true);
+    for (const q of [0, 90, 0]) {
+      f.setFloat32(0, q, true);
       m.push(...new Uint8Array(f.buffer));
     }
     m.push(0, 64, 0); // the view's angles as sent
@@ -3644,7 +3792,7 @@ Deno.test("csqc consoles: con_printf makes one, con_getset reads it, and a click
     })
   );
   assertEqual(
-    out.replace("Programs occupy 2K.\n", ""),
+    withoutSize(out),
     "1|t||u||link|\\k\\v",
     "lines, name, no such console, next, last; then the one link click",
   );
@@ -3657,8 +3805,8 @@ Deno.test("csqc net: enablecsqc, a SendEntity entity, CSQC_Ent_Update and a send
   const registered = cmdFindCommand("enablecsqc")!;
   const pageHandler = registered.fn;
   registered.fn = hostEnableCsqcF;
-  const pageProgs = { ...progsDeps };
-  progsInstall({ ...pageProgs, sv, svs });
+  const pageTable = svQcvm.edictTable;
+  svQcvm.edictTable = sv;
   const saved = [cls.state, cls.signon, cls.demoplayback];
   cls.state = ca_connected;
   cls.demoplayback = false;
@@ -3745,7 +3893,7 @@ Deno.test("csqc net: enablecsqc, a SendEntity entity, CSQC_Ent_Update and a send
     });
   } finally {
     registered.fn = pageHandler;
-    progsInstall(pageProgs);
+    svQcvm.edictTable = pageTable;
     [cls.state, cls.signon, cls.demoplayback] = saved;
   }
 });
@@ -4065,9 +4213,7 @@ Deno.test("csqc skins: an entity wears what setcustomskin and applycustomskin gi
 // the connected server and on the game connection
 
 async function withPacketConnection(fn) {
-  const { prAppendString } = await import(
-    "../../../src/vm/progs.ts"
-  );
+  const { prAppendString } = await import("../../../src/vm/progs_strings.ts");
   const { hostTiming } = await import("../../../src/sim/frame_clock.ts");
   const saved = [cls.state, cls.signon, cls.demoplayback, cls.netcon];
   const realtime = hostTiming.realtime;
@@ -4209,12 +4355,6 @@ Deno.test("csqc checkextension answers from the client's list, and offers a name
     "EXT_CSQC_1",
     "DP_GFX_FONTS",
     "FTE_QC_CUSTOMSKINS",
-    "DP_QC_STRINGBUFFERS",
-    "DP_QC_CRC16",
-    "DP_QC_URI_ESCAPE",
-    "DP_QC_FS_SEARCH",
-    "DP_QC_FS_SEARCH_PACKFILE",
-    "DP_QC_WHICHPACK",
     "FTE_CSQC_SERVERBROWSER",
     "FTE_CSQC_ALTCONSOLES",
   ];

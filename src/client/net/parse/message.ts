@@ -4,18 +4,16 @@
 import { MAX_MODELS, MAX_SCOREBOARD, MAX_SOUNDS } from "../../../sim/limits.ts";
 import { conDPrintf, conPrintf } from "../../../console/print.ts";
 import {
+  MSG_ANGLE_8,
+  MSG_COORD_INT32_8,
   msgBeginReading,
   msgReadByte,
   msgReadLong,
   msgReadString,
+  msgState,
 } from "../../../net/msg_read.ts";
 import { msgWriteByte } from "../../../net/msg_write.ts";
 import { szClear } from "../../../net/sizebuf.ts";
-import {
-  MSG_ANGLE_8,
-  MSG_COORD_INT32_8,
-  msgState,
-} from "../../../net/msg_state.ts";
 import {
   comEnsureFile,
   comFileExists,
@@ -24,7 +22,7 @@ import {
   comReleaseDecoded,
   comReleaseOtherMaps,
 } from "../../../fs/game_files.ts";
-import { netPort } from "../../../net/framing.ts";
+import { keyDestMenu } from "../../../console/keys/keys.ts";
 import { clrLastHost } from "../reconnect.ts";
 import {
   recBeginCmd,
@@ -66,7 +64,6 @@ import {
   svc_cdtrack,
   svc_centerprint,
   svc_chokecount,
-  svc_clientdata,
   svc_cutscene,
   svc_damage,
   svc_deltapacketentities,
@@ -74,7 +71,9 @@ import {
   svc_finale,
   svc_fog,
   svc_foundsecret,
+  svc_icaro_baseline,
   svc_icaro_ext,
+  svc_icaro_static,
   svc_icaro_teleport,
   svc_intermission,
   svc_killedmonster,
@@ -150,7 +149,6 @@ import {
   clParseSvcCdtrack,
   clParseSvcCenterprint,
   clParseSvcChokecount,
-  clParseSvcClientdataIcaro,
   clParseSvcCutscene,
   clParseSvcDamage,
   clParseSvcDeltapacketentities,
@@ -163,7 +161,9 @@ import {
   clParseSvcFinale,
   clParseSvcFog,
   clParseSvcFoundsecret,
+  clParseSvcIcaroBaseline,
   clParseSvcIcaroExt,
+  clParseSvcIcaroStatic,
   clParseSvcIcaroTeleport,
   clParseSvcIntermission,
   clParseSvcKilledmonster,
@@ -175,7 +175,6 @@ import {
   clParseSvcPlayerinfo,
   clParseSvcPrint,
   clParseSvcSellscreen,
-  clParseSvcServersequence,
   clParseSvcSetangle,
   clParseSvcSetpause,
   clParseSvcSetview,
@@ -199,6 +198,7 @@ import {
   clParseSvcUpdatestatIcaro,
   clParseSvcVersionIcaro,
 } from "./svc.ts";
+import { clParseSvcServersequence, clSnapshotReset } from "./snapshot.ts";
 import {
   clParseSvcdpCsqcentitiesSized,
   clParseSvcfteCgamepacket,
@@ -555,8 +555,12 @@ function clDataFailed(why: string): void {
   const host = clrLastHost();
   // none after a local game's connect (clrRemember)
   if (host !== null && cls.demoplayback !== true) {
-    netPort.setKeyDestMenu();
-    netPort.connectionError(why, { host, kind: "failed", step: "data" });
+    keyDestMenu();
+    gameClientState.client?.connectionError(why, {
+      host,
+      kind: "failed",
+      step: "data",
+    });
   }
   clientHostCalls.hostError(why);
 }
@@ -775,7 +779,8 @@ const [clReaderNetquake, clReaderFitzquake, clReaderRmq] = clDemoReaders(
  * them, FitzQuake's *2 messages for the wide fields, Icaro's own svcs in the
  * engine layer (96 to 127, with the svc_icaro_ext escape) and the particle
  * effect messages. The server never sends fast updates, so 128 to 255 are
- * illegible (docs/design/protocol-design.md, "Two layers").
+ * illegible (docs/wiki/net.md, "Two layers"). What a game lays
+ * out its own way, such as svc_clientdata, is its profile's (clIcaroHandlers).
  */
 const clReaderIcaro: ClReader = {
   protocol: PROTOCOL_ICARO,
@@ -783,7 +788,6 @@ const clReaderIcaro: ClReader = {
   handlers: clBuildHandlers([
     ...clSharedHandlers(),
     [svc_updatestat, clParseSvcUpdatestatIcaro],
-    [svc_clientdata, clParseSvcClientdataIcaro],
     [svc_spawnbaseline, clParseSvcSpawnbaseline],
     [svc_spawnstatic, clParseSvcSpawnstatic],
     [svc_spawnstaticsound, clParseSvcSpawnstaticsound],
@@ -799,6 +803,8 @@ const clReaderIcaro: ClReader = {
     [svc_chokecount, clParseSvcChokecount],
     [svc_icaro_teleport, clParseSvcIcaroTeleport],
     [svc_icaro_ext, clParseSvcIcaroExt],
+    [svc_icaro_baseline, clParseSvcIcaroBaseline],
+    [svc_icaro_static, clParseSvcIcaroStatic],
     [svcdp_csqcentities, clParseSvcdpCsqcentitiesSized],
     [svcfte_cgamepacket, clParseSvcfteCgamepacket],
     [svcdp_precache, clParseSvcdpPrecache],
@@ -807,6 +813,16 @@ const clReaderIcaro: ClReader = {
     [svcdp_trailparticles, clParseSvcdpTrailparticles],
   ], clParseIllegible),
 };
+
+/**
+ * Icaro's table with the installed game profile's handlers over it. Built at
+ * each svc_serverinfo, not per message.
+ */
+function clIcaroHandlers(): SvcHandler[] {
+  const handlers = clReaderIcaro.handlers.slice();
+  for (const [svc, handler] of gameClientState.svcs) handlers[svc] = handler;
+  return handlers;
+}
 
 /**
  * What `playdemo` says of a recording of protocol 1015. Icaro recorded the
@@ -871,7 +887,7 @@ function clStreamProtocols(): string {
 }
 
 // The reader in use. Icaro's until a server says otherwise, as the server
-// writes it. Like the coordinate modes in msg_state.ts, it outlives
+// writes it. Like the coordinate modes in msg_read.ts, it outlives
 // clClearState (which zeroes cl.protocol) until the next svc_serverinfo or
 // svc_version.
 let clHandlers: SvcHandler[] = clReaderIcaro.handlers;
@@ -894,7 +910,8 @@ export function clSetProtocol(
   if (reader === null || (pext2 !== 0 && reader.fteHandlers === undefined)) {
     return false;
   }
-  clHandlers = pext2 !== 0 ? reader.fteHandlers! : reader.handlers;
+  if (reader === clReaderIcaro) clHandlers = clIcaroHandlers();
+  else clHandlers = pext2 !== 0 ? reader.fteHandlers! : reader.handlers;
   cl.protocol = protocol;
   clProtocolflags = flags;
   reader.setmodes(flags);
@@ -913,6 +930,7 @@ export function clParseServerMessage(): void {
   // cl.onground stays as the last svc_clientdata left it. id cleared it here;
   // QuakeSpasm and Ironwail (CL_ParseServerMessage) don't.
   clSetMoveack(-1);
+  clSnapshotReset();
 
   // parse the message
   msgBeginReading();

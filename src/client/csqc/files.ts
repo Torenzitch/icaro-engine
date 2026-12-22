@@ -34,7 +34,6 @@ import {
   pfFsize64,
   pfFwrite,
   pfRmtree,
-  prCloseFiles,
   prFilesSetFolder,
 } from "../../vm/builtins/files.ts";
 import {
@@ -48,9 +47,8 @@ import {
   pfSearchGetpackagename,
   pfSearchGetsize,
   pfWhichpack,
-  prSearchClear,
 } from "../../vm/builtins/search.ts";
-import { clQcvm } from "../../vm/progs_state.ts";
+import { clQcvm } from "../../vm/progs.ts";
 
 type Builtin = () => void;
 
@@ -96,11 +94,4 @@ export function csqcFilesSetDownloaded(hash: string | null): void {
     throw new Error("csqcFilesSetDownloaded: not a hash: " + hash);
   }
   prFilesSetFolder(clQcvm, hash === null ? null : "csqc/" + hash);
-}
-
-/** Closes the program's files and searches, and its folder rule: at unload. */
-export function csqcFilesClear(): void {
-  prCloseFiles(clQcvm);
-  prSearchClear(clQcvm);
-  prFilesSetFolder(clQcvm, null);
 }

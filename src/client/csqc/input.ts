@@ -8,8 +8,9 @@
  * Every builtin runs with the client's VM active (`prSwitchQCVM`). The
  * hooks that call into the program (the frame, the mouse) are in program.ts.
  * Deviations from Quakespasm-Spiked, each noted where it is: the program's
- * angles reach the wire, the physics run on the standard player hull, and
- * the cursor's `effective` mode is its request.
+ * angles reach the wire, a HUD-only program's getinputstate fills no
+ * globals, the physics run on the standard player hull, and the cursor's
+ * `effective` mode is its request.
  *
  * Origin: Quakespasm-Spiked Quake/pr_ext.c; Quakespasm-Spiked Quake/cl_input.c
  *
@@ -29,15 +30,16 @@ import {
 } from "../../vm/opcodes.ts";
 import { edFindGlobal } from "../../vm/edict.ts";
 import {
-  type Edict,
+  type Builtin,
   prGlobalFloat,
   prGlobalInt,
+  prGlobalStruct,
   prGlobalVector,
-  prProgToEdict,
   prSetGlobalFloat,
   prSetGlobalInt,
+  qcvm,
 } from "../../vm/progs.ts";
-import { type Builtin, prGlobalStruct, qcvm } from "../../vm/progs_state.ts";
+import { type Edict, prProgToEdict } from "../../vm/edict_mem.ts";
 import {
   FL_ONGROUND,
   MOVETYPE_BOUNCE,
@@ -52,10 +54,10 @@ import {
   clGetIncomingSequence,
   clGetOutgoingSequence,
   clientMove,
-  clientMovevars,
   clRunPlayerPhysics,
   PlayerState,
 } from "../predict/prediction.ts";
+import { clientMovevars } from "../predict/movevars.ts";
 import {
   BUTTON_JUMP,
   type PlayerMove,
@@ -67,7 +69,7 @@ import {
   pmGetOnGround,
   pmGetOnLadder,
   type PmUsercmd,
-} from "../../sim/pmove/pmove.ts";
+} from "../../sim/pmove/pmove_state.ts";
 import { pmAddWorldPhysents } from "../../sim/pmove/physents.ts";
 import { csqcWorld } from "./entities.ts";
 
@@ -132,14 +134,21 @@ const g = {
   servercommandframe: -1,
 };
 
+/** The program is the server's (`csqc.full`): getinputstate may fill `input_*` */
+let _full = false;
+
 /** The offset of the active VM's global name when it is one of types, or -1 */
 function globalOfs(name: string, ...types: number[]): number {
   const d = edFindGlobal(name);
   return d !== null && types.includes(d.type & ~DEF_SAVEGLOBAL) ? d.ofs : -1;
 }
 
-/** Finds the program's globals; the client's VM is active */
-export function csqcInputInit(): void {
+/**
+ * Finds the program's globals; the client's VM is active. full: the program
+ * is the server's (`csqc.full`)
+ */
+export function csqcInputInit(full: boolean): void {
+  _full = full;
   g.sequence = globalOfs("input_sequence", ev_float);
   g.servertime = globalOfs("input_servertime", ev_float);
   g.timelength = globalOfs("input_timelength", ev_float);
@@ -250,6 +259,12 @@ const _pending = newInputCmd();
  * Icaro takes the move once a tick, so the one in the making is built as
  * FTEQW does: the newest move's keys, the view's angles and the time since
  * it was sent.
+ *
+ * Deviation: a HUD-only program (not the server's) still gets 1 but no
+ * `input_*` globals, so it can't read the player's aim. Quakespasm-Spiked
+ * fills them for any program; FTEQW's CSQC_FindGlobals unlinks them for a
+ * program without game access (all but `input_timelength`, which Icaro
+ * leaves unwritten too).
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_cs_getinputstate
  * @see FTEQW engine/client/pr_csqc.c PF_cs_getinputstate
  */
@@ -290,7 +305,7 @@ function pfGetinputstate(): void {
     }
   }
 
-  if (valid) csqcInputToGlobals(c);
+  if (valid && _full === true) csqcInputToGlobals(c);
   prSetGlobalFloat(OFS_RETURN, valid ? 1 : 0);
 }
 

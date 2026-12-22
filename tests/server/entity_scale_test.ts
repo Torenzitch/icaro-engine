@@ -1,15 +1,15 @@
 // Entity scale (QuakeSpasm's U_SCALE and B_SCALE): the ENTSCALE_* encoding,
 // field defaults, and PROTOCOL_ICARO's fields that carry it and the think
 // moment, particle effects and pusher stop (PE_SCALE and the rest, PF_EXTEND,
-// B_SCALE and B_EMITEFFECT in protocol.ts), written by the server and read
+// B_SCALE in protocol.ts), written by the server and read
 // back by the real client parser. The 666/999 U_SCALE and B_SCALE reads are in
 // protocol_icaro_test.ts.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
 import { assert, assertEqual } from "../support/assert.ts";
-import { serverState } from "../support/server_state.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
-import { msgState } from "../../src/net/msg_state.ts";
+import { serverState, serverTable } from "../support/server_state.ts";
+import { qcvm } from "../../src/vm/progs.ts";
+import { msgState } from "../../src/net/msg_read.ts";
 
 // Bootstrap the client renderer graph in its established safe import order.
 await import("../../src/render/world_surfaces.ts");
@@ -45,17 +45,16 @@ const { clEntityScale } = await import(
 const { clResetPrediction } = await import(
   "../../src/client/predict/prediction.ts"
 );
-const { edClearEdict, edFree, prAllocEdicts, prExtfields } = await import(
+const { edClearEdict, edFree, prExtfields } = await import(
   "../../src/vm/edict.ts"
 );
-const { prSetStringsData } = await import("../../src/vm/progs.ts");
+const { prAllocEdicts } = await import("../../src/vm/progs_init.ts");
+const { prSetStringsData } = await import("../../src/vm/progs_strings.ts");
 const { Client, sv, svs } = await import("../../src/server/state.ts");
-const {
-  svEntScale,
-  svNotePusherThink,
-  svWriteEntitiesToClient,
-  svWritePlayersToClient,
-} = await import("../../src/server/entity_send.ts");
+const { svSnapshotBaseAge } = await import("../../src/server/entity_delta.ts");
+const { svEntScale, svWriteEntitiesToClient, svWritePlayersToClient } =
+  await import("../../src/server/entity_send.ts");
+const { svNotePusherThink } = await import("../../src/server/pusher_stop.ts");
 const { pfMakestatic } = await import(
   "../../src/server/builtins/server_builtins.ts"
 );
@@ -165,6 +164,7 @@ function clientParse(write, check) {
 function writeEmptyPacket(m, seq) {
   msgIo.msgWriteByte(m, svc_serversequence);
   msgIo.msgWriteLong(m, seq);
+  msgIo.msgWriteByte(m, 0); // no base
   msgIo.msgWriteByte(m, svc_packetentities);
   msgIo.msgWriteShort(m, 0);
 }
@@ -254,7 +254,7 @@ function withFields(fn) {
 // has acknowledged (`client.deltaSequence`, -1 for a full update)
 function makeWorld(scales, playerScale, setup) {
   const edicts = prAllocEdicts(8, 105);
-  serverState.sv = { maxEdicts: 8, numEdicts: 8, edicts };
+  serverState.sv = serverTable({ maxEdicts: 8, numEdicts: 8, edicts });
   sv.numEdicts = 8;
   sv.time = 1;
   sv.modelPrecache = ["", "maps/x.bsp", "progs/a.mdl", "progs/player.mdl"];
@@ -280,6 +280,7 @@ function makeWorld(scales, playerScale, setup) {
   const send = (seq) => {
     c.outgoingSequence = seq;
     const msg = makeMsg(MAX_MSGLEN);
+    msg.age = svSnapshotBaseAge(c);
     svWritePlayersToClient(c, edicts[1], pvs, msg);
     const players = msg.cursize;
     svWriteEntitiesToClient(c, edicts[1], pvs, msg);
@@ -298,6 +299,7 @@ const datagram = (seq, msg) => (m) => {
   msgIo.msgWriteFloat(m, sv.time);
   msgIo.msgWriteByte(m, svc_serversequence);
   msgIo.msgWriteLong(m, seq);
+  msgIo.msgWriteByte(m, msg.age);
   copyInto(m, msg);
 };
 
@@ -581,11 +583,16 @@ Deno.test("a pusher that keeps moving through its think is uncapped, and a datag
   });
 });
 
-Deno.test("a static carries its scale and emit effect after the alpha", () => {
+Deno.test("a static carries its scale and emit effect", () => {
   withServer(() => {
     const signon = makeMsg(1024);
     const edicts = prAllocEdicts(5, 105);
-    serverState.sv = { maxEdicts: 5, numEdicts: 5, edicts, signon };
+    serverState.sv = serverTable({
+      maxEdicts: 5,
+      numEdicts: 5,
+      edicts,
+      signon,
+    });
     sv.signon = signon;
     sv.signonBuffers = [signon];
     sv.numSignonBuffers = 1;
@@ -606,10 +613,11 @@ Deno.test("a static carries its scale and emit effect after the alpha", () => {
       }
     });
     qcvm.prGlobalsInt = globals;
-    // a plain static, then a byte for a scale, a short for an emit effect
-    assertEqual(sizes[1] - sizes[0], 1, "scale is a byte");
-    assertEqual(sizes[2] - sizes[0], 2, "an emit effect is a short");
-    assertEqual(sizes[3] - sizes[0], 3, "both");
+    // a plain static, then the third bits byte with a byte for a scale, a
+    // short for an emit effect
+    assertEqual(sizes[1] - sizes[0], 2, "scale is a byte");
+    assertEqual(sizes[2] - sizes[0], 3, "an emit effect is a short");
+    assertEqual(sizes[3] - sizes[0], 4, "both");
 
     clientParse((m) => copyInto(m, signon), () => {
       const n = cl.numStatics;

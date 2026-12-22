@@ -46,7 +46,7 @@ that two branches adding entries rarely touch the same lines:
   (`tools/fetch_data.js`) puts in `librequake/` of the data folder outside the
   repository (`$ICARO_DATA`, else `~/.quake/`). Nothing of it is in this
   repository or the deployed client
-  ([docs/librequake-content.md](docs/librequake-content.md) covers hosting).
+  ([docs/wiki/games.md](docs/wiki/games.md#librequake) covers hosting).
   Licence: models, textures, sounds and maps under the BSD 3-clause licence
   (`docs/COPYING` in the zip); the QuakeC, `progs.dat` and `pop.lmp` under the
   GPL-2 (`docs/misc-docs/COPYING`), as the zip's
@@ -57,7 +57,7 @@ that two branches adding entries rarely touch the same lines:
   `6b20b5bc4ea965ef1852b05670d043ca16148a0ecad4e63028121c8aebc268fe`, the same
   bytes as `gfx/palette.lmp` in id's `id1/pak0.pak`) and written into Icaro's
   own base pak by `deno task base-build`
-  ([docs/base-content.md](docs/base-content.md)). Quake content (textures,
+  ([docs/wiki/base-content.md](docs/wiki/base-content.md)). Quake content (textures,
   skins, fullbright and colour ranges) assumes it. The built client ships
   that pak (`static/icaro/icaro/pak0.pak`, built by `deno task client-build`).
   Licence: public domain, as John Carmack stated
@@ -96,7 +96,7 @@ Software's art.
   Icaro's own 8x8 console font (printable ASCII, drawn as text bitmaps for this
   repository, not traced from or copied from id's, LibreQuake's or any other
   font) and the code that draws `conchars`' other glyphs, `conback`, `backtile`,
-  `disc`, `net` and `turtle` ([docs/base-content.md](docs/base-content.md)).
+  `disc`, `net` and `turtle` ([docs/wiki/base-content.md](docs/wiki/base-content.md)).
   Icaro's own, under the repository's licence ([LICENSE](LICENSE)).
 - **Fonts:** no third-party font is shipped or loaded. The page's own text uses
   the browser's fonts, and the game's lettering comes from the loaded game data
@@ -129,8 +129,9 @@ rg -il 'ironwail|quakespasm|fitzquake|johnfitz' src server
 - **Ironwail, Andrei Drexler and its other authors.** Fixes, limits and whole
   features: the headers of `fog.ts`, `sky.ts`, `md5_mesh.ts`,
   `entity_alpha.ts`, `screen_warp.ts`, `gamma.ts`, `image.ts`,
-  `qc_sprintf.ts`, `default_cfg.ts`, `unicode_translit.js`, `output.ts` and
-  `waterfx_worklet.ts` cite it, as do comments elsewhere. Licence:
+  `qc_sprintf.ts`, `default_cfg.ts`, `unicode_translit.js`, `output.ts`,
+  `waterfx_worklet.ts` and `dlight_clusters.ts` (its clustered dynamic lights, at
+  commit d5979e2) cite it, as do comments elsewhere. Licence:
   [GPL version 2 or later](https://github.com/andrei-drexler/ironwail/blob/3fa96fe3a2119b17c7be4f7b747ea3e7c3c455aa/Quake/gl_fog.c#L1-L23)
   (file headers;
   [LICENSE.txt](https://github.com/andrei-drexler/ironwail/blob/3fa96fe3a2119b17c7be4f7b747ea3e7c3c455aa/LICENSE.txt)).
@@ -151,7 +152,7 @@ rg -il 'ironwail|quakespasm|fitzquake|johnfitz' src server
   (file header). Source:
   [sezero/quakespasm](https://github.com/sezero/quakespasm).
 - **Quakespasm-Spiked, Spike.** `alias.ts` and `brush.ts` cite it for two features (holey
-  alias skins and the water visibility check), `server_builtins.ts` for `infokey` and
+  alias skins and the water visibility check), `builtins/client.ts` for `infokey`, `server_builtins.ts` for
   the numbers of builtins #79 and #80, `physics.ts` and `builtins/core.ts` for
   rotating pushers only after `DP_SV_ROTATINGBMODEL` is asked for, and
   `server_init.ts` for the `sv_aim` default; `fte.ts` and `client/net/parse/` for
@@ -196,12 +197,12 @@ their licence texts into one file, `static/licences.txt`, which the launcher
 links. Under Deno, `three` is the
 same npm package (`npm:three`), and zip.js comes from jsDelivr.
 
-- **Three.js 0.187.0** (`three`, `three/webgpu`, `three/tsl`). The renderer
+- **Three.js 0.188.0** (`three`, `three/webgpu`, `three/tsl`). The renderer
   (`WebGPURenderer` with WebGL2 fallback and TSL `NodeMaterial`). Installed from
   npm (`deno.json`) and bundled & tree-shaken by Vite 8
   (Rolldown). Licence:
-  [MIT](https://github.com/mrdoob/three.js/blob/r187/LICENSE). Source:
-  [mrdoob/three.js](https://github.com/mrdoob/three.js/tree/r187).
+  [MIT](https://github.com/mrdoob/three.js/blob/r188/LICENSE). Source:
+  [mrdoob/three.js](https://github.com/mrdoob/three.js/tree/r188).
 - **lean-qr 2.7.4** (`lean-qr`), by David Evans. Makes the invite screen's QR
   code (`src/ui/menu/invite.ts`) in the page; it sends nothing. Installed from
   npm (`deno.json`) and bundled by Vite. Licence:
@@ -275,8 +276,7 @@ in this repository or the client. `apps/room-server/game_server.ts` imports no n
 package.
 
 - **MCP TypeScript SDK: `@modelcontextprotocol/server` and
-  `@modelcontextprotocol/core` 2.5.0.** Loaded by `apps/headless/agent_mcp.ts`
-  and `tools/dev/dev_mcp.ts`.
+  `@modelcontextprotocol/core` 2.5.0.** Loaded by `apps/headless/agent_mcp.ts`.
   Licence:
   [Apache-2.0](https://registry.npmjs.org/@modelcontextprotocol/server/2.5.0)
   per the packages' metadata; the repository's

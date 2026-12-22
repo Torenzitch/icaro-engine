@@ -6,16 +6,19 @@
 // @ts-nocheck: converted from JavaScript, not typed yet
 
 import { fileURLToPath } from "node:url";
-import { assertEqual } from "../support/assert.ts";
+import { assert, assertEqual } from "../support/assert.ts";
 import { TD_WithBasePak } from "../support/test_data.ts";
 import {
   headlessConnect,
+  headlessFrame,
   headlessInit,
   headlessRun,
 } from "../../apps/headless/host.ts";
+import * as agent from "../../apps/headless/agent/api.ts";
 import { contentGame } from "../../src/games/client_registry.ts";
 import { joinMenuPorts } from "../../src/ui/menu/join.ts";
 import { cbufAddText } from "../../src/console/cmd.ts";
+import { WS_CHANNEL_RELIABLE } from "../../src/net/framing.ts";
 import { cl, cls } from "../../src/client/session.ts";
 import { ca_connected, SIGNONS } from "../../src/host/client_port.ts";
 import {
@@ -97,6 +100,98 @@ async function startRoom(pak, port) {
   return { log: () => log, conLog, stop };
 }
 
+/** A way to the room on which every byte is ms late, each way, in order */
+function lagProxy(port, ms) {
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const conns = [];
+  const forward = async (from, to) => {
+    const writer = to.writable.getWriter();
+    let written = Promise.resolve();
+    try {
+      for await (const chunk of from.readable) {
+        const due = performance.now() + ms;
+        written = written.then(async () => {
+          const wait = Math.max(0, due - performance.now());
+          await new Promise((resolve) => setTimeout(resolve, wait));
+          await writer.write(chunk);
+        }).catch(() => {}); // closed
+      }
+    } catch {
+      // closed
+    }
+    await written;
+  };
+  const accept = async () => {
+    for await (const near of listener) {
+      const far = await Deno.connect({ hostname: "127.0.0.1", port });
+      conns.push(near, far);
+      forward(near, far);
+      forward(far, near);
+    }
+  };
+  accept();
+  const close = () => {
+    listener.close();
+    for (const conn of conns) {
+      try {
+        conn.close();
+      } catch {
+        // already closed
+      }
+    }
+  };
+  return { port: listener.addr.port, close };
+}
+
+/**
+ * Holds back the client's reliable messages while its unreliable ones pass, as
+ * WebRTC's two channels can. Set send or receive to the ms each way, swallow to
+ * text whose reliable messages never leave, and lagRate to the `rate` question,
+ * counted from 1, that leaves 300 ms late.
+ */
+function slowReliable() {
+  const Real = globalThis.WebSocket;
+  const hold = { send: 0, receive: 0, swallow: "", lagRate: 0 };
+  // messages held back on receive arrive in the order they came, and by
+  // hold.release at the latest
+  hold.release = Infinity;
+  let arrived = Promise.resolve();
+  let waiting = 0;
+  const reliable = (data) => new Uint8Array(data)[0] === WS_CHANNEL_RELIABLE;
+  globalThis.WebSocket = class extends Real {
+    send(data) {
+      if (!reliable(data)) return super.send(data);
+      const text = new TextDecoder().decode(data);
+      if (hold.swallow !== "" && text.includes(hold.swallow)) return;
+      const late = text.includes("rate\0") && --hold.lagRate === 0;
+      const ms = late ? 300 : hold.send;
+      if (ms === 0) return super.send(data);
+      const copy = data.slice(); // the driver reuses its buffer
+      setTimeout(() => {
+        if (this.readyState === Real.OPEN) super.send(copy);
+      }, ms);
+    }
+    set onmessage(handler) {
+      super.onmessage = handler === null ? null : (event) => {
+        if (!reliable(event.data)) return handler(event);
+        if (hold.receive === 0 && waiting === 0) return handler(event);
+        const due = performance.now() + hold.receive;
+        waiting++;
+        arrived = arrived.then(async () => {
+          while (performance.now() < Math.min(due, hold.release)) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+
+          waiting--;
+          handler(event);
+        });
+      };
+    }
+  };
+  hold.restore = () => globalThis.WebSocket = Real;
+  return hold;
+}
+
 const ackedOrigin = () =>
   clGetFrame(clGetIncomingSequence()).playerstate.origin;
 
@@ -106,6 +201,8 @@ Deno.test("a headless client joins a room over WebSocket, moves and predicts", a
   await TD_WithBasePak(async (pak) => {
     const port = freePort();
     const room = await startRoom(pak, port);
+    let lag = null;
+    const slow = slowReliable();
     try {
       assertEqual(
         room.log().includes(
@@ -159,12 +256,94 @@ Deno.test("a headless client joins a room over WebSocket, moves and predicts", a
       await headlessRun(10, () => cls.signon === SIGNONS);
       assertEqual(cls.signon, SIGNONS, "signed on again");
       assertEqual(cls.state, ca_connected, "connected again");
+
+      // the agent's cmd waits for a distant server's reply
+      lag = lagProxy(port, 150);
+      cbufAddText("disconnect\n");
+      await headlessRun(0.2);
+      await headlessConnect("ws://127.0.0.1:" + lag.port);
+      await headlessRun(10, () => cls.signon === SIGNONS);
+      agent.agentAttach("realtime");
+      const frames = setInterval(headlessFrame, 16);
+      try {
+        const assertPing = async () => {
+          const ping = await agent.agentCommand("ping");
+          assert(ping.includes("Client ping times:"), "ping: " + ping);
+          assert(!ping.includes("Current rate"), "ping: " + ping);
+          assertEqual(await agent.agentCommand("echo next"), "msg: next");
+        };
+        await assertPing();
+
+        // setting the rate and naming the command ask the server nothing
+        assertEqual(await agent.agentCommand("cmd rate 100000"), "");
+        assertEqual(
+          await agent.agentCommand("echo cmd rate"),
+          "msg: cmd rate",
+        );
+        await assertPing();
+
+        // a command that asks the rate itself keeps its answer
+        const rate = await agent.agentCommand("cmd rate");
+        assert(/^msg: Current rate is \d+$/.test(rate), "rate: " + rate);
+
+        // moves overtake the command, then their acks overtake its reply
+        cbufAddText("disconnect\n");
+        await headlessRun(0.2);
+        await headlessConnect("ws://127.0.0.1:" + port);
+        await headlessRun(10, () => cls.signon === SIGNONS);
+        slow.send = 300;
+        await assertPing();
+        slow.send = 0;
+        // the command's own reply doesn't end the wait for cmd's, which is
+        // the second question here
+        slow.lagRate = 2;
+        const slowRate = await agent.agentCommand("cmd rate");
+        assert(
+          /^msg: Current rate is \d+$/.test(slowRate),
+          "rate: " + slowRate,
+        );
+        assertEqual(await agent.agentCommand("echo next"), "msg: next");
+        slow.receive = 300;
+        await assertPing();
+        slow.receive = 0;
+
+        // answers later than cmd waits don't end the next call's wait early
+        slow.receive = 16000;
+        for (let i = 0; i < 2; i++) {
+          const late = await agent.agentCommand("ping");
+          assert(late.includes("agent: no answer from the server"), late);
+        }
+        slow.receive = 0;
+        // what is still held comes in during the next call
+        slow.release = performance.now() + 1000;
+        const next = await agent.agentCommand("ping");
+        assertEqual(
+          next.split("Client ping times:").length,
+          3,
+          "both replies: " + next,
+        );
+        assert(!next.includes("Current rate"), "next: " + next);
+        assertEqual(await agent.agentCommand("echo next"), "msg: next");
+
+        // a mod that swallows the question, as SV_ParseClientCommand can
+        slow.swallow = "rate\0";
+        const swallowed = await agent.agentCommand("ping");
+        assert(
+          swallowed.includes("agent: no answer from the server yet"),
+          "swallowed: " + swallowed,
+        );
+      } finally {
+        clearInterval(frames);
+        agent.agentDetach();
+      }
     } finally {
       // Close the client's socket before the room goes, pass or fail
       if (cls.state === ca_connected) {
         cbufAddText("-forward\ndisconnect\n");
         await headlessRun(0.2);
       }
+      slow.restore();
+      lag?.close();
       await room.stop();
     }
   });

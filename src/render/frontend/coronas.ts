@@ -9,7 +9,7 @@ import type {
   ViewRecord,
 } from "../../platform/ports/scene_port.ts";
 import type { RenderFrame } from "../../platform/ports/view_port.ts";
-import type { CvarDesc } from "../../platform/vid_state.ts";
+import type { CvarDesc } from "../../platform/cvar_desc.ts";
 import type { DLight } from "../../sim/entity_types.ts";
 import { MAX_DLIGHTS } from "../../sim/limits.ts";
 import type { Vec3Read } from "../../sim/mathlib.ts";
@@ -118,7 +118,7 @@ export function coronasFill(
 
   for (let i = 0; i < MAX_DLIGHTS && shown < cap; i++) {
     const l = clDlights[i];
-    // rAddDynamicLights stops where rad - dist falls to minlight
+    // rAddDynamicLights (and the shader, with r_dlightpixel) stops where rad - dist falls to minlight
     if (
       l === undefined || l.die < time || l.radius <= 0 ||
       l.radius - l.minlight <= 0

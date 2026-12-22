@@ -7,28 +7,37 @@ import {
   CONTENTS_SOLID,
   CONTENTS_WATER,
 } from "../../src/sim/model/bspfile.ts";
+import { inLadder, svEntityContents } from "../../src/sim/world_contents.ts";
 import {
-  inLadder,
   svClearWorld,
-  svEntityContents,
+  svLinkEdict,
+  svMoveInto,
+  svTestEntityPosition,
+} from "../../src/sim/world.ts";
+import {
   svHullForBox,
   svHullPointContents,
   svInitBoxHull,
-  svLinkEdict,
-  svMove,
   svRecursiveHullCheck,
-  svTestEntityPosition,
-} from "../../src/sim/world.ts";
-import { MOVE_MISSILE, Trace } from "../../src/sim/trace.ts";
+} from "../../src/sim/world_hull.ts";
+import { svUnlinkEdict } from "../../src/sim/world_link.ts";
+import {
+  MOVE_MISSILE,
+  MOVE_NOMONSTERS,
+  MOVE_NORMAL,
+  Trace,
+} from "../../src/sim/trace.ts";
 import { World } from "../../src/sim/world_state.ts";
 import { OP_CALL0, OP_DONE } from "../../src/vm/opcodes.ts";
-import { edFree, prAllocEdicts } from "../../src/vm/edict.ts";
+import { edFree } from "../../src/vm/edict.ts";
+import { prAllocEdicts } from "../../src/vm/progs_init.ts";
 import {
   SOLID_BBOX,
   SOLID_BSP,
   SOLID_BSPTRIGGER,
   SOLID_CORPSE,
   SOLID_NOT,
+  SOLID_PORTAL,
   SOLID_SLIDEBOX,
   SOLID_TRIGGER,
 } from "../../src/sim/limits.ts";
@@ -39,7 +48,7 @@ import {
   MOVETYPE_PUSH,
 } from "../../src/sim/edict_constants.ts";
 import { serverState } from "../support/server_state.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
+import { qcvm } from "../../src/vm/progs.ts";
 import { hullNode, makeHull } from "../support/hull.ts";
 import { statementCode } from "../support/synthetic_progs.ts";
 await import("../support/server_calls.ts");
@@ -642,7 +651,7 @@ Deno.test("SV_RecursiveHullCheck stops at the start for a NaN end instead of han
 // A point trace along +x from the origin
 function traceAlongX(passedict = null) {
   const zero = new Float32Array(3);
-  return svMove(
+  return svMoveInto(
     sv.world,
     zero,
     zero,
@@ -650,6 +659,7 @@ function traceAlongX(passedict = null) {
     new Float32Array([200, 0, 0]),
     0, // MOVE_NORMAL
     passedict,
+    new Trace(),
   );
 }
 
@@ -857,7 +867,7 @@ Deno.test("a trace that starts inside an entity keeps a nearer hit, whichever is
       const name = doorFirst ? "door linked first" : "floor linked first";
       const start = new Float32Array(3);
       const end = new Float32Array([200, 0, 0]);
-      const trace = svMove(
+      const trace = svMoveInto(
         sv.world,
         start,
         mover.v.mins,
@@ -865,6 +875,7 @@ Deno.test("a trace that starts inside an entity keeps a nearer hit, whichever is
         end,
         0,
         mover,
+        new Trace(),
       );
       assert(trace.ent === floor, `${name}: the floor`);
       assertNear(trace.fraction, 0.42, 0.002, `${name}: fraction`);
@@ -873,7 +884,7 @@ Deno.test("a trace that starts inside an entity keeps a nearer hit, whichever is
       assert(trace.startsolid, `${name}: still starts inside the door`);
 
       // and out of the door and away from the floor, nothing stops it
-      const away = svMove(
+      const away = svMoveInto(
         sv.world,
         start,
         mover.v.mins,
@@ -881,6 +892,7 @@ Deno.test("a trace that starts inside an entity keeps a nearer hit, whichever is
         new Float32Array([-50, 0, 0]),
         0,
         mover,
+        new Trace(),
       );
       assertEqual(away.fraction, 1, `${name}: free to leave`);
       assert(away.ent === door, `${name}: the door, as it starts inside it`);
@@ -908,7 +920,7 @@ Deno.test("a missile that starts inside a monster's box still touches it with a 
     setBox(wall, [40, 0, 0], 4);
     wall.v.solid = SOLID_BBOX;
     for (const e of [wall, monster]) svLinkEdict(sv.world, e, false);
-    const trace = svMove(
+    const trace = svMoveInto(
       sv.world,
       missile.v.origin,
       missile.v.mins,
@@ -916,6 +928,7 @@ Deno.test("a missile that starts inside a monster's box still touches it with a 
       new Float32Array([110, 0, 0]),
       MOVE_MISSILE,
       missile,
+      new Trace(),
     );
     assert(trace.startsolid, "starts inside the expanded box");
     assert(trace.ent === monster, "names the monster, as id's does");
@@ -968,9 +981,27 @@ Deno.test("two worlds link their own edicts: a trace in one never meets the othe
 
     const zero = new Float32Array(3);
     const end = new Float32Array([200, 0, 0]);
-    const here = svMove(sv.world, zero, zero, zero, end, 0, null);
+    const here = svMoveInto(
+      sv.world,
+      zero,
+      zero,
+      zero,
+      end,
+      0,
+      null,
+      new Trace(),
+    );
     assertEqual(here.ent, ent, "the server's world meets it");
-    const there = svMove(other, zero, zero, zero, end, 0, null);
+    const there = svMoveInto(
+      other,
+      zero,
+      zero,
+      zero,
+      end,
+      0,
+      null,
+      new Trace(),
+    );
     assertEqual(there.ent, null, "the other world doesn't");
     assertEqual(there.fraction, 1, "and the move runs its length");
     assertEqual(
@@ -978,5 +1009,229 @@ Deno.test("two worlds link their own edicts: a trace in one never meets the othe
       null,
       "its area queries find nothing either",
     );
+  });
+});
+
+/**
+ * A world solid from x 128 on (hull 0; hull 1 from 112), with edict 1 a
+ * portal on the wall's face, facing -x, its box just behind the face
+ * (FTEQW's SOLID_PORTAL)
+ */
+function setupPortalWall(impulse = 128) {
+  const wall = (dist, clipMins) =>
+    makeHull({
+      firstclipnode: 0,
+      lastclipnode: 0,
+      clipnodes: [
+        {
+          planenum: 0,
+          children: new Int16Array([CONTENTS_SOLID, CONTENTS_EMPTY]),
+        },
+      ],
+      planes: [{ type: 0, dist, normal: new Float32Array([1, 0, 0]) }],
+      clipMins,
+    });
+  const edicts = setupWorld(4);
+  const worldmodel = {
+    type: 0,
+    hulls: [
+      wall(128, new Float32Array(3)),
+      wall(112, new Float32Array([-16, -16, -24])),
+      wall(96, new Float32Array([-32, -32, -24])),
+    ],
+    mins: new Float32Array([-4096, -4096, -4096]),
+    maxs: new Float32Array([4096, 4096, 4096]),
+  };
+  sv.models[1] = worldmodel;
+  sv.worldmodel = worldmodel;
+  edicts[0].v.solid = SOLID_BSP;
+  edicts[0].v.modelindex = 1;
+  svClearWorld(sv.world);
+  const portal = edicts[1];
+  portal.v.origin.set([128, 0, 0]);
+  portal.v.angles.set([0, 180, 0]);
+  portal.v.mins.set([0, -32, -32]);
+  portal.v.maxs.set([8, 32, 32]);
+  portal.v.solid = SOLID_PORTAL;
+  portal.v.impulse = impulse;
+  svLinkEdict(sv.world, portal, false);
+  return { world: edicts[0], portal, box: edicts[2] };
+}
+
+function traceAt(y, type, passedict = null) {
+  const zero = new Float32Array(3);
+  return svMoveInto(
+    sv.world,
+    new Float32Array([0, y, 0]),
+    zero,
+    zero,
+    new Float32Array([200, y, 0]),
+    type,
+    passedict,
+    new Trace(),
+  );
+}
+
+Deno.test("a trace into a wall passes into a portal's hole and hits the portal", () => {
+  withSavedServer(() => {
+    const { world, portal } = setupPortalWall();
+    for (const type of [MOVE_NORMAL, MOVE_NOMONSTERS]) {
+      const trace = traceAt(0, type);
+      assert(trace.ent === portal, `type ${type}: names the portal`);
+      assertNear(trace.endpos[0], 128, 0.1, `type ${type}: at its face`);
+      assert(!trace.startsolid && !trace.allsolid, `type ${type}: clear`);
+    }
+
+    // beside the hole, where a box would not fit, the wall still stops it
+    const beside = traceAt(50, MOVE_NORMAL);
+    assert(beside.ent === world, "beside the hole: the wall");
+    assertNear(beside.endpos[0], 128, 0.1, "beside the hole: at the wall");
+
+    svUnlinkEdict(portal);
+    assert(traceAt(0, MOVE_NORMAL).ent === world, "unlinked: the wall");
+  });
+});
+
+Deno.test("a portal with no size cuts no hole", () => {
+  withSavedServer(() => {
+    const { world } = setupPortalWall(0);
+    assert(traceAt(0, MOVE_NORMAL).ent === world, "the wall stops it");
+  });
+});
+
+Deno.test("a box half in a portal's hole is not stuck in the wall", () => {
+  withSavedServer(() => {
+    for (const impulse of [128, 0]) {
+      const { world, box } = setupPortalWall(impulse);
+      box.v.origin.set([120, 0, 0]);
+      box.v.mins.set([-16, -16, -24]);
+      box.v.maxs.set([16, 16, 32]);
+      box.v.solid = SOLID_SLIDEBOX;
+      svLinkEdict(sv.world, box, false);
+      const stuck = svTestEntityPosition(sv.world, box);
+      if (impulse === 0) {
+        assert(stuck === world, "no hole: stuck in the wall");
+      } else {
+        assert(stuck === null, `in the hole: not stuck (${stuck?.index})`);
+      }
+    }
+  });
+});
+
+Deno.test("a portal is skipped once made something else without relinking", () => {
+  withSavedServer(() => {
+    const { world, portal } = setupPortalWall();
+    portal.v.solid = SOLID_NOT;
+    assert(traceAt(0, MOVE_NORMAL).ent === world, "the wall stops it");
+  });
+});
+
+Deno.test("a portal's brushes are clipped by a box trace's origin only", () => {
+  withSavedServer(() => {
+    for (const solid of [SOLID_PORTAL, SOLID_BSP]) {
+      const edicts = setupWorld(4);
+      const ent = edicts[1];
+      ent.v.origin.set([150, 0, 0]);
+      ent.v.mins.set([0, -64, -64]);
+      ent.v.maxs.set([64, 64, 64]);
+      ent.v.solid = solid;
+      ent.v.modelindex = 2;
+      sv.models[2] = halfSpaceModel();
+      svLinkEdict(sv.world, ent, false);
+      const trace = svMoveInto(
+        sv.world,
+        new Float32Array([0, 0, 0]),
+        new Float32Array([-16, -16, -16]),
+        new Float32Array([16, 16, 16]),
+        new Float32Array([200, 0, 0]),
+        MOVE_NORMAL,
+        null,
+        new Trace(),
+      );
+      assert(trace.ent === ent, `solid ${solid}: hits it`);
+      // the fixture's hulls aren't grown for a box, so a box clips 16 past
+      const at = solid === SOLID_PORTAL ? 150 : 166;
+      assertNear(trace.endpos[0], at, 0.1, `solid ${solid}: where`);
+    }
+  });
+});
+
+Deno.test("an entity in a portal's hole still blocks a trace", () => {
+  withSavedServer(() => {
+    const { box } = setupPortalWall();
+    const block = sv.edicts[3];
+    block.v.origin.set([112, 50, 0]);
+    block.v.mins.set([-8, -8, -8]);
+    block.v.maxs.set([8, 8, 8]);
+    block.v.solid = SOLID_BBOX;
+    svLinkEdict(sv.world, block, false);
+    box.v.mins.set([-16, -16, -24]);
+    box.v.maxs.set([16, 16, 32]);
+    box.v.solid = SOLID_SLIDEBOX;
+    // from inside the wall, in the hole, sideways into the block
+    for (const x of [111.9, 120]) {
+      box.v.origin.set([x, 0, 0]);
+      svLinkEdict(sv.world, box, false);
+      const trace = svMoveInto(
+        sv.world,
+        box.v.origin,
+        box.v.mins,
+        box.v.maxs,
+        new Float32Array([x, 40, 0]),
+        MOVE_NORMAL,
+        box,
+        new Trace(),
+      );
+      assert(trace.ent === block, `x ${x}: the block (${trace.ent?.index})`);
+      assertNear(trace.endpos[1], 26, 0.1, `x ${x}: at the block`);
+    }
+  });
+});
+
+Deno.test("a point trace crosses a portal's plane, or ends in its hole", () => {
+  withSavedServer(() => {
+    const { portal } = setupPortalWall();
+    portal.v.mins.fill(0);
+    portal.v.maxs.fill(0);
+    svLinkEdict(sv.world, portal, false);
+    const crossing = traceAt(0, MOVE_NORMAL);
+    assert(crossing.ent === portal, "crossing: the portal");
+    assertNear(crossing.endpos[0], 128.125, 0.01, "crossing: just behind");
+
+    // into the hole, short of the plane: nothing stops it
+    const zero = new Float32Array(3);
+    const short = svMoveInto(
+      sv.world,
+      new Float32Array([0, 0, 0]),
+      zero,
+      zero,
+      new Float32Array([128.1, 0, 0]),
+      MOVE_NORMAL,
+      null,
+      new Trace(),
+    );
+    assertEqual(short.fraction, 1, "short: the whole way");
+    assert(short.ent === null, `short: hits nothing (${short.ent?.index})`);
+  });
+});
+
+Deno.test("a box in a portal's hole stops at its side", () => {
+  withSavedServer(() => {
+    const { world } = setupPortalWall();
+    const trace = svMoveInto(
+      sv.world,
+      new Float32Array([120, 0, 0]),
+      new Float32Array([-16, -16, -24]),
+      new Float32Array([16, 16, 32]),
+      new Float32Array([120, 100, 0]),
+      MOVE_NORMAL,
+      null,
+      new Trace(),
+    );
+    // the hole's side, 24 in from its edge, is the box's 16 and 8 to spare
+    assert(trace.ent === world, "the wall");
+    assert(!trace.startsolid && !trace.allsolid, "not stuck");
+    assertNear(trace.endpos[1], 40, 0.01, "at the side");
+    assertNear(trace.plane.normal[1], -1, 1e-6, "facing back");
   });
 });

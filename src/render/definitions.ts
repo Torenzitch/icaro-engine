@@ -12,7 +12,8 @@ import {
   GL_NEAREST_MIPMAP_NEAREST,
   glTexFilter,
 } from "./shared/texture_filter.ts";
-import { type CvarDesc, vidState } from "../platform/vid_state.ts";
+import { vidState } from "../platform/vid_state.ts";
+import type { CvarDesc } from "../platform/cvar_desc.ts";
 import type { BrushSkyFace } from "./brush_meshes.ts";
 import type { Node } from "three/webgpu";
 import { gl_max_size } from "./shared/cvars.ts";
@@ -91,8 +92,8 @@ interface SkyGeometryCache {
 
 /**
  * What sky_chain.ts rDrawSkySurfaces reads of a sky surface (a geometry a
- * layer, none once disposed) and the meshes it caches on it: a world surface
- * (rBuildWorldSky), or a brush entity's face moved into world space.
+ * layer, none once disposed) and the meshes it caches on it: a brush entity's
+ * face moved into world space. The world's sky is one batch (rBuildWorldSky).
  */
 export interface SkySurface {
   _skyGeoCache?: SkyGeometryCache | null;

@@ -8,7 +8,7 @@
 
 import { assert } from "../support/assert.ts";
 import { CONTENTS_EMPTY, CONTENTS_SOLID } from "../../src/sim/model/bspfile.ts";
-import { prAllocEdicts } from "../../src/vm/edict.ts";
+import { prAllocEdicts } from "../../src/vm/progs_init.ts";
 import { SOLID_BSP, SOLID_SLIDEBOX } from "../../src/sim/limits.ts";
 import { sv } from "../../src/server/state.ts";
 import {
@@ -20,7 +20,7 @@ import {
 } from "../../src/sim/edict_constants.ts";
 import { svClearWorld, svLinkEdict } from "../../src/sim/world.ts";
 import { svCheckBottom, svNewChaseDir } from "../../src/server/monster_move.ts";
-import { svClientThink } from "../../src/server/player.ts";
+import { svClientThink } from "../../src/server/client_think.ts";
 import { serverState } from "../support/server_state.ts";
 import { SV_TestState } from "../support/sv_test_state.ts";
 import { monsterMoveDeps } from "../../src/server/monster_move.ts";
@@ -186,7 +186,7 @@ function frictionSpeedAt(originX, below) {
     svLinkEdict(sv.world, player, false);
 
     const cmd = { forwardmove: 0, sidemove: 0, upmove: 0 };
-    const client = { edict: player, cmd };
+    const client = { edict: player, cmd, pmove: {}, move: {} };
     const restore = SV_TestState({ player: player });
     try {
       svClientThink(client);

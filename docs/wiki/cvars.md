@@ -21,26 +21,29 @@ when a default differs.
 
 ## What is missing
 
-In December 2026 Icaro registered 310 cvars, counted from a running engine and
-the modules' exports. GLQuake declares 179, QuakeSpasm 229 and Ironwail 294;
-Icaro has 230 of the 365 names they have between them. 80 of Icaro's are its own
-or come from Quakespasm-Spiked, DarkPlaces or FTEQW.
+In December 2026 Icaro registered 323 cvars, counted from a running engine (the
+page's registry, which also holds the server Worker's). GLQuake declares 179
+(its Windows GL Release build), QuakeSpasm 229 and Ironwail 294; Icaro has 235
+of the 365 names they have between them. 88 of Icaro's are its own or come from
+Quakespasm-Spiked, DarkPlaces or FTEQW.
 
-All of the cvars that id shares with QuakeSpasm or Ironwail are there. The rest
-of id's are in the not-planned rows below. These are the cvars of QuakeSpasm and
+All of the cvars that id shares with QuakeSpasm or Ironwail are there except
+`_cl_color`, a command here as in Quakespasm-Spiked. The rest of id's are in the
+not-planned rows below. These are the cvars of QuakeSpasm and
 Ironwail that Icaro lacks:
 
 | Cvar | From | Status | Notes |
 | --- | --- | --- | --- |
 | `r_drawflat` | id, QS | missing | see [renderer](renderer.md) |
-| Sky: `r_fastsky`, `r_skyalpha`, `r_oldskyleaf`, `r_skywind`, `r_sky_quality` | QS, IW | missing | configs and map readmes set `r_fastsky` and `r_oldskyleaf` |
-| Water: `r_oldwater`, `r_waterquality` | QS, IW | missing | |
+| `r_sky_quality` | QS | not planned | the sky is worked out for each pixel, so there is no grid to tune |
+| `r_waterquality` | QS | not planned | liquids are warped for each pixel, so there is no warp image to tessellate |
 | Other drawing: `gl_zfix`, `r_lightmapwide`, `r_quadparticles`, `r_vfog`, `r_dither`, `gl_lodbias`, `gl_compress_textures`, `external_textures` | QS, IW | missing | |
 | `r_stereo*` | QS | missing | |
 | `r_alphasort`, `r_oit` | IW | not planned | Three.js sorts see-through surfaces ([renderer](renderer.md)) |
 | Debug views: `r_showbboxes_*`, `r_showfields*`, `r_showskel` | IW | missing | |
 | Ironwail's software look: `r_softemu_*` | IW | missing | |
 | `gl_texturemode` | QS, IW | partial | a command, as in id, so it isn't saved and has no value to complete |
+| `_cl_color` | id, QS, IW | partial | a command, as in QSS, so it isn't saved as `_cl_color`: the saved `topcolor` and `bottomcolor` hold the colours ([console](console.md)) |
 | Screen: `scr_conwidth`, `scr_showspeed`, `scr_centerprintbg`, `scr_conbrightness`, `scr_infoscale`, `scr_menubgalpha`, `scr_menubgstyle`, `scr_pixelaspect`, `scr_demobar_timeout`, `fov_adapt`, `cl_screenshotname` | QS, IW | missing | `scr_conscale` stands in for `scr_conwidth` |
 | Ironwail's menus: `ui_*` | IW | missing | |
 | Client and host: `cl_startdemos`, `cl_startmenu`, `cl_confirmquit`, `cl_mwheelpitch`, `cl_titlestats`, `devstats`, `map_checks` | QS, IW | missing | |

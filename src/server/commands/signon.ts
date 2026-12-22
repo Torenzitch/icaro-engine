@@ -2,7 +2,7 @@
 // Server. prespawn, spawn and begin.
 
 import { sysFloatTime, sysPrintf } from "../../platform/sys.ts";
-import { conPrintf } from "../../console/print.ts";
+import { conDPrintf, conPrintf } from "../../console/print.ts";
 import {
   msgWriteAngle,
   msgWriteByte,
@@ -33,10 +33,15 @@ import {
   STAT_TOTALMONSTERS,
   STAT_TOTALSECRETS,
 } from "../../sim/limits.ts";
-import { prEdictNum, prEdictToProg, prNumForEdict } from "../../vm/progs.ts";
+import {
+  prEdictNum,
+  prEdictToProg,
+  prNumForEdict,
+} from "../../vm/edict_mem.ts";
+import { prGlobalStruct } from "../../vm/progs.ts";
 import { prExecuteProgram } from "../../vm/exec.ts";
 import { prParmKey } from "../../vm/progdefs.ts";
-import { edNewString } from "../../vm/edict.ts";
+import { edNewString } from "../../vm/edict_text.ts";
 import { svWriteClientdataToMessage } from "../../server/client_data.ts";
 import {
   type Client,
@@ -47,7 +52,6 @@ import {
   svs,
   svUser,
 } from "../../server/state.ts";
-import { qcvm } from "../../vm/progs_state.ts";
 import {
   type CmdExecutionContext,
   srcCommand,
@@ -69,6 +73,16 @@ export function hostPreSpawnF(ctx: CmdExecutionContext) {
     return;
   }
   if (svTakeSignonAnswer(hostClient) === false) return;
+  // Deviation: a second prespawn would rewind the stage, and the guest could
+  // spawn again: ClientConnect and PutClientInServer rerun, "entered the
+  // game" is said twice and a rejoining player's kept state is reset. Every
+  // path that sends the serverinfo sets the stage to 0 first. Keep this after
+  // svTakeSignonAnswer, as for spawn and begin.
+  if (hostClient.signon.stage !== 0) {
+    conDPrintf("Prespawn not valid -- already taken\n");
+    return;
+  }
+  hostClient.signon.stage = 1;
 
   // johnfitz/Ironwail: SV_SendClientMessages sends the signon buffers,
   // one per message, then svc_signonnum 2
@@ -83,12 +97,12 @@ export function hostPreSpawnF(ctx: CmdExecutionContext) {
  * kept here, so it comes back empty.
  */
 function svSendRejoinState(client: Client): void {
-  if (client.rejoinIntermission === 1) {
+  if (client.hold.rejoinIntermission === 1) {
     msgWriteByte(client.message, svc_intermission);
-  } else if (client.rejoinIntermission !== 0) {
+  } else if (client.hold.rejoinIntermission !== 0) {
     msgWriteByte(
       client.message,
-      client.rejoinIntermission === 2 ? svc_finale : svc_cutscene,
+      client.hold.rejoinIntermission === 2 ? svc_finale : svc_cutscene,
     );
     msgWriteString(client.message, "");
   }
@@ -108,11 +122,23 @@ export function hostSpawnF(ctx: CmdExecutionContext) {
     return;
   }
   if (svTakeSignonAnswer(hostClient) === false) return;
+  // Deviation: C, QuakeSpasm and Ironwail take spawn at any stage, so a
+  // guest can skip prespawn; it needs prespawn taken, as begin needs spawn.
+  // Keep this after svTakeSignonAnswer: it clears signon.owed first, and a
+  // guard before it would leave a held serverinfo (a late answer from the
+  // level before) unsent.
+  if (hostClient.signon.stage !== 1) {
+    conDPrintf("Spawn not valid -- prespawn first\n");
+    return;
+  }
+  hostClient.signon.stage = 2;
+
+  const globals = prGlobalStruct();
 
   // run the entrance script
   hostClient.knowntoqc = true; // QSS Host_Spawn_f
-  const rejoining = hostClient.rejoining;
-  hostClient.rejoining = false;
+  const rejoining = hostClient.hold.rejoining;
+  hostClient.hold.rejoining = false;
   if (rejoining) {
     // the player is in the level as it was (svReconnect)
   } else if (sv.loadgame) {
@@ -134,30 +160,28 @@ export function hostSpawnF(ctx: CmdExecutionContext) {
     ent.v.netname = edNewString(hostClient.name);
 
     // copy spawn parms out of the Client
-    if (qcvm.prGlobalStruct) {
-      for (let i = 0; i < NUM_SPAWN_PARMS; i++) {
-        qcvm.prGlobalStruct[prParmKey(i)] = hostClient.spawnParms[i];
-      }
-
-      // call the spawn function
-      qcvm.prGlobalStruct.time = sv.time;
-      qcvm.prGlobalStruct.self = prEdictToProg(svUser.svPlayer!);
-      prExecuteProgram(qcvm.prGlobalStruct.ClientConnect);
-
-      if (
-        (sysFloatTime() -
-          hostClient.netconnection!.connecttime) <=
-          sv.time
-      ) {
-        sysPrintf("%s entered the game\n", hostClient.name);
-      }
-
-      prExecuteProgram(qcvm.prGlobalStruct.PutClientInServer);
+    for (let i = 0; i < NUM_SPAWN_PARMS; i++) {
+      globals[prParmKey(i)] = hostClient.spawnParms[i];
     }
+
+    // call the spawn function
+    globals.time = sv.time;
+    globals.self = prEdictToProg(svUser.svPlayer!);
+    prExecuteProgram(globals.ClientConnect);
+
+    if (
+      (sysFloatTime() -
+        hostClient.netconnection!.connecttime) <=
+        sv.time
+    ) {
+      sysPrintf("%s entered the game\n", hostClient.name);
+    }
+
+    prExecuteProgram(globals.PutClientInServer);
   }
   // pmove's held jump and water jump start over with the spawn
-  hostClient.jumpHeld = 0;
-  hostClient.waterJumpTime = 0;
+  hostClient.pmove.jumpHeld = 0;
+  hostClient.pmove.waterJumpTime = 0;
 
   // send all current names, colors, and frag counts
   szClear(hostClient.message);
@@ -191,28 +215,28 @@ export function hostSpawnF(ctx: CmdExecutionContext) {
   msgWriteByte(hostClient.message, STAT_TOTALSECRETS);
   msgWriteLong(
     hostClient.message,
-    qcvm.prGlobalStruct ? qcvm.prGlobalStruct.total_secrets : 0,
+    globals.total_secrets,
   );
 
   msgWriteByte(hostClient.message, svc_updatestat);
   msgWriteByte(hostClient.message, STAT_TOTALMONSTERS);
   msgWriteLong(
     hostClient.message,
-    qcvm.prGlobalStruct ? qcvm.prGlobalStruct.total_monsters : 0,
+    globals.total_monsters,
   );
 
   msgWriteByte(hostClient.message, svc_updatestat);
   msgWriteByte(hostClient.message, STAT_SECRETS);
   msgWriteLong(
     hostClient.message,
-    qcvm.prGlobalStruct ? qcvm.prGlobalStruct.found_secrets : 0,
+    globals.found_secrets,
   );
 
   msgWriteByte(hostClient.message, svc_updatestat);
   msgWriteByte(hostClient.message, STAT_MONSTERS);
   msgWriteLong(
     hostClient.message,
-    qcvm.prGlobalStruct ? qcvm.prGlobalStruct.killed_monsters : 0,
+    globals.killed_monsters,
   );
 
   // send a fixangle
@@ -250,7 +274,7 @@ export function hostSpawnF(ctx: CmdExecutionContext) {
   msgWriteByte(hostClient.message, svc_signonnum);
   msgWriteByte(hostClient.message, 3);
   hostClient.sendsignon = PRESPAWN_FLUSH;
-  hostClient.signonOwed = true;
+  hostClient.signon.owed = true;
 }
 
 /** @see WinQuake/host_cmd.c Host_Begin_f */
@@ -262,11 +286,20 @@ export function hostBeginF(ctx: CmdExecutionContext) {
 
   const client = hostCtxClient(ctx);
   if (svTakeSignonAnswer(client) === false) return;
+  // Deviation: C, QuakeSpasm and Ironwail take begin at any stage, so a
+  // guest could play in the slot's leftover edict, with no ClientConnect or
+  // PutClientInServer. It needs the spawn that runs them. Keep this after
+  // svTakeSignonAnswer, as for spawn.
+  if (client.signon.stage !== 2) {
+    conDPrintf("Begin not valid -- spawn first\n");
+    return;
+  }
+  client.signon.stage = 3;
   client.spawned = true;
-  client.enteredGame = true;
+  client.hold.enteredGame = true;
   // Not in C: moves of the level before may still arrive after serverinfo,
   // and their sequences would hold back this level's, which start again at 0
-  client.moveSequence = -1;
+  client.move.sequence = -1;
   // and so may their clc_delta. Reliable messages used to clear it here. From
   // now, a delta for a snapshot sent before this one is ignored (svReadClientMessage)
   client.deltaSequence = -1;

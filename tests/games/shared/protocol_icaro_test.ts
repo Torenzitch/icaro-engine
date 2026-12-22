@@ -6,17 +6,20 @@
 // - sound indexes and entity numbers use Ironwail's SND_LARGE* flags;
 // - packet entity numbers are 15 bits (MAX_EDICTS 32000);
 // - entity alpha rides on packet entities, baselines, statics, playerinfo
-//   (PF_ALPHA) and clientdata (SU_WEAPONALPHA);
+//   (PF_ALPHA) and clientdata (SU_ICARO_WEAPONALPHA);
 // - frames above 255: PE_FRAME2, short baseline, static and playerinfo
-//   frames, and SU_WEAPONFRAME2.
+//   frames, and a short weapon frame;
+// - playerinfo and clientdata are deltas from the acknowledged snapshot
+//   (revision 21).
 // NetQuake 15 (the shareware attract demos) must still parse, and so must
 // FitzQuake 666 and RMQ 999 (Ironwail's demos), which the client only reads.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
 import { assertEqual } from "../../support/assert.ts";
+import { snapshotFields } from "../../support/sv_client_fixtures.ts";
 import { TD_Mount } from "../../support/test_data.ts";
-import { serverState } from "../../support/server_state.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+import { serverState, serverTable } from "../../support/server_state.ts";
+import { progsDeps, qcvm } from "../../../src/vm/progs.ts";
 import {
   MSG_ANGLE_16,
   MSG_ANGLE_8,
@@ -27,8 +30,7 @@ import {
   MSG_COORD_INT32_16,
   MSG_COORD_INT32_8,
   msgState,
-} from "../../../src/net/msg_state.ts";
-import { progsDeps } from "../../../src/vm/progs.ts";
+} from "../../../src/net/msg_read.ts";
 import { svUser } from "../../../src/server/state.ts";
 import { EntityState } from "../../../src/sim/entity_types.ts";
 
@@ -61,7 +63,9 @@ const {
   PROTOCOL_ICARO,
   PROTOCOL_FITZQUAKE,
   PROTOCOL_RMQ,
-  ICARO_BASELINE_BITS,
+  PS_BOX,
+  svc_icaro_baseline,
+  svc_icaro_static,
   svc_icaro_ext,
   svc_playerinfo,
   svc_packetentities,
@@ -118,10 +122,11 @@ const {
   SU_ITEMS,
   SU_WEAPONFRAME,
   SU_EXTEND1,
-  SU_EXTEND2,
-  SU_WEAPONFRAME2,
-  SU_WEAPONALPHA,
+  SU_HEALTH,
+  SU_ICARO_WEAPONALPHA,
   PF_ALPHA,
+  PF_EXTEND,
+  PF_EXTEND2,
   ENTALPHA_DEFAULT,
   ENTALPHA_ZERO,
   ENTALPHA_ONE,
@@ -152,14 +157,14 @@ const {
   clResetPrediction,
 } = await import("../../../src/client/predict/prediction.ts");
 const { cl_shownet } = await import("../../../src/client/cvars.ts");
-const {
-  Edict,
-  prSetStringsData,
-} = await import("../../../src/vm/progs.ts");
-const { prAllocEdicts, edAlloc, edFree } = await import(
-  "../../../src/vm/edict.ts"
-);
+const { Edict } = await import("../../../src/vm/edict_mem.ts");
+const { prSetStringsData } = await import("../../../src/vm/progs_strings.ts");
+const { prAllocEdicts } = await import("../../../src/vm/progs_init.ts");
+const { edAlloc, edFree } = await import("../../../src/vm/edict.ts");
 const { sv, svs } = await import("../../../src/server/state.ts");
+const { SV_DELTA_MAX_BYTES, svWriteDeltaFromNull } = await import(
+  "../../../src/server/entity_delta.ts"
+);
 const { FL_JUMPRELEASED } = await import("../../../src/sim/edict_constants.ts");
 const { svEmitPacketEntities } = await import(
   "../../../src/server/entity_delta.ts"
@@ -174,7 +179,7 @@ await import("../../../src/vm/edict.ts");
 const { svStartSound } = await import("../../../src/server/messages.ts");
 await import("../../../src/server/physics.ts");
 const { svReadClientMessage } = await import(
-  "../../../src/server/player.ts"
+  "../../../src/server/client_messages.ts"
 );
 const { SV_TestState } = await import("../../support/sv_test_state.ts");
 const sprintf_ns = await import("../../../src/console/sprintf.ts");
@@ -260,6 +265,14 @@ function copyInto(dst, src) {
   sizebuf.szWrite(dst, src.data.subarray(0, src.cursize), src.cursize);
 }
 
+// The flags of the svc_playerinfo at the start of msg, with their extra bytes
+function playerFlags(msg) {
+  let flags = msg.data[2] | (msg.data[3] << 8);
+  if ((flags & PF_EXTEND) !== 0) flags |= msg.data[4] << 16;
+  if ((flags & PF_EXTEND2) !== 0) flags |= msg.data[5] << 24;
+  return flags;
+}
+
 Deno.test("MSG_WriteCoord sends int32 eighths that read back past +-4096", () => {
   const cases = [
     0,
@@ -320,7 +333,7 @@ Deno.test("svc_version switches the client from NetQuake 15 to PROTOCOL_ICARO", 
     msgIo.msgWriteLong(m, PROTOCOL_ICARO);
     msgIo.msgWriteByte(m, svc_spawnbaseline2);
     msgIo.msgWriteShort(m, 9999);
-    msgIo.msgWriteByte(m, ICARO_BASELINE_BITS);
+    msgIo.msgWriteByte(m, B_LARGEMODEL | B_LARGEFRAME | B_ALPHA);
     msgIo.msgWriteShort(m, 3000); // model
     msgIo.msgWriteShort(m, 300); // frame: a short (B_LARGEFRAME)
     msgIo.msgWriteByte(m, 0);
@@ -410,6 +423,7 @@ Deno.test("Icaro's own svcs are illegible under protocol 15", () => {
   clientParse(PROTOCOL_ICARO, (m) => {
     msgIo.msgWriteByte(m, svc_serversequence);
     msgIo.msgWriteLong(m, 1234);
+    msgIo.msgWriteByte(m, 0); // the age of its base
   }, () => {});
 });
 
@@ -450,6 +464,7 @@ Deno.test("svc_version under PROTOCOL_ICARO must name 1015", () => {
     msgIo.msgWriteLong(m, PROTOCOL_ICARO);
     msgIo.msgWriteByte(m, svc_serversequence);
     msgIo.msgWriteLong(m, 77);
+    msgIo.msgWriteByte(m, 0); // the age of its base
   }, () => {
     assertEqual(clGetServerSequence(), 77, "sequence");
   });
@@ -505,7 +520,14 @@ function serverRead(write) {
   };
   write(outgoing);
   net_loop.loopSendMessage({ driverdata: sock }, outgoing);
-  const client = { active: true, netconnection: sock, deltaSequence: 0 };
+  const client = {
+    active: true,
+    netconnection: sock,
+    deltaSequence: 0,
+    teleport: {},
+    move: {},
+    csqc: {},
+  };
   const restoreServer = SV_TestState({ client });
   try {
     // netInit sets this; these tests don't run it
@@ -1084,22 +1106,90 @@ Deno.test("DP's precache and particle svcs are read under every protocol", () =>
   }
 });
 
-// pfMakestatic's and pfAmbientsound's layout: FitzQuake's *2 messages
+/** An entity with every field of a baseline delta set */
+function fullState() {
+  const state = new EntityState();
+  state.modelindex = MAX_MODELS - 1;
+  state.frame = 777; // past a byte: PE_FRAME2
+  state.colormap = 3;
+  state.skin = 1;
+  state.effects = 8;
+  state.alpha = entAlphaEncode(0.25);
+  state.scale = 40;
+  state.lerpFinish = 100;
+  state.trailEffect = 7;
+  state.emitEffect = 9;
+  state.pushStop = 2;
+  state.solid = PS_BOX;
+  for (let i = 0; i < 3; i++) {
+    state.origin[i] = -6000;
+    state.angles[i] = 90;
+    state.mins[i] = -16;
+    state.maxs[i] = 16;
+  }
+  return state;
+}
+
+Deno.test("svc_icaro_baseline and svc_icaro_static are deltas from nothing", () => {
+  const signon = makeMsg(256);
+  svWriteDeltaFromNull(fullState(), signon);
+  assertEqual(signon.cursize, SV_DELTA_MAX_BYTES, "every field at once");
+
+  clientParse(
+    PROTOCOL_ICARO,
+    (m) => {
+      // every field, then an empty one over it
+      msgIo.msgWriteByte(m, svc_icaro_baseline);
+      msgIo.msgWriteShort(m, 9999);
+      svWriteDeltaFromNull(fullState(), m);
+      msgIo.msgWriteByte(m, svc_icaro_baseline);
+      msgIo.msgWriteShort(m, 9998);
+      svWriteDeltaFromNull(fullState(), m);
+      msgIo.msgWriteByte(m, svc_icaro_baseline);
+      msgIo.msgWriteShort(m, 9998);
+      svWriteDeltaFromNull(new EntityState(), m);
+      msgIo.msgWriteByte(m, svc_icaro_static);
+      svWriteDeltaFromNull(fullState(), m);
+    },
+    () => {
+      const full = clEntities[9999].baseline;
+      for (
+        const key of [
+          "modelindex",
+          "frame",
+          "colormap",
+          "skin",
+          "effects",
+          "solid",
+          "alpha",
+          "scale",
+          "lerpFinish",
+          "trailEffect",
+          "emitEffect",
+          "pushStop",
+        ]
+      ) {
+        assertEqual(full[key], fullState()[key], "baseline " + key);
+        assertEqual(
+          clEntities[9998].baseline[key],
+          new EntityState()[key],
+          "cleared " + key,
+        );
+      }
+      assertEqual(full.origin[2], -6000, "baseline origin");
+      assertEqual(full.angles[1], 90, "baseline angle");
+      assertEqual(full.maxs[2], 16, "baseline box");
+    },
+  );
+});
+
+// pfMakestatic's and pfAmbientsound's messages
 Deno.test("Icaro's statics read short indexes, frames and alpha", () => {
   clientParse(
     PROTOCOL_ICARO,
     (m) => {
-      msgIo.msgWriteByte(m, svc_spawnstatic2);
-      msgIo.msgWriteByte(m, ICARO_BASELINE_BITS);
-      msgIo.msgWriteShort(m, MAX_MODELS - 1);
-      msgIo.msgWriteShort(m, 777); // frame: a short
-      msgIo.msgWriteByte(m, 0);
-      msgIo.msgWriteByte(m, 1);
-      for (let i = 0; i < 3; i++) {
-        msgIo.msgWriteCoord(m, -6000);
-        msgIo.msgWriteAngle(m, 0);
-      }
-      msgIo.msgWriteByte(m, entAlphaEncode(0.25));
+      msgIo.msgWriteByte(m, svc_icaro_static);
+      svWriteDeltaFromNull(fullState(), m);
 
       msgIo.msgWriteByte(m, svc_spawnstaticsound2);
       for (let i = 0; i < 3; i++) msgIo.msgWriteCoord(m, 7000);
@@ -1114,6 +1204,9 @@ Deno.test("Icaro's statics read short indexes, frames and alpha", () => {
       assertEqual(ent.skinnum, 1, "static skin after the short frame");
       assertEqual(ent.origin[1], -6000, "static origin");
       assertEqual(ent.alpha, entAlphaEncode(0.25), "static alpha");
+      assertEqual(ent.scale, 40, "static scale");
+      assertEqual(ent.effects, 8, "static effects");
+      assertEqual(ent.emiteffectnum, 9, "static emit effect");
     },
   );
 });
@@ -1145,6 +1238,7 @@ Deno.test("QuakeC's static, sound and baseline in id's layout parse under PROTOC
     // read only if the three above took their own bytes and no more
     msgIo.msgWriteByte(m, svc_serversequence);
     msgIo.msgWriteLong(m, 777);
+    msgIo.msgWriteByte(m, 0); // the age of its base
   }, () => {
     assertEqual(clEntities[30].baseline.modelindex, 9, "baseline model");
     const ent = clStaticEntities[cl.numStatics - 1];
@@ -1220,9 +1314,11 @@ Deno.test("packet entities carry 15-bit numbers, short models, wide coords and a
       cls.signon = SIGNONS;
       msgIo.msgWriteByte(m, svc_serversequence);
       msgIo.msgWriteLong(m, 10);
+      msgIo.msgWriteByte(m, 0); // the age of its base
       copyInto(m, full);
       msgIo.msgWriteByte(m, svc_serversequence);
       msgIo.msgWriteLong(m, 11);
+      msgIo.msgWriteByte(m, 1); // the age of its base
       copyInto(m, delta);
     }, () => {
       const a = clGetEntityFrame(10).packetEntities;
@@ -1293,9 +1389,11 @@ Deno.test("packet entities send frames above 255 with PE_FRAME2", () => {
       cls.signon = SIGNONS;
       msgIo.msgWriteByte(m, svc_serversequence);
       msgIo.msgWriteLong(m, 20);
+      msgIo.msgWriteByte(m, 0); // the age of its base
       copyInto(m, full);
       msgIo.msgWriteByte(m, svc_serversequence);
       msgIo.msgWriteLong(m, 21);
+      msgIo.msgWriteByte(m, 1); // the age of its base
       copyInto(m, delta);
     }, () => {
       const a = clGetEntityFrame(20).packetEntities;
@@ -1317,14 +1415,13 @@ Deno.test("ED_Alloc grows sv.edicts past its initial size and ED_Free resets alp
   const oldSV = serverState.sv;
   const oldSVS = serverState.svs;
   try {
-    const s = {
+    const s = serverTable({
       maxEdicts: 2000,
       numEdicts: 2,
-      time: 0,
+      reservedEdicts: 2,
       edicts: prAllocEdicts(8, 105, 2000),
-    };
+    });
     serverState.sv = s;
-    serverState.svs = { maxclients: 1 };
     let last = null;
     for (let i = 0; i < 1030; i++) last = edAlloc();
     assertEqual(s.numEdicts, 1032, "num_edicts after 1030 allocations");
@@ -1433,12 +1530,19 @@ Deno.test("svc_sound uses SND_LARGEENTITY and SND_LARGESOUND past 8191 and 255",
 // The server side (a short weapon field) is in client_data_test.ts
 Deno.test("clientdata SU_WEAPON is a short under PROTOCOL_ICARO and a byte under 15", () => {
   const savedWeapon = cl.stats[STAT_WEAPON];
-  const write = (m, short, model) => {
+  const write = (m, icaro, model) => {
     msgIo.msgWriteByte(m, svc_clientdata);
+    if (icaro) {
+      // revision 21: the fields in bit order, from the defaults
+      msgIo.msgWriteShort(m, SU_HEALTH | SU_ITEMS | SU_WEAPON);
+      msgIo.msgWriteShort(m, 100); // health
+      msgIo.msgWriteLong(m, 1); // items
+      msgIo.msgWriteShort(m, model);
+      return;
+    }
     msgIo.msgWriteShort(m, SU_ITEMS | SU_WEAPON);
     msgIo.msgWriteLong(m, 1); // items
-    if (short) msgIo.msgWriteShort(m, model);
-    else msgIo.msgWriteByte(m, model);
+    msgIo.msgWriteByte(m, model);
     msgIo.msgWriteShort(m, 100); // health
     for (let i = 0; i < 6; i++) msgIo.msgWriteByte(m, 0); // ammo, 4 ammo counts, activeweapon
   };
@@ -1475,7 +1579,18 @@ Deno.test("svc_playerinfo carries a short model index and wide coords", () => {
     ent.v.health = 100;
     ent.v.origin[0] = -7000.5;
     ent.v.origin[1] = 9000;
-    svs.clients = [{ active: true, spawned: true, edict: ent, localtime: 0 }];
+    svs.clients = [{
+      move: {},
+      ...snapshotFields(),
+      csqc: {},
+      pmove: {},
+      teleport: {},
+      active: true,
+      spawned: true,
+      edict: ent,
+      localtime: 0,
+      hold: {},
+    }];
     const msg = makeMsg(200);
     svWritePlayersToClient(svs.clients[0], ent, new Uint8Array([1]), msg);
 
@@ -1522,7 +1637,7 @@ function withClientdataProgs(ent, fn) {
   }
 }
 
-Deno.test("clientdata SU_WEAPONFRAME2 and SU_WEAPONALPHA ride on SU_EXTEND1 and SU_EXTEND2", () => {
+Deno.test("clientdata's weapon frame is a short and SU_ICARO_WEAPONALPHA rides on SU_EXTEND1", () => {
   const ent = new Edict(1, 105);
   ent.v.view_ofs[2] = 22; // DEFAULT_VIEWHEIGHT
   const savedFrame = cl.stats[STAT_WEAPONFRAME];
@@ -1537,27 +1652,19 @@ Deno.test("clientdata SU_WEAPONFRAME2 and SU_WEAPONALPHA ride on SU_EXTEND1 and 
   };
 
   try {
-    // 513: SU_WEAPONFRAME2 (bit 24) needs both extend bytes
+    // revision 21: a short weapon frame, and the alpha in bits 16 to 23
     const wide = write(513, 128);
     const bits = wide.data[1] | (wide.data[2] << 8);
-    assertEqual(
-      bits & (SU_EXTEND1 | SU_WEAPONFRAME | SU_WEAPON),
-      SU_EXTEND1 | SU_WEAPONFRAME | SU_WEAPON,
-      "short bits",
-    );
-    assertEqual(wide.data[3], (SU_EXTEND2 >> 16) & 0xFF, "first extend byte");
-    assertEqual(
-      wide.data[4],
-      (SU_WEAPONFRAME2 | SU_WEAPONALPHA) >>> 24,
-      "second extend byte",
-    );
+    assertEqual(bits, SU_EXTEND1 | SU_WEAPONFRAME, "short bits");
+    assertEqual(wide.data[3], SU_ICARO_WEAPONALPHA >> 16, "extend byte");
+    assertEqual(wide.cursize, 7, "svc, bits, extend, frame, alpha");
     clientParse(PROTOCOL_ICARO, (m) => copyInto(m, wide), () => {
-      assertEqual(cl.stats[STAT_WEAPONFRAME], 513, "weaponframe high byte");
+      assertEqual(cl.stats[STAT_WEAPONFRAME], 513, "weaponframe above 255");
       assertEqual(cl.viewent.alpha, 128, "view model alpha");
     });
 
-    // an opaque player and a byte frame: no extend bytes, and the view
-    // model goes back to ENTALPHA_DEFAULT
+    // an opaque view model: no extend byte, and it goes back to
+    // ENTALPHA_DEFAULT
     const narrow = write(3, ENTALPHA_DEFAULT);
     assertEqual(narrow.data[2] & 0x80, 0, "no SU_EXTEND1");
     clientParse(PROTOCOL_ICARO, (m) => copyInto(m, narrow), () => {
@@ -1565,7 +1672,6 @@ Deno.test("clientdata SU_WEAPONFRAME2 and SU_WEAPONALPHA ride on SU_EXTEND1 and 
       assertEqual(cl.viewent.alpha, ENTALPHA_DEFAULT, "view model alpha reset");
     });
 
-    // alpha alone (bit 25) still needs SU_EXTEND1 before SU_EXTEND2
     const alphaOnly = write(0, ENTALPHA_ONE);
     clientParse(PROTOCOL_ICARO, (m) => copyInto(m, alphaOnly), () => {
       assertEqual(cl.stats[STAT_WEAPONFRAME], 0, "no weaponframe");
@@ -1595,17 +1701,35 @@ Deno.test("another player's usercmd carries the jump button while it can act", (
       e.leafnums[0] = 0; // the one leaf in the PVS below
     }
     svs.clients = [
-      { active: true, spawned: true, edict: edicts[1], localtime: 1 },
       {
+        hold: {},
+        move: {},
+        ...snapshotFields(),
+        csqc: {},
+        pmove: {},
+        teleport: {},
+        active: true,
+        spawned: true,
+        edict: edicts[1],
+        localtime: 1,
+      },
+      {
+        ...snapshotFields(),
+        csqc: {},
+        pmove: {},
+        teleport: {},
         active: true,
         spawned: true,
         edict: edicts[2],
         localtime: 1,
-        lastcmd: {
-          angles: [0, 90, 0],
-          forwardmove: 200,
-          sidemove: 0,
-          upmove: 0,
+        hold: {},
+        move: {
+          last: {
+            angles: [0, 90, 0],
+            forwardmove: 200,
+            sidemove: 0,
+            upmove: 0,
+          },
         },
       },
     ];
@@ -1676,14 +1800,54 @@ Deno.test("svc_playerinfo carries short frames and PF_ALPHA", () => {
     self.alpha = 64;
     other.v.frame = 12;
     svs.clients = [
-      { active: true, spawned: true, edict: self, localtime: 0 },
-      { active: true, spawned: true, edict: other, localtime: 0 },
+      {
+        ...snapshotFields(),
+        csqc: {},
+        pmove: {},
+        teleport: {},
+        active: true,
+        spawned: true,
+        edict: self,
+        localtime: 0,
+        hold: {},
+        move: {
+          last: {
+            angles: new Float32Array(3),
+            forwardmove: 0,
+            sidemove: 0,
+            upmove: 0,
+            buttons: 0,
+            impulse: 0,
+          },
+        },
+      },
+      {
+        ...snapshotFields(),
+        csqc: {},
+        pmove: {},
+        teleport: {},
+        active: true,
+        spawned: true,
+        edict: other,
+        localtime: 0,
+        hold: {},
+        move: {
+          last: {
+            angles: new Float32Array(3),
+            forwardmove: 0,
+            sidemove: 0,
+            upmove: 0,
+            buttons: 0,
+            impulse: 0,
+          },
+        },
+      },
     ];
     other.numLeafs = 1;
     other.leafnums[0] = 0;
     const msg = makeMsg(400);
     svWritePlayersToClient(svs.clients[0], self, new Uint8Array([1]), msg);
-    const flags = msg.data[2] | (msg.data[3] << 8);
+    const flags = playerFlags(msg);
     assertEqual(
       flags & PF_ALPHA,
       PF_ALPHA,
@@ -1894,6 +2058,7 @@ Deno.test("PROTOCOL_ICARO reads svc_moveack and svc_chokecount", () => {
       msgIo.msgWriteByte(m, 7);
       msgIo.msgWriteByte(m, svc_serversequence);
       msgIo.msgWriteLong(m, 4000);
+      msgIo.msgWriteByte(m, 0); // the age of its base
       msgIo.msgWriteByte(m, svc_moveack);
       msgIo.msgWriteShort(m, 0xfffe);
     },

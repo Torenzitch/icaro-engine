@@ -18,18 +18,19 @@ import {
 import { CONTENTS_EMPTY, CONTENTS_SOLID } from "../sim/model/bspfile.ts";
 import { STEPSIZE, YAW } from "../sim/limits.ts";
 import { sysError, sysRandom } from "../platform/sys.ts";
-import { svLinkEdict, svPointContents } from "./physics.ts";
-import { svMoveInto } from "../sim/world.ts";
+import { svLinkEdict, svMoveInto, svPointContents } from "../sim/world.ts";
 import { MOVE_NOMONSTERS, MOVE_NORMAL, Trace } from "../sim/trace.ts";
 import {
+  type Edict,
   prBuiltinEdict,
   prEdictToProg,
-  prGlobalFloat,
   prProgToEdict,
+} from "../vm/edict_mem.ts";
+import {
+  prGlobalFloat,
+  prGlobalStruct,
   prSetGlobalFloat,
 } from "../vm/progs.ts";
-import type { Edict } from "../vm/progs.ts";
-import { prGlobalStruct } from "../vm/progs_state.ts";
 
 /** What monster movement calls in the builtins, which import this module. */
 export interface MonsterMoveDeps {
@@ -56,7 +57,7 @@ const _checkbottomStop = new Float32Array(3);
 
 // Scratch traces for svCheckBottom and svMovestep (Golden Rule #4), made on
 // first use (from when this module could load before world.ts). Each use
-// finishes with its trace before its next svMove and before anything that
+// finishes with its trace before its next svMoveInto and before anything that
 // can run QuakeC ( svLinkEdict, a touch function ), so one trace_t each is
 // enough. svMovestep reads its trace after calling svCheckBottom, hence two.
 let _checkbottomTrace: Trace | null = null;
@@ -351,7 +352,7 @@ export function svStepDirection(ent: Edict, yaw: number, dist: number) {
   const oldorigin = _stepdirOldorigin;
 
   ent.v.ideal_yaw = yaw;
-  monsterMoveDeps.pfChangeyaw(); // server_builtins.ts
+  monsterMoveDeps.pfChangeyaw(); // builtins/move.ts
 
   const yawRad = yaw * M_PI * 2 / 360;
   move[0] = Math.cos(yawRad) * dist;

@@ -2,7 +2,7 @@
  * CSQC's edicts: the client program's world and models, id's entity builtins
  * run on its own edicts, the scene entities (`addentity`, `addentities`),
  * attachments, and the reflection of entity fields. A client edict is an
- * `Edict` of the client VM's table (edict.ts); the renderer draws the
+ * `Edict` of the client VM's table (edict_mem.ts); the renderer draws the
  * stable `Entity` each one has.
  *
  * Every builtin runs with the client's VM active (`prSwitchQCVM`).
@@ -31,6 +31,7 @@ import { Entity } from "../../sim/entity_types.ts";
 import {
   angleVectors,
   vec3Origin,
+  type Vec3Read,
   vectorAdd,
   vectorCopy,
   vectorLength,
@@ -44,14 +45,14 @@ import {
   svLinkEdict,
   svMoveInto,
   svPointContents,
-  svTouchLinks,
 } from "../../sim/world.ts";
-import { modForName, modPointInLeaf } from "../../sim/model/load.ts";
-import { modLeafPVS } from "../../sim/model/known.ts";
+import { svTouchLinks } from "../../sim/world_link.ts";
+import { modForName } from "../../sim/model/load.ts";
 import { SkelFrameState } from "../../sim/model/skeleton.ts";
 import { mod_brush, type Model } from "../../sim/model/types.ts";
 import {
   DEF_SAVEGLOBAL,
+  ev_float,
   OFS_PARM0,
   OFS_PARM1,
   OFS_PARM2,
@@ -60,35 +61,47 @@ import {
   OFS_PARM5,
   OFS_RETURN,
 } from "../../vm/opcodes.ts";
-import { edAlloc, edFindField, edFree, edParseEpair } from "../../vm/edict.ts";
-import { edFindFlags, edFindFloat, edFindString } from "../../vm/edict_find.ts";
+import { edAlloc, edFindField, edFindGlobal, edFree } from "../../vm/edict.ts";
+import { edParseEpair } from "../../vm/edict_text.ts";
+import { edFindString } from "../../vm/edict_find.ts";
 import { prExecuteProgram, prRunError } from "../../vm/exec.ts";
 import { prUglyValueString } from "../../vm/value_print.ts";
-import * as pf from "../../vm/builtins/core.ts";
+import * as pfMath from "../../vm/builtins/math.ts";
+import {
+  edCopyentity,
+  pfFindchain,
+  pfFindchainflags,
+  pfFindchainfloat,
+  pfFindflags,
+  pfFindfloat,
+  prCheckpvs,
+} from "../../vm/builtins/entities.ts";
+import {
+  type Builtin,
+  clQcvm,
+  prGlobalFloat,
+  prGlobalInt,
+  prGlobalStruct,
+  prGlobalVector,
+  prSetGlobalFloat,
+  prSetGlobalInt,
+  qcvm,
+} from "../../vm/progs.ts";
 import {
   type Edict,
-  prAppendString,
   prEdictNum,
   prEdicts,
   prEdictTable,
   prEdictToProg,
   prGlobalEdict,
-  prGlobalFloat,
-  prGlobalInt,
-  prGlobalString,
-  prGlobalVector,
   prProgToEdict,
   prReturnEdict,
-  prSetGlobalFloat,
-  prSetGlobalInt,
-  prSetTempString,
-} from "../../vm/progs.ts";
+} from "../../vm/edict_mem.ts";
 import {
-  type Builtin,
-  clQcvm,
-  prGlobalStruct,
-  qcvm,
-} from "../../vm/progs_state.ts";
+  prAppendString,
+  prGlobalString,
+  prSetTempString,
+} from "../../vm/progs_strings.ts";
 import { MOVE_NORMAL, Trace } from "../../sim/trace.ts";
 import {
   AREA_NODES,
@@ -100,6 +113,7 @@ import { cl } from "../session.ts";
 import { csqcSkelClear, csqcSkelEntityPose } from "./skeleton_object.ts";
 import { csqcSkinClear, csqcSkinOf } from "./skin.ts";
 import { csqcViewAdd } from "./view.ts";
+import { csqcClipToNetwork } from "./network_clip.ts";
 
 /**
  * `renderflags` of `addentity`.
@@ -189,10 +203,10 @@ const csqcWorldSource: WorldSource = {
     return cl.worldmodel;
   },
   get edicts() {
-    return clQcvm.edictTable!.edicts;
+    return clQcvm.edictTable.edicts;
   },
   get numEdicts() {
-    return clQcvm.edictTable!.numEdicts;
+    return clQcvm.edictTable.numEdicts;
   },
   model: csqcModel,
   get time() {
@@ -220,6 +234,7 @@ export function csqcEntsClear(): void {
   // the builtins' trace would keep an unloaded program's edict, and with it
   // the program's whole field block; each builtin writes it before reading
   scratchTrace.ent = null;
+  traceNetworkEntityOfs = -1;
   // nor may the areanodes keep its edicts linked once it unloads: a later
   // load that is refused, or none, never reaches csqcEntsInit's
   // svClearWorld, which also needs a world model
@@ -233,10 +248,17 @@ export function csqcEntsClear(): void {
 export function csqcEntsInit(): void {
   csqcEntsClear();
   svClearWorld(csqcWorld);
+  const def = edFindGlobal("trace_networkentity");
+  traceNetworkEntityOfs =
+    def !== null && (def.type & ~DEF_SAVEGLOBAL) === ev_float ? def.ofs : -1;
 }
 
 // scratch for the builtins (Golden Rule #4)
 const scratchTrace = new Trace();
+// DarkPlaces' and FTEQW's trace_networkentity, if the program has it, -1 if
+// not, and the server's entity that ended the last trace (0 for none)
+let traceNetworkEntityOfs = -1;
+let traceNetworkEntity = 0;
 const scratchMove = new Float32Array(3);
 const scratchEnd = new Float32Array(3);
 const scratchOrigin = new Float32Array(3);
@@ -404,19 +426,11 @@ function pfWasfreed(): void {
 }
 
 /**
- * copyentity #400 (src, [dst]): all of src's fields, then linked.
- * Deviation: QSS's byte count looks short; every field is copied here.
+ * copyentity #400, linked into the program's world
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_copyentity
  */
 function pfCopyentity(): void {
-  const src = csqcEdictParm(OFS_PARM0);
-  const dst = qcvm.prArgc < 2 ? edAlloc() : csqcEdictParm(OFS_PARM1);
-  if (src.free || dst.free) {
-    conWarning("PF_copyentity: entity is free\n");
-  }
-  dst._intView.set(src._intView.subarray(0, dst._intView.length));
-  dst.alpha = src.alpha;
-  dst.sendinterval = src.sendinterval;
+  const dst = edCopyentity();
   svLinkEdict(csqcWorld, dst, false);
   prReturnEdict(dst);
 }
@@ -493,80 +507,6 @@ function pfFind(): void {
       prGlobalInt(OFS_PARM2),
     ),
   );
-}
-
-/**
- * findfloat #98 (start, .float field, float match)
- * @see Quakespasm-Spiked Quake/pr_ext.c PF_FindFloat
- */
-function pfFindfloat(): void {
-  csqcReturnFound(
-    edFindFloat(
-      prGlobalInt(OFS_PARM0) + 1,
-      prGlobalInt(OFS_PARM1),
-      prGlobalFloat(OFS_PARM2),
-    ),
-  );
-}
-
-/**
- * findflags #449 (start, .float field, float mask)
- * @see Quakespasm-Spiked Quake/pr_ext.c PF_FindFlags
- */
-function pfFindflags(): void {
-  csqcReturnFound(
-    edFindFlags(
-      prGlobalInt(OFS_PARM0) + 1,
-      prGlobalInt(OFS_PARM1),
-      prGlobalFloat(OFS_PARM2) | 0,
-    ),
-  );
-}
-
-/**
- * The chain of the edicts a search (edict_find.ts) finds, linked through
- * `chainField`, which is a third argument or `.chain`. The last found is the
- * head, as in id.
- * @see Quakespasm-Spiked Quake/pr_ext.c PF_FindChain
- */
-function csqcFindChain(
-  next: (from: number, field: number, match: number) => number,
-  match: number,
-): void {
-  const field = prGlobalInt(OFS_PARM0);
-  const chainField = qcvm.prArgc > 2 ? prGlobalInt(OFS_PARM2) : -1;
-  let chain = csqcWorldEdict();
-  for (let e = next(1, field, match); e >= 0; e = next(e + 1, field, match)) {
-    const ed = prEdictNum(e);
-    if (chainField >= 0) ed._intView[chainField] = prEdictToProg(chain);
-    else ed.v.chain = prEdictToProg(chain);
-    chain = ed;
-  }
-  prReturnEdict(chain);
-}
-
-/**
- * findchain #402 (.string field, string match, [.entity chain])
- * @see Quakespasm-Spiked Quake/pr_ext.c PF_FindChain
- */
-function pfFindchain(): void {
-  csqcFindChain(edFindString, prGlobalInt(OFS_PARM1));
-}
-
-/**
- * findchainfloat #403
- * @see Quakespasm-Spiked Quake/pr_ext.c PF_FindChainFloat
- */
-function pfFindchainfloat(): void {
-  csqcFindChain(edFindFloat, prGlobalFloat(OFS_PARM1));
-}
-
-/**
- * findchainflags #450
- * @see Quakespasm-Spiked Quake/pr_ext.c PF_FindChainFlags
- */
-function pfFindchainflags(): void {
-  csqcFindChain(edFindFlags, prGlobalFloat(OFS_PARM1) | 0);
 }
 
 /**
@@ -648,6 +588,36 @@ function csqcSetTraceGlobals(trace: Trace): void {
   );
   g.trace_inopen = trace.inopen ? 1 : 0;
   g.trace_inwater = trace.inwater ? 1 : 0;
+  if (traceNetworkEntityOfs >= 0) {
+    prSetGlobalFloat(traceNetworkEntityOfs, traceNetworkEntity);
+  }
+}
+
+/**
+ * The move through the program's world and then what the server sent
+ * (network_clip.ts), into scratchTrace, as Quakespasm-Spiked's SV_Move on
+ * the client's VM
+ * @see Quakespasm-Spiked Quake/world.c SV_Move
+ */
+function csqcMove(
+  start: Vec3Read,
+  mins: Vec3Read,
+  maxs: Vec3Read,
+  end: Vec3Read,
+  type: number,
+  passedict: Edict,
+): Trace {
+  svMoveInto(csqcWorld, start, mins, maxs, end, type, passedict, scratchTrace);
+  traceNetworkEntity = csqcClipToNetwork(
+    start,
+    mins,
+    maxs,
+    end,
+    type,
+    csqcWorldEdict(),
+    scratchTrace,
+  );
+  return scratchTrace;
 }
 
 // NaN in a trace's end points is zeroed in the program's own vectors, as in
@@ -659,10 +629,12 @@ function csqcZeroNaN(v: Float32Array): void {
 }
 
 /**
- * traceline #16 (start, end, nomonsters, ignore). Deviation: only the
- * program's edicts and the world are clipped against; the entities the
- * server sent are not (QSS's World_ClipToNetwork).
+ * traceline #16 (start, end, nomonsters, ignore): the world, the program's
+ * edicts and the solid entities the server sent (csqcMove). One of the
+ * server's that ends the trace is `trace_ent` world, as in Quakespasm-Spiked
+ * and DarkPlaces, and `trace_networkentity` its number.
  * @see WinQuake/pr_cmds.c PF_traceline
+ * @see Quakespasm-Spiked Quake/world.c World_ClipToNetwork
  */
 function pfTraceline(): void {
   const v1 = prGlobalVector(OFS_PARM0);
@@ -670,21 +642,20 @@ function pfTraceline(): void {
   csqcZeroNaN(v1);
   csqcZeroNaN(v2);
   csqcSetTraceGlobals(
-    svMoveInto(
-      csqcWorld,
+    csqcMove(
       v1,
       vec3Origin,
       vec3Origin,
       v2,
       prGlobalFloat(OFS_PARM2) | 0,
       prGlobalEdict(OFS_PARM3),
-      scratchTrace,
     ),
   );
 }
 
 /**
- * tracebox #90 (start, mins, maxs, end, nomonsters, ignore)
+ * tracebox #90 (start, mins, maxs, end, nomonsters, ignore), against what
+ * traceline's is
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_tracebox
  */
 function pfTracebox(): void {
@@ -693,15 +664,13 @@ function pfTracebox(): void {
   csqcZeroNaN(v1);
   csqcZeroNaN(v2);
   csqcSetTraceGlobals(
-    svMoveInto(
-      csqcWorld,
+    csqcMove(
       v1,
       prGlobalVector(OFS_PARM1),
       prGlobalVector(OFS_PARM2),
       v2,
       prGlobalFloat(OFS_PARM4) | 0,
       prGlobalEdict(OFS_PARM5),
-      scratchTrace,
     ),
   );
 }
@@ -709,6 +678,7 @@ function pfTracebox(): void {
 /**
  * tracetoss #64: follows the entity's toss path for up to ten seconds, to
  * the first hit that isn't `ignore`.
+ * Each step is clipped as traceline is (csqcMove).
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_TraceToss
  */
 function pfTracetoss(): void {
@@ -728,15 +698,13 @@ function pfTracetoss(): void {
     scratchVelocity[2] -= gravity;
     vectorScale(scratchVelocity, 0.05, scratchMove);
     vectorAdd(scratchOrigin, scratchMove, scratchEnd);
-    svMoveInto(
-      csqcWorld,
+    csqcMove(
       scratchOrigin,
       ent.v.mins,
       ent.v.maxs,
       scratchEnd,
       MOVE_NORMAL,
       ent,
-      scratchTrace,
     );
     vectorCopy(scratchTrace.endpos, scratchOrigin);
     if (
@@ -772,34 +740,11 @@ function pfTouchtriggers(): void {
 }
 
 /**
- * checkpvs #240 (viewpos, viewee): whether the entity is in a leaf the
- * position sees. An entity that is not linked, or has no model, is never.
+ * checkpvs #240, against the client's world
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_checkpvs
  */
 function pfCheckpvs(): void {
-  const viewee = prGlobalEdict(OFS_PARM1);
-  const worldmodel = cl.worldmodel;
-  if (worldmodel === null || viewee.numLeafs === 0) {
-    prSetGlobalFloat(OFS_RETURN, 0);
-    return;
-  }
-  // as many leaves as an entity holds is "everywhere" (svFindTouchedLeafs)
-  if (viewee.numLeafs >= 16) {
-    prSetGlobalFloat(OFS_RETURN, 1);
-    return;
-  }
-  const pvs = modLeafPVS(
-    modPointInLeaf(prGlobalVector(OFS_PARM0), worldmodel),
-    worldmodel,
-  );
-  for (let i = 0; i < viewee.numLeafs; i++) {
-    const leaf = viewee.leafnums[i];
-    if ((pvs[leaf >> 3] & (1 << (leaf & 7))) !== 0) {
-      prSetGlobalFloat(OFS_RETURN, 1);
-      return;
-    }
-  }
-  prSetGlobalFloat(OFS_RETURN, 0);
+  prCheckpvs(cl.worldmodel);
 }
 
 // attachments
@@ -1166,7 +1111,7 @@ export const csqcEntRows: [string, Builtin, number][] = [
   ["precache_model2", pfPrecacheModel, 75],
   ["tracebox", pfTracebox, 90],
   ["findfloat", pfFindfloat, 98],
-  ["anglemod", pf.pfAnglemod, 102],
+  ["anglemod", pfMath.pfAnglemod, 102],
   ["getmodelindex", pfGetmodelindex, 200],
   ["checkpvs", pfCheckpvs, 240],
   ["touchtriggers", pfTouchtriggers, 279],

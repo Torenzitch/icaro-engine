@@ -5,7 +5,7 @@ import {
   assertThrows,
 } from "../../../../tests/support/assert.ts";
 import { menuState } from "../../../../src/ui/menu/menu_state.ts";
-import { keyState } from "../../../../src/console/keys/key_state.ts"; // Tests for apps/headless/agent/api.ts, the web-only agent API (docs/design/agent-interface.md):
+import { keyState } from "../../../../src/console/keys/key_state.ts"; // Tests for apps/headless/agent/api.ts, the web-only agent API (docs/wiki/agent.md):
 // console and centerprint events, held buttons, lockstep cvars, call
 // ordering, menu text and the egocentric entity list.
 
@@ -32,6 +32,15 @@ const agent = await import("../../agent/api.ts");
 const agent_clock = await import("../../agent/clock.ts");
 const { agentStore } = await import("../../agent/types.ts");
 const local_server = await import("../../../../src/host/local_server.ts");
+const page_server = await import("../../../../src/host/page_server.ts");
+const { hostState } = await import("../../../../src/host/host_state.ts");
+const prediction = await import(
+  "../../../../src/client/predict/prediction.ts"
+);
+const { PF_NOCLIP } = await import(
+  "../../../../src/net/protocol/protocol_defs.ts"
+);
+const agent_text = await import("../../agent/text.ts");
 import { gameClientState } from "../../../../src/host/game_client.ts";
 import { quakeAgent } from "../../../../src/games/quake/agent_game.ts";
 // The entity kinds are the game's. This file binds no host, so install
@@ -213,9 +222,165 @@ Deno.test("agent: a lockstep tic with the server's Worker unlinked says to open 
   } finally {
     local_server.setLocalServerLink(null, null);
   }
-  // a remote server: no Worker to wait for
+  // no link, and no connection: no Worker to wait for
   await agent_clock.agentTic();
-  assertEqual(agentStore.tics, tics + 2, "the remote path ran");
+  assertEqual(agentStore.tics, tics + 2, "the path with no Worker ran");
+});
+
+Deno.test("agent: lockstep refuses a server joined over the network", async () => {
+  // any socket but loopback's: the connection is to another machine
+  TC_SetState({ cls: { state: client_host.ca_connected, netcon: {} } });
+  const mode = agentStore.mode;
+  const tics = agentStore.tics;
+  try {
+    agentStore.mode = "off";
+    assertThrows(() => agent.agentAttach("lockstep"), /realtime/);
+    assertEqual(agentStore.mode, "off", "the mode is as it was");
+    // joined while already in lockstep
+    agentStore.mode = "lockstep";
+    const refused = [
+      () => agent.agentStep({ buttons: "forward" }, 1),
+      () => agent.agentGoto([0, 0, 0]),
+      () => agent.agentUse(1),
+      () => agent.agentAttack(1),
+      () => agent.agentCommand("echo no"),
+      () => agent_clock.agentTic(),
+    ];
+    for (const call of refused) {
+      await assertRejects(call, /realtime/);
+    }
+    assertEqual(agentStore.tics, tics, "no tic ran");
+    assert(agent_clock.heldButtons.size === 0, "no button left down");
+    // not attached: attach("lockstep") would refuse, so they don't say to
+    for (const before of ["off", "realtime"]) {
+      agentStore.mode = before;
+      for (const call of refused.slice(1, 4)) {
+        await assertRejects(call, /^lockstep needs a local game/, before);
+      }
+    }
+    // a demo has no server to wait for
+    TC_SetState({ cls: { demoplayback: true } });
+    agent_clock.agentCheckRemote();
+  } finally {
+    agentStore.mode = mode;
+    TC_RestoreState();
+  }
+});
+
+Deno.test("agent: in a local game, goto, use and attack say to attach lockstep", async () => {
+  const mode = agentStore.mode;
+  try {
+    agentStore.mode = "realtime";
+    for (
+      const call of [
+        () => agent.agentGoto([0, 0, 0]),
+        () => agent.agentUse(1),
+        () => agent.agentAttack(1),
+      ]
+    ) {
+      await assertRejects(call, /attach\("lockstep"\) first/);
+    }
+  } finally {
+    agentStore.mode = mode;
+  }
+});
+
+Deno.test("agent: cmd says which commands need a local server", async () => {
+  cmd.cmdAddCommand("probe_here", local_server.localServerCommand(() => {}));
+  cmd.cmdAddCommand(
+    "probe_page",
+    local_server.localServerCommand(page_server.forwardF),
+  );
+  const view = { active: false };
+  const link = { command() {}, ran: () => Promise.resolve() };
+  try {
+    agent.agentAttach("realtime");
+    // the server in this thread, and none active
+    let out = await agent.agentCommand("probe_here; echo done");
+    assert(out.includes("probe_here: needs a local server"), out);
+    out = await agent.agentCommand("echo next");
+    assert(!out.includes("needs a local server"), "not repeated: " + out);
+    // a page with no Worker prints that itself (page_server.ts forwardF)
+    out = await agent.agentCommand("probe_page");
+    assert(!out.includes("needs a local server"), "said once: " + out);
+    // forwarded to a Worker with no server
+    local_server.setLocalServerLink(view, link);
+    out = await agent.agentCommand("probe_page");
+    assert(out.includes("probe_page: needs a local server"), out);
+    view.active = true;
+    out = await agent.agentCommand("probe_page");
+    assert(!out.includes("needs a local server"), out);
+    // run while a server was up, then dropped by the same line
+    cmd.cmdAddCommand("probe_quit", () => view.active = false);
+    out = await agent.agentCommand("probe_page; probe_quit");
+    assert(!out.includes("needs a local server"), out);
+  } finally {
+    local_server.setLocalServerLink(null, null);
+    cmd.cmdRemoveCommand("probe_here");
+    cmd.cmdRemoveCommand("probe_page");
+    cmd.cmdRemoveCommand("probe_quit");
+    agent.agentDetach();
+  }
+});
+
+Deno.test("agent: noclip claims no ground", () => {
+  // the client keeps onground through noclip
+  TC_SetState({
+    cls: {
+      state: client_host.ca_connected,
+      signon: client_host.SIGNONS,
+      demoplayback: false,
+    },
+    cl: {
+      worldmodel: { name: "maps/test.bsp" },
+      playerentity: 1,
+      onground: true,
+    },
+  });
+  const ent = client.clEntities[1];
+  client.clEntities[1] = new engine_defs.Entity();
+  const hack = hostState.noclipAnglehack;
+  const flags = (value) =>
+    prediction.clSetPlayerInfo(
+      0,
+      new Float32Array(3),
+      new Float32Array(3),
+      0,
+      value,
+      0,
+      0,
+      0,
+      0,
+      null,
+      null,
+      0,
+    );
+  const check = (noclip, message) => {
+    const status = agent_text.agentStatusText();
+    assert(
+      status.endsWith(noclip ? " air noclip" : " ground"),
+      message + ": " + status,
+    );
+    assertEqual(agent_text.agentPlayer().ground, !noclip, message);
+  };
+  try {
+    hostState.noclipAnglehack = false;
+    check(false, "walking");
+    // this process runs the server
+    hostState.noclipAnglehack = true;
+    check(true, "noclip_anglehack");
+    // a server joined over the network says it in svc_playerinfo
+    hostState.noclipAnglehack = false;
+    flags(PF_NOCLIP);
+    check(true, "PF_NOCLIP");
+    flags(0);
+    check(false, "noclip off");
+  } finally {
+    hostState.noclipAnglehack = hack;
+    prediction.clResetPrediction();
+    client.clEntities[1] = ent;
+    TC_RestoreState();
+  }
 });
 
 Deno.test("agent: commands that load a map are recognised", () => {

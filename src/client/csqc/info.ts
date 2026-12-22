@@ -15,8 +15,8 @@
  *   that is the player's own files may set `name`, `topcolor`, `bottomcolor`
  *   and `rate` (through those commands, with what they ask of the server); a
  *   downloaded program may set none, and no program a key starting with `*`.
- * - `CSQC_ServerInfoChanged` runs when what `serverkey` answers changes:
- *   when the signon is done. There is no serverinfo string to change later.
+ * - `CSQC_ServerInfoChanged` (FTEQW's) runs when the signon is done, not
+ *   for a later `//svi` line: Quakespasm-Spiked has no such entry point.
  * - `CSQC_Parse_SetAngles` is for the server's own program (as the other
  *   entry points that steer the game). Icaro's revision 9 turns the moves for
  *   a teleport itself (`clTeleportNote`), so on that connection
@@ -40,7 +40,12 @@ import { conPrintf } from "../../console/print.ts";
 import { PROTOCOL_ICARO } from "../../net/protocol/protocol_defs.ts";
 import { cmdAddCommand, cmdArgs, cmdRemoveCommand } from "../../console/cmd.ts";
 import { cmdExecuteString } from "../../console/cmd.ts";
-import { cvarVariableString, cvarVariableValue } from "../../console/cvar.ts";
+import {
+  cvarSet,
+  cvarVariableString,
+  cvarVariableValue,
+} from "../../console/cvar.ts";
+import { colorCvarValue } from "../../console/player_args.ts";
 import { shellPort } from "../../platform/ports/shell_port.ts";
 import {
   OFS_PARM0,
@@ -49,19 +54,16 @@ import {
   OFS_RETURN,
 } from "../../vm/opcodes.ts";
 import {
+  type Builtin,
+  clQcvm,
   prGlobalFloat,
-  prGlobalString,
   prGlobalVector,
   prSetGlobalFloat,
   prSetGlobalInt,
-  prSetTempString,
-} from "../../vm/progs.ts";
-import {
-  type Builtin,
-  clQcvm,
   prSwitchQCVM,
   qcvm,
-} from "../../vm/progs_state.ts";
+} from "../../vm/progs.ts";
+import { prGlobalString, prSetTempString } from "../../vm/progs_strings.ts";
 import { clRotateMoves } from "../predict/prediction.ts";
 import { clState } from "../client_state.ts";
 import { cl, cls } from "../session.ts";
@@ -270,11 +272,11 @@ export function csqcLocalInfo(key: string): string {
     case "name":
       return cvarVariableString("_cl_name");
     case "topcolor":
-      return String((cvarVariableValue("_cl_color") | 0) >> 4);
+      return String(colorCvarValue(cvarVariableString("topcolor")));
     case "bottomcolor":
-      return String((cvarVariableValue("_cl_color") | 0) & 15);
+      return String(colorCvarValue(cvarVariableString("bottomcolor")));
     case "team":
-      return String(((cvarVariableValue("_cl_color") | 0) & 15) + 1);
+      return String(colorCvarValue(cvarVariableString("bottomcolor")) + 1);
     case "rate":
       return String(cvarVariableValue("_cl_rate") | 0);
     default:
@@ -344,7 +346,6 @@ export function csqcSetLocalInfo(rawKey: string, value: string): void {
     conPrintf('setlocaluserinfo: "%s" can\'t be set by the program\n', key);
     return;
   }
-  const color = cvarVariableValue("_cl_color") | 0;
   switch (key) {
     case "name": {
       const name = cleanName(value);
@@ -353,12 +354,12 @@ export function csqcSetLocalInfo(rawKey: string, value: string): void {
     }
     case "topcolor": {
       const n = cleanNumber(value);
-      if (n !== null) cmdExecuteString("color " + n + " " + (color & 15));
+      if (n !== null) cvarSet("topcolor", String(n));
       break;
     }
     case "bottomcolor": {
       const n = cleanNumber(value);
-      if (n !== null) cmdExecuteString("color " + (color >> 4) + " " + n);
+      if (n !== null) cvarSet("bottomcolor", String(n));
       break;
     }
     case "rate": {

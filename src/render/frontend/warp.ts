@@ -3,7 +3,8 @@
 
 import { sysError } from "../../platform/sys.ts";
 import { gl_subdivide_size } from "./refdef.ts";
-import { GLPoly, surfaceVertex, VERTEXSIZE } from "../../sim/model/types.ts";
+import { GLPoly, VERTEXSIZE } from "../../sim/model/types_brush.ts";
+import { surfaceVertex } from "../../sim/model/types.ts";
 import { conDPrintf, conPrintf } from "../../console/print.ts";
 import { FLT_MAX } from "../../sim/mathlib.ts";
 import type { Model } from "../../sim/model/types.ts";
@@ -252,6 +253,11 @@ interface SkyLayers {
   height: number;
   solid: Uint8Array;
   alpha: Uint8Array;
+  /**
+   * r_fastsky's colour, 0..1: the average of the front layer's opaque pixels,
+   * all of them on a Quake 64 sky (QuakeSpasm Sky_LoadTexture's skyflatcolor).
+   */
+  flat: [number, number, number];
 }
 
 /**
@@ -339,6 +345,10 @@ export function rInitSky(
   }
 
   // Build alpha sky layer
+  let flatR = 0;
+  let flatG = 0;
+  let flatB = 0;
+  let count = 0;
   for (let i = 0; i < rows; i++) {
     for (let j = 0; j < halfwidth; j++) {
       const p = src[srcOffset + i * width + j];
@@ -349,6 +359,13 @@ export function rInitSky(
         trans[(i * halfwidth) + j] = transpix;
       } else {
         trans[(i * halfwidth) + j] = d8to24table[p];
+      }
+      if (quake64 || p !== 0) {
+        const rgba = d8to24table[p];
+        flatR += rgba & 0xff;
+        flatG += (rgba >> 8) & 0xff;
+        flatB += (rgba >> 16) & 0xff;
+        count++;
       }
     }
   }
@@ -367,5 +384,11 @@ export function rInitSky(
     height: rows,
     solid: solidData,
     alpha: alphaData,
+    // Deviation: QuakeSpasm divides by 0 with no opaque pixel; black here
+    flat: count === 0 ? [0, 0, 0] : [
+      flatR / (count * 255),
+      flatG / (count * 255),
+      flatB / (count * 255),
+    ],
   };
 }

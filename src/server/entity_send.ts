@@ -6,17 +6,14 @@ import type { SizeBufLike } from "../net/framing.ts";
 import { EF_BLUE, EF_RED } from "../sim/model/types.ts";
 import { conPrintf } from "../console/print.ts";
 import {
-  msgWriteAngle16,
   msgWriteByte,
   msgWriteFloat,
   msgWriteShort,
 } from "../net/msg_write.ts";
 import {
-  ENTALPHA_DEFAULT,
   ENTALPHA_ZERO,
   ENTSCALE_DEFAULT,
   entScaleEncode,
-  MAX_EDICTS,
 } from "../sim/limits.ts";
 import {
   CM_ANGLE1,
@@ -36,40 +33,40 @@ import {
   PF_EFFECTS,
   PF_EMITEFFECT,
   PF_EXTEND,
+  PF_EXTEND2,
   PF_FLY,
+  PF_FRAME,
   PF_GIB,
   PF_LERPFINISH,
   PF_MODEL,
   PF_MSEC,
   PF_NOCLIP,
   PF_NOPREDICT,
+  PF_ORIGIN1,
   PF_SCALE,
   PF_SKINNUM,
   PF_TELEPORT,
   PF_TRAILEFFECT,
   PF_VELOCITY1,
   PF_WEAPONFRAME,
-  PUSHSTOP_HORIZON_MS,
-  PUSHSTOP_NONE,
-  PUSHSTOP_STILL,
-  PUSHSTOP_UNCAPPED,
   svc_playerinfo,
 } from "../net/protocol/protocol_defs.ts";
 import { Client, sv, svs } from "./state.ts";
 import { svPmoveNoPredict } from "./pmove_driver.ts";
+import { svPushStopWire } from "./pusher_stop.ts";
 import {
   EF_QEX_PENTALIGHT,
   EF_QEX_QUADLIGHT,
   FL_JUMPRELEASED,
   MOVETYPE_FLY,
   MOVETYPE_NOCLIP,
-  MOVETYPE_PUSH,
 } from "../sim/edict_constants.ts";
 import { prExtfields } from "../vm/edict.ts";
-import { type Edict, MAX_ENT_LEAFS, prEdictToProg } from "../vm/progs.ts";
+import { type Edict, prEdictToProg } from "../vm/edict_mem.ts";
+import { qcvm } from "../vm/progs.ts";
+import { svNoDrawToClient, svTouchesPVS } from "./pvs.ts";
 import { svCsqcActive, svCsqcIsEntity } from "./csqc.ts";
-import { svPlayerTickOrigin } from "./player.ts";
-import { qcvm } from "../vm/progs_state.ts";
+import { svPlayerTickOrigin } from "./client_move.ts";
 import { svModelIndex } from "./precache.ts";
 import {
   svBuildEntityCandidates,
@@ -86,10 +83,35 @@ import {
   MIN_PACKETENTITIES_BYTES,
   svEmitPacketEntities,
   svSetStateSolid,
+  svSnapshotBaseAge,
 } from "./entity_delta.ts";
 import { svUpdateEntAlpha } from "./client_data.ts";
 import { svPlayerModel } from "./server_init.ts";
 import { EntityState } from "../sim/entity_types.ts";
+import {
+  PS_ALPHA,
+  PS_ANGLES,
+  PS_BUTTONS,
+  PS_EFFECTS,
+  PS_EMITEFFECT,
+  PS_FIELDS,
+  PS_FORWARD,
+  PS_FRAME,
+  PS_IMPULSE,
+  PS_LERPFINISH,
+  PS_MODEL,
+  PS_ORIGIN,
+  PS_SCALE,
+  PS_SIDE,
+  PS_SKIN,
+  PS_TRAILEFFECT,
+  PS_UP,
+  PS_VELOCITY,
+  PS_WEAPONFRAME,
+  psSetDefault,
+  SnapshotPlayers,
+  wireShort,
+} from "../net/protocol/snapshot_state.ts";
 
 /**
  * Whether the fields that name a client keep an entity from this one.
@@ -100,16 +122,9 @@ import { EntityState } from "../sim/entity_types.ts";
  * Quakespasm-Spiked sv_main.c SV_WriteEntitiesToClient
  */
 function svHiddenFromClient(ent: Edict, viewer: number): boolean {
+  if (svNoDrawToClient(ent, viewer)) return true;
   const fields = prExtfields;
   const accessor = ent._fieldAccessor;
-  if (
-    fields.nodrawtoclient >= 0 &&
-    accessor.getInt32(fields.nodrawtoclient) === viewer
-  ) return true;
-  if (fields.drawonlytoclient >= 0) {
-    const only = accessor.getInt32(fields.drawonlytoclient);
-    if (only !== 0 && only !== viewer) return true;
-  }
   if (
     fields.viewmodelforclient >= 0 &&
     accessor.getInt32(fields.viewmodelforclient) !== 0
@@ -185,21 +200,7 @@ export function svWriteEntitiesToClient(
     }
 
     // PVS check - ignore if not touching a PV leaf
-    let visible = false;
-    for (let i = 0; i < ent.numLeafs; i++) {
-      const leafnum = ent.leafnums[i];
-      if (pvs[leafnum >> 3] & (1 << (leafnum & 7))) {
-        visible = true;
-        break;
-      }
-    }
-
-    // C skips the entity here even when it touches MAX_ENT_LEAFS leafs,
-    // where svFindTouchedLeafs stopped counting and the visible leaf may
-    // be one it never recorded. Like Ironwail (ericw), always send those.
-    if (!visible && ent.numLeafs < MAX_ENT_LEAFS) {
-      continue;
-    }
+    if (!svTouchesPVS(ent, pvs)) continue;
     if (svHiddenFromClient(ent, viewer)) continue;
 
     //johnfitz -- alpha (Ironwail sv_main.c SV_WriteEntitiesToClient)
@@ -249,86 +250,6 @@ export function svWriteEntitiesToClient(
   svEmitPacketEntities(client, pack, msg);
 }
 
-// Per edict: its last think left it moving as it was moving before, and the
-// freetime of the edict that did, so a reused slot starts unmarked
-const svPushThroughThink = new Uint8Array(MAX_EDICTS);
-const svPushThroughFreetime = new Float64Array(MAX_EDICTS);
-
-/**
- * Notes a pusher's think, which SV_Physics_Pusher runs where it stops moving
- * it (svPhysicsPusher). One that moved before it and moves after it (a
- * rerelease func_bob, a train that turns at a corner with no wait) keeps
- * moving through its thinks, so svPushStopWire sends it uncapped. One that
- * stops at its think (a lift, a door, id1's train at a corner), or starts
- * from still at one (id1's train_next), keeps the stop.
- */
-export function svNotePusherThink(ent: Edict, movedBefore: boolean): void {
-  const v = ent.v.velocity;
-  const moves = v[0] !== 0 || v[1] !== 0 || v[2] !== 0;
-  const num = ent.index;
-  if (num < 0 || num >= MAX_EDICTS) {
-    return;
-  }
-  svPushThroughThink[num] = movedBefore && moves ? 1 : 0;
-  svPushThroughFreetime[num] = ent.freetime;
-}
-
-/** Whether ent's last think left it moving on (svNotePusherThink) */
-export function svPusherMovesOn(ent: Edict): boolean {
-  const num = ent.index;
-  return num >= 0 && num < MAX_EDICTS && svPushThroughThink[num] !== 0 &&
-    svPushThroughFreetime[num] === ent.freetime;
-}
-
-/**
- * Not in C: PE_PUSHSTOP's value for an entity, which tells prediction where a
- * lift or a door stops (protocol_defs.ts, PUSHSTOP_*). A MOVETYPE_PUSH entity
- * with a velocity and a think ahead (nextthink > ltime) is moving, and
- * SV_Physics_Pusher moves it until that think (movetime stops at
- * nextthink - ltime), before the progs can stop or turn it: the value is the
- * moment it stops, sv.time + nextthink - ltime. A pusher that has kept moving
- * through its last think, or has more than PUSHSTOP_HORIZON_MS left, is
- * PUSHSTOP_UNCAPPED. One that isn't moving now but has been seen to move since
- * it was spawned (ent.pushSeen) is PUSHSTOP_STILL; one never seen to
- * (hipnotic's func_movewall, moved by setorigin with no velocity) and any
- * other entity is PUSHSTOP_NONE, which the client extrapolates as it does
- * any mover. An edict number reused by another entity starts from
- * PUSHSTOP_NONE, as Edict.reset clears pushSeen.
- *
- * The moment must not change from one snapshot to the next while it is the
- * same one: sv.time - ltime isn't constant, as ltime is a float32 that gains
- * the frame time in steps, so it wanders by microseconds and would cross a
- * millisecond now and then. ent.pushMoment, the last moment sent in
- * milliseconds, is kept while the new one is within PUSHSTOP_JITTER_MS of it;
- * a pusher blocked or stopped for a frame (its ltime doesn't advance) slides
- * by more than that and is sent again.
- * @see WinQuake/sv_phys.c SV_Physics_Pusher
- */
-export function svPushStopWire(ent: Edict): number {
-  if (ent.v.movetype !== MOVETYPE_PUSH) {
-    return PUSHSTOP_NONE;
-  }
-  const v = ent.v.velocity;
-  const left = ent.v.nextthink - ent.v.ltime;
-  if ((v[0] === 0 && v[1] === 0 && v[2] === 0) || !(left > 0)) {
-    ent.pushMoment = 0;
-    return ent.pushSeen ? PUSHSTOP_STILL : PUSHSTOP_NONE;
-  }
-  ent.pushSeen = true;
-  if (svPusherMovesOn(ent) || left * 1000 >= PUSHSTOP_HORIZON_MS) {
-    ent.pushMoment = 0;
-    return PUSHSTOP_UNCAPPED;
-  }
-  const moment = Math.round((sv.time + left) * 1000);
-  if (Math.abs(moment - ent.pushMoment) > PUSHSTOP_JITTER_MS) {
-    ent.pushMoment = moment;
-  }
-  return momentToWire(ent.pushMoment / 1000);
-}
-
-/** svPushStopWire keeps a moment this many ms off the one it is sent as */
-const PUSHSTOP_JITTER_MS = 2;
-
 /**
  * QuakeSpasm sv_main.c SV_WriteEntitiesToClient: U_LERPFINISH for an entity
  * svPhysics marked (svSetSendInterval), because its think interval isn't the
@@ -356,115 +277,44 @@ export function svEntScale(ent: Edict): number {
   return entScaleEncode(ent._fieldAccessor.getFloat(prExtfields.scale));
 }
 
-/** The Usercmd fields msgWriteDeltaUsercmd reads (client.ts owns the class) */
-interface UsercmdLike {
-  msec: number;
-  angles: ArrayLike<number>;
-  forwardmove: number;
-  sidemove: number;
-  upmove: number;
-  buttons: number;
-  impulse: number;
-}
-
 /**
- * Client plus lastcmd, which player.ts svReadClientMove adds the first
- * time it reads a move (Client does not declare it)
- */
-type ClientLastCmd = Client & {
-  lastcmd?: {
-    forwardmove: number;
-    sidemove: number;
-    upmove: number;
-    angles: ArrayLike<number>;
-  } | null;
-};
-
-/**
- * QuakeWorld-style delta compression for usercmd_t
+ * QuakeWorld-style delta compression for usercmd_t, from the command in the
+ * base's state of the player (`fi` at `fat`) to this one's (`ti` at `tat`)
  * @see QW/client/common.c MSG_WriteDeltaUsercmd
  */
 function msgWriteDeltaUsercmd(
   buf: SizeBufLike,
-  from: UsercmdLike,
-  cmd: UsercmdLike,
+  fi: Int32Array,
+  fat: number,
+  ti: Int32Array,
+  tat: number,
 ): void {
   let bits = 0;
-
-  if (cmd.angles[0] !== from.angles[0]) {
-    bits |= CM_ANGLE1;
-  }
-  if (cmd.angles[1] !== from.angles[1]) {
-    bits |= CM_ANGLE2;
-  }
-  if (cmd.angles[2] !== from.angles[2]) {
-    bits |= CM_ANGLE3;
-  }
-  if (cmd.forwardmove !== from.forwardmove) {
-    bits |= CM_FORWARD;
-  }
-  if (cmd.sidemove !== from.sidemove) {
-    bits |= CM_SIDE;
-  }
-  if (cmd.upmove !== from.upmove) {
-    bits |= CM_UP;
-  }
-  if (cmd.buttons !== from.buttons) {
-    bits |= CM_BUTTONS;
-  }
-  if (cmd.impulse !== from.impulse) {
-    bits |= CM_IMPULSE;
-  }
+  if (ti[tat + PS_ANGLES] !== fi[fat + PS_ANGLES]) bits |= CM_ANGLE1;
+  if (ti[tat + PS_ANGLES + 1] !== fi[fat + PS_ANGLES + 1]) bits |= CM_ANGLE2;
+  if (ti[tat + PS_ANGLES + 2] !== fi[fat + PS_ANGLES + 2]) bits |= CM_ANGLE3;
+  if (ti[tat + PS_FORWARD] !== fi[fat + PS_FORWARD]) bits |= CM_FORWARD;
+  if (ti[tat + PS_SIDE] !== fi[fat + PS_SIDE]) bits |= CM_SIDE;
+  if (ti[tat + PS_UP] !== fi[fat + PS_UP]) bits |= CM_UP;
+  if (ti[tat + PS_BUTTONS] !== fi[fat + PS_BUTTONS]) bits |= CM_BUTTONS;
+  if (ti[tat + PS_IMPULSE] !== fi[fat + PS_IMPULSE]) bits |= CM_IMPULSE;
 
   msgWriteByte(buf, bits);
 
-  if (bits & CM_ANGLE1) {
-    msgWriteAngle16(buf, cmd.angles[0]);
-  }
-  if (bits & CM_ANGLE2) {
-    msgWriteAngle16(buf, cmd.angles[1]);
-  }
-  if (bits & CM_ANGLE3) {
-    msgWriteAngle16(buf, cmd.angles[2]);
-  }
-  if (bits & CM_FORWARD) {
-    msgWriteShort(buf, cmd.forwardmove);
-  }
-  if (bits & CM_SIDE) {
-    msgWriteShort(buf, cmd.sidemove);
-  }
-  if (bits & CM_UP) {
-    msgWriteShort(buf, cmd.upmove);
-  }
-  if (bits & CM_BUTTONS) {
-    msgWriteByte(buf, cmd.buttons);
-  }
-  if (bits & CM_IMPULSE) {
-    msgWriteByte(buf, cmd.impulse);
-  }
+  if (bits & CM_ANGLE1) msgWriteShort(buf, ti[tat + PS_ANGLES]);
+  if (bits & CM_ANGLE2) msgWriteShort(buf, ti[tat + PS_ANGLES + 1]);
+  if (bits & CM_ANGLE3) msgWriteShort(buf, ti[tat + PS_ANGLES + 2]);
+  if (bits & CM_FORWARD) msgWriteShort(buf, ti[tat + PS_FORWARD]);
+  if (bits & CM_SIDE) msgWriteShort(buf, ti[tat + PS_SIDE]);
+  if (bits & CM_UP) msgWriteShort(buf, ti[tat + PS_UP]);
+  if (bits & CM_BUTTONS) msgWriteByte(buf, ti[tat + PS_BUTTONS]);
+  if (bits & CM_IMPULSE) msgWriteByte(buf, ti[tat + PS_IMPULSE]);
 }
 
-// null command for delta compression baseline
-const nullcmd = {
-  msec: 0,
-  angles: new Float32Array(3),
-  forwardmove: 0,
-  sidemove: 0,
-  upmove: 0,
-  buttons: 0,
-  impulse: 0,
-};
-
-// Cached player command for svWritePlayersToClient (avoid per-frame allocations)
-const _playerCmd = {
-  msec: 0,
-  angles: new Float32Array(3),
-  forwardmove: 0,
-  sidemove: 0,
-  upmove: 0,
-  buttons: 0,
-  impulse: 0,
-};
+/** An angle as msgWriteAngle16 sends it, read back as a signed short */
+function angle16Wire(f: number): number {
+  return wireShort(((f * 65536 / 360) | 0) & 65535);
+}
 
 /**
  * Player model index for checking if model changed
@@ -477,12 +327,17 @@ export function svResetPlayerModel(): void {
   svPlayermodel = 0;
 }
 
+// The state of a player who wasn't in the base (slot 0)
+const _defaultPlayer = new SnapshotPlayers();
+
 /**
- * QuakeWorld-style player info for client-side prediction
+ * QuakeWorld-style player info for client-side prediction. Revision 21: each
+ * player is a delta from their state in the snapshot svc_serversequence named
+ * (svSnapshotBaseAge), which this frame's record keeps for later ones.
  * @see QW/server/sv_ents.c SV_WritePlayersToClient
  */
 export function svWritePlayersToClient(
-  _client: Client,
+  client: Client,
   clent: Edict,
   pvs: Uint8Array,
   msg: SizeBufLike,
@@ -493,9 +348,21 @@ export function svWritePlayersToClient(
     const playerModel = svPlayerModel();
     svPlayermodel = playerModel !== null ? svModelIndex(playerModel) : -1;
   }
+  psSetDefault(_defaultPlayer, svPlayermodel);
+
+  // what this snapshot sends, and the snapshot it is a delta from
+  const record = client.frames[client.outgoingSequence & PE_UPDATE_MASK]
+    .players;
+  record.present = 0;
+  const age = svSnapshotBaseAge(client);
+  const base = age !== 0 ?
+    client.frames[(client.outgoingSequence - age) & PE_UPDATE_MASK].players :
+    null;
+  const ti = record.ints;
+  const tf = record.floats;
 
   for (let j = 0; j < svs.maxclients; j++) {
-    const cl = svs.clients[j] as ClientLastCmd;
+    const cl = svs.clients[j];
     const ent = cl.edict;
     if (ent == null || ent.v == null) {
       continue;
@@ -508,7 +375,7 @@ export function svWritePlayersToClient(
     // state, not the leaver's last move.
     // A held player (its connection lost, its place kept) is a silent client:
     // alive and solid to prediction, with no live command
-    const held = cl.held === true && cl.heldInLevel === true;
+    const held = cl.hold.held === true && cl.hold.inLevel === true;
     const gone = held ? false : cl.active === false || cl.spawned === false;
     const still = gone || held; // no moves: not aged, no stale command
     if (gone && (ent.free || svHasNoModel(ent))) {
@@ -523,22 +390,12 @@ export function svWritePlayersToClient(
       if (svHiddenFromClient(ent, prEdictToProg(clent))) continue;
 
       // Check PVS - skip if not visible
-      let i;
-      for (i = 0; i < ent.numLeafs; i++) {
-        const leafnum = ent.leafnums[i];
-        if (pvs[leafnum >> 3] & (1 << (leafnum & 7))) {
-          break;
-        }
-      }
-
-      // Ironwail's MAX_ENT_LEAFS exception, as in SV_WriteEntitiesToClient
-      if (i === ent.numLeafs && ent.numLeafs < MAX_ENT_LEAFS) {
-        continue; // not visible
-      }
+      if (!svTouchesPVS(ent, pvs)) continue;
     }
 
     // leave room for this player and an empty packetentities after it;
-    // C has no playerinfo, so this mirrors its per-entity overflow check
+    // C has no playerinfo, so this mirrors its per-entity overflow check.
+    // The players after it are not in this snapshot.
     if (
       msg.maxsize - msg.cursize <
         MAX_PLAYERINFO_BYTES + MIN_PACKETENTITIES_BYTES
@@ -547,67 +404,120 @@ export function svWritePlayersToClient(
       return;
     }
 
-    let pflags = PF_MSEC | PF_COMMAND;
+    // the base: the player's state in it, or the default if not there
+    const inBase = base !== null && (base.present & (1 << j)) !== 0;
+    const fi = inBase ? base.ints : _defaultPlayer.ints;
+    const ff = inBase ? base.floats : _defaultPlayer.floats;
+    const fat = inBase ? j * PS_FIELDS : 0;
+    const tat = j * PS_FIELDS;
+    const self = ent === clent;
 
-    if (ent.v.modelindex !== svPlayermodel) {
-      pflags |= PF_MODEL;
+    // This snapshot's state, as the wire carries it
+    // Not in QW: other players at this tick's time, however many of their
+    // moves it holds (client_move.ts svPlayerTickOrigin)
+    const origin = self || still ? ent.v.origin : svPlayerTickOrigin(cl);
+    for (let i = 0; i < 3; i++) {
+      tf[tat + PS_ORIGIN + i] = origin[i]; // QW: a 1/8 coord; rounding shows as prediction error
+    }
+    ti[tat + PS_FRAME] = (ent.v.frame | 0) & 0xFFFF; // QW: a byte (Ironwail's U_FRAME2)
+
+    // For self, don't send msec/command (already known), but send weaponframe
+    if (self) {
+      ti.fill(0, tat + PS_ANGLES, tat + PS_IMPULSE + 1);
+    } else {
+      // a gone client's last command is a stale one
+      const lastcmd = still ? null : cl.move.last;
+      ti[tat + PS_FORWARD] = lastcmd !== null ?
+        wireShort(lastcmd.forwardmove | 0) :
+        0;
+      ti[tat + PS_SIDE] = lastcmd !== null ?
+        wireShort(lastcmd.sidemove | 0) :
+        0;
+      ti[tat + PS_UP] = lastcmd !== null ? wireShort(lastcmd.upmove | 0) : 0;
+      // Deviation: QW's server never sends buttons. The jump bit (2) is
+      // set while a held jump button can still act: not yet used (QC
+      // clears FL_JUMPRELEASED when it jumps), or swimming. So the
+      // client's extrapolation, which starts with the button released,
+      // doesn't jump again for a held button.
+      const jumps = !still && ent.v.button2 !== 0 && ent.v.health > 0 &&
+        ((ent.v.flags & FL_JUMPRELEASED) !== 0 || ent.v.waterlevel >= 2);
+      ti[tat + PS_BUTTONS] = jumps ? 2 : 0;
+      ti[tat + PS_IMPULSE] = 0;
+      // Copy angles from edict if dead (don't show corpse looking around)
+      if (ent.v.health <= 0 || still) {
+        ti[tat + PS_ANGLES] = 0;
+        ti[tat + PS_ANGLES + 1] = angle16Wire(ent.v.angles[1]);
+        ti[tat + PS_ANGLES + 2] = 0;
+      } else {
+        for (let i = 0; i < 3; i++) {
+          ti[tat + PS_ANGLES + i] = angle16Wire(cl.move.last.angles[i]);
+        }
+      }
     }
     for (let i = 0; i < 3; i++) {
-      if (ent.v.velocity[i] !== 0) {
+      ti[tat + PS_VELOCITY + i] = wireShort(ent.v.velocity[i] | 0);
+    }
+    ti[tat + PS_WEAPONFRAME] = self ? (ent.v.weaponframe | 0) & 0xFFFF : 0;
+    ti[tat + PS_EFFECTS] = svWireEffects(ent.v.effects) & 0xFF;
+    ti[tat + PS_MODEL] = (ent.v.modelindex | 0) & 0xFFFF;
+    ti[tat + PS_SKIN] = (ent.v.skin | 0) & 0xFF;
+    svUpdateEntAlpha(ent);
+    ti[tat + PS_ALPHA] = ent.alpha & 0xFF;
+    // QuakeSpasm sends players with the other entities, U_SCALE and
+    // U_LERPFINISH included (svPlayerExtension)
+    ti[tat + PS_SCALE] = svEntScale(ent) & 0xFF;
+    ti[tat + PS_LERPFINISH] = svLerpFinishWire(ent) & 0xFFFF;
+    ti[tat + PS_TRAILEFFECT] = svTrailEffect(ent) & 0xFFFF;
+    ti[tat + PS_EMITEFFECT] = svEmitEffect(ent) & 0xFFFF;
+
+    // the delta bits: what differs from the base
+    let pflags = 0;
+    for (let i = 0; i < 3; i++) {
+      if (tf[tat + PS_ORIGIN + i] !== ff[fat + PS_ORIGIN + i]) {
+        pflags |= PF_ORIGIN1 << i;
+      }
+      if (ti[tat + PS_VELOCITY + i] !== fi[fat + PS_VELOCITY + i]) {
         pflags |= PF_VELOCITY1 << i;
       }
     }
+    if (ti[tat + PS_FRAME] !== fi[fat + PS_FRAME]) pflags |= PF_FRAME;
+    for (let k = PS_ANGLES; k <= PS_IMPULSE; k++) {
+      if (ti[tat + k] !== fi[fat + k]) {
+        pflags |= PF_COMMAND;
+        break;
+      }
+    }
+    if (ti[tat + PS_WEAPONFRAME] !== fi[fat + PS_WEAPONFRAME]) {
+      pflags |= PF_WEAPONFRAME;
+    }
+    if (ti[tat + PS_EFFECTS] !== fi[fat + PS_EFFECTS]) pflags |= PF_EFFECTS;
+    if (ti[tat + PS_MODEL] !== fi[fat + PS_MODEL]) pflags |= PF_MODEL;
+    if (ti[tat + PS_SKIN] !== fi[fat + PS_SKIN]) pflags |= PF_SKINNUM;
+    if (ti[tat + PS_ALPHA] !== fi[fat + PS_ALPHA]) pflags |= PF_ALPHA;
+    if (ti[tat + PS_SCALE] !== fi[fat + PS_SCALE]) pflags |= PF_SCALE;
+    if (ti[tat + PS_LERPFINISH] !== fi[fat + PS_LERPFINISH]) {
+      pflags |= PF_LERPFINISH;
+    }
+    if (ti[tat + PS_TRAILEFFECT] !== fi[fat + PS_TRAILEFFECT]) {
+      pflags |= PF_TRAILEFFECT;
+    }
+    if (ti[tat + PS_EMITEFFECT] !== fi[fat + PS_EMITEFFECT]) {
+      pflags |= PF_EMITEFFECT;
+    }
 
-    const effects = svWireEffects(ent.v.effects);
-    if (effects !== 0) {
-      pflags |= PF_EFFECTS;
-    }
-    if (ent.v.skin !== 0) {
-      pflags |= PF_SKINNUM;
-    }
+    // the value bits: the state, in every message
     if (ent.v.health <= 0 || gone) {
       pflags |= PF_DEAD;
     }
     if (ent.v.mins[2] !== -24) {
       pflags |= PF_GIB;
     }
-    svUpdateEntAlpha(ent);
-    if (ent.alpha !== ENTALPHA_DEFAULT) {
-      pflags |= PF_ALPHA;
-    }
-    // QuakeSpasm sends players with the other entities, U_SCALE and
-    // U_LERPFINISH included. A player isn't a delta, so these go in every
-    // snapshot while they are set (svPlayerExtension)
-    const scale = svEntScale(ent);
-    const lerpFinish = svLerpFinishWire(ent);
-    const trailEffect = svTrailEffect(ent);
-    const emitEffect = svEmitEffect(ent);
     if (svPmoveNoPredict(cl, ent)) {
       pflags |= PF_NOPREDICT;
     }
-    if (scale !== ENTSCALE_DEFAULT) {
-      pflags |= PF_SCALE;
-    }
-    if (lerpFinish !== 0) {
-      pflags |= PF_LERPFINISH;
-    }
-    if (trailEffect !== 0) {
-      pflags |= PF_TRAILEFFECT;
-    }
-    if (emitEffect !== 0) {
-      pflags |= PF_EMITEFFECT;
-    }
-    // the byte of bits 16 to 23, when one of them is set
-    if (pflags & 0xFF0000) {
-      pflags |= PF_EXTEND;
-    }
-
-    // For self, don't send msec/command (already known), but send weaponframe
-    if (ent === clent) {
-      pflags &= ~(PF_MSEC | PF_COMMAND);
-      if (ent.v.weaponframe !== 0) {
-        pflags |= PF_WEAPONFRAME;
-      }
+    let msec = 0;
+    let teleport = 0;
+    if (self) {
       // for prediction (pmove.ts pmNQPlayerMove)
       if (ent.v.movetype === MOVETYPE_NOCLIP) {
         pflags |= PF_NOCLIP;
@@ -616,120 +526,61 @@ export function svWritePlayersToClient(
       }
       // svAirMove's back-move lock after a teleporter, and waterjump
       if (ent.v.teleport_time > sv.time) {
+        teleport = Math.min(
+          255,
+          Math.ceil((ent.v.teleport_time - sv.time) * 100),
+        );
         pflags |= PF_TELEPORT;
       }
+    } else {
+      // how old the state sent is: none once moved to the tick
+      msec = cl.move.age !== 0 || still ?
+        0 :
+        (1000 * (sv.time - (cl.localtime || 0))) | 0;
+      if (msec > 255) msec = 255;
+      if (msec < 0) msec = 0;
+      if (msec !== 0) pflags |= PF_MSEC;
     }
+
+    // the bytes of bits 16 to 23 and 24 to 31, when one of them is set
+    if ((pflags & 0xFF000000) !== 0) pflags |= PF_EXTEND2;
+    if ((pflags & 0xFFFF0000) !== 0) pflags |= PF_EXTEND;
 
     msgWriteByte(msg, svc_playerinfo);
     msgWriteByte(msg, j);
     msgWriteShort(msg, pflags & 0xFFFF);
-    if (pflags & PF_EXTEND) {
-      msgWriteByte(msg, pflags >> 16);
-    }
+    if (pflags & PF_EXTEND) msgWriteByte(msg, pflags >> 16);
+    if (pflags & PF_EXTEND2) msgWriteByte(msg, pflags >>> 24);
 
-    // Not in QW: other players at this tick's time, however many of their
-    // moves it holds (player.ts svPlayerTickOrigin)
-    const origin = ent === clent || still ?
-      ent.v.origin :
-      svPlayerTickOrigin(cl);
+    // the fields, in bit order
     for (let i = 0; i < 3; i++) {
-      msgWriteFloat(msg, origin[i]); // QW: a 1/8 coord; rounding shows as prediction error
-    }
-
-    msgWriteShort(msg, ent.v.frame); // QW: a byte (Ironwail's U_FRAME2)
-
-    if (pflags & PF_MSEC) {
-      // how old the state sent is: none once moved to the tick
-      let msec = cl.moveAge !== 0 || still ?
-        0 :
-        (1000 * (sv.time - (cl.localtime || 0))) | 0;
-      if (msec > 255) {
-        msec = 255;
+      if (pflags & (PF_ORIGIN1 << i)) {
+        msgWriteFloat(msg, tf[tat + PS_ORIGIN + i]);
       }
-      if (msec < 0) {
-        msec = 0;
-      }
-      msgWriteByte(msg, msec);
     }
-
-    if (pflags & PF_COMMAND) {
-      // Get the client's last command (reuse cached object)
-      _playerCmd.msec = 0;
-      // a gone client's last command is a stale one
-      const lastcmd = still ? null : cl.lastcmd;
-      _playerCmd.forwardmove = lastcmd != null ? lastcmd.forwardmove : 0;
-      _playerCmd.sidemove = lastcmd != null ? lastcmd.sidemove : 0;
-      _playerCmd.upmove = lastcmd != null ? lastcmd.upmove : 0;
-      // Deviation: QW's server never sends buttons. The jump bit (2) is
-      // set while a held jump button can still act: not yet used (QC
-      // clears FL_JUMPRELEASED when it jumps), or swimming. So the
-      // client's extrapolation, which starts with the button released,
-      // doesn't jump again for a held button.
-      const jumps = !still && ent.v.button2 !== 0 && ent.v.health > 0 &&
-        ((ent.v.flags & FL_JUMPRELEASED) !== 0 || ent.v.waterlevel >= 2);
-      _playerCmd.buttons = jumps ? 2 : 0;
-      _playerCmd.impulse = 0;
-      const cmd = _playerCmd;
-
-      // Copy angles from edict if dead (don't show corpse looking around)
-      if (ent.v.health <= 0 || still) {
-        cmd.angles[0] = 0;
-        cmd.angles[1] = ent.v.angles[1];
-        cmd.angles[2] = 0;
-      } else if (cl.lastcmd) {
-        cmd.angles[0] = cl.lastcmd.angles ? cl.lastcmd.angles[0] : 0;
-        cmd.angles[1] = cl.lastcmd.angles ? cl.lastcmd.angles[1] : 0;
-        cmd.angles[2] = cl.lastcmd.angles ? cl.lastcmd.angles[2] : 0;
-      }
-
-      msgWriteDeltaUsercmd(msg, nullcmd, cmd);
-    }
-
+    if (pflags & PF_FRAME) msgWriteShort(msg, ti[tat + PS_FRAME]);
+    if (pflags & PF_COMMAND) msgWriteDeltaUsercmd(msg, fi, fat, ti, tat);
+    if (pflags & PF_MSEC) msgWriteByte(msg, msec);
     for (let i = 0; i < 3; i++) {
       if (pflags & (PF_VELOCITY1 << i)) {
-        msgWriteShort(msg, ent.v.velocity[i]);
+        msgWriteShort(msg, ti[tat + PS_VELOCITY + i]);
       }
     }
-
-    if (pflags & PF_MODEL) {
-      msgWriteShort(msg, ent.v.modelindex); // QW: a byte (MAX_MODELS 4096 here)
-    }
-
-    if (pflags & PF_SKINNUM) {
-      msgWriteByte(msg, ent.v.skin);
-    }
-
-    if (pflags & PF_EFFECTS) {
-      msgWriteByte(msg, effects);
-    }
-
     if (pflags & PF_WEAPONFRAME) {
-      msgWriteShort(msg, ent.v.weaponframe); // QW: a byte
+      msgWriteShort(msg, ti[tat + PS_WEAPONFRAME]); // QW: a byte
     }
+    if (pflags & PF_EFFECTS) msgWriteByte(msg, ti[tat + PS_EFFECTS]);
+    if (pflags & PF_MODEL) {
+      msgWriteShort(msg, ti[tat + PS_MODEL]); // QW: a byte (MAX_MODELS 4096 here)
+    }
+    if (pflags & PF_SKINNUM) msgWriteByte(msg, ti[tat + PS_SKIN]);
+    if (pflags & PF_ALPHA) msgWriteByte(msg, ti[tat + PS_ALPHA]);
+    if (pflags & PF_TELEPORT) msgWriteByte(msg, teleport);
+    if (pflags & PF_SCALE) msgWriteByte(msg, ti[tat + PS_SCALE]);
+    if (pflags & PF_LERPFINISH) msgWriteShort(msg, ti[tat + PS_LERPFINISH]);
+    if (pflags & PF_TRAILEFFECT) msgWriteShort(msg, ti[tat + PS_TRAILEFFECT]);
+    if (pflags & PF_EMITEFFECT) msgWriteShort(msg, ti[tat + PS_EMITEFFECT]);
 
-    if (pflags & PF_TELEPORT) {
-      msgWriteByte(
-        msg,
-        Math.min(255, Math.ceil((ent.v.teleport_time - sv.time) * 100)),
-      );
-    }
-
-    if (pflags & PF_ALPHA) {
-      msgWriteByte(msg, ent.alpha);
-    }
-
-    // PF_EXTEND's fields, last in the message
-    if (pflags & PF_SCALE) {
-      msgWriteByte(msg, scale);
-    }
-    if (pflags & PF_LERPFINISH) {
-      msgWriteShort(msg, lerpFinish);
-    }
-    if (pflags & PF_TRAILEFFECT) {
-      msgWriteShort(msg, trailEffect);
-    }
-    if (pflags & PF_EMITEFFECT) {
-      msgWriteShort(msg, emitEffect);
-    }
+    record.present |= 1 << j;
   }
 }

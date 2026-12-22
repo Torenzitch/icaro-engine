@@ -1,11 +1,10 @@
 // Origin: Icaro
 // Lobby servers and rooms: which transport, Turnstile, hosting and join links.
 
-import { sysParseLobbyURL } from "../platform/sys.ts";
+import { sysPageParam, sysParseLobbyURL } from "../platform/sys.ts";
 import {
   _browser,
   _netDriverReady,
-  _netPageParam,
   type NetRoomConfig,
   netRtcDriverLevel,
   netWsDriverLevel,
@@ -14,9 +13,10 @@ import type { LobbyRooms } from "./transports.ts";
 
 // Rooms are hosted in players' browsers over WebRTC. The lobby, which lists
 // them and passes the signals that connect them, is reached over WebSocket: at
-// ?server=<ws or wss URL>, else at /mp on the page's own host, or a local
-// `deno task lobby` for a page on localhost (wsDefaultServer). A ?server= that
-// isn't the page's default is asked about first.
+// ?server=<ws or wss URL>, else at the page's default (wsDefaultServer): the
+// lobby a game's page names (its icaro-lobby <meta>), else /mp on the page's
+// own host, or a local `deno task lobby` for a page on localhost. A ?server=
+// that isn't the default is asked about first.
 
 /** True when the browser can reach another player: WebSocket or WebRTC. */
 export function netMultiplayerAvailable(): boolean {
@@ -44,10 +44,10 @@ function _netCheckPageLobby(server: string): string | null {
  * The valid ?server= lobby the player has yet to say yes to, or null. A link
  * can name any lobby, so one that isn't the page's default (what it would use
  * with no ?server=) isn't connected to until netAcceptLobby
- * (multiplayer-security.md, S7).
+ * (a crafted link could point the player at an attacker's lobby).
  */
 export function netUnconfirmedLobby(): string | null {
-  const server = _netPageParam("server");
+  const server = sysPageParam("server");
   if (server === null || server.length === 0) return null;
   const lobby = _netCheckPageLobby(server);
   if (lobby === null || lobby === netAcceptedLobby) return null;
@@ -65,7 +65,7 @@ export function netAcceptLobby(lobby: string): void {
  * back to a default).
  */
 export function netLobbyServer(): string | null {
-  const server = _netPageParam("server");
+  const server = sysPageParam("server");
   if (server !== null && server.length > 0) {
     if (netUnconfirmedLobby() !== null) return null;
     return _netCheckPageLobby(server);

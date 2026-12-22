@@ -4,16 +4,10 @@
 import { sysFloatTime } from "../platform/sys.ts";
 import { conPrintf } from "../console/print.ts";
 import { qAtoi } from "../util/tokenize.ts";
-import { netPort } from "./framing.ts";
 import { cbufAddText, cmdArgc, cmdArgv } from "../console/cmd.ts";
 import { cvarSet } from "../console/cvar.ts";
 import { hostcache, netCounts, netDrivers } from "./socket.ts";
 import { netState } from "./globals.ts";
-import {
-  localServer,
-  localServerForward,
-  localServerLink,
-} from "../host/local_server.ts";
 
 let slistStartTime = 0;
 
@@ -44,7 +38,7 @@ export function netListenF() {
 
   // Web-only: a server in a Worker listens there too. Here, the page's
   // WebRTC driver answers a room's joiners and relays them to it.
-  if (localServerLink() !== null) localServerForward();
+  netState.forwardToLocalServer();
 
   const numdrivers = netState.netNumDrivers;
   for (let i = 0; i < numdrivers; i++) {
@@ -60,16 +54,15 @@ export function maxPlayersF() {
   // Web-only: a server in a Worker takes it, and listens there by the rule
   // below. The page listens by it too, for its WebRTC driver to answer the
   // room's joiners; the Worker's server, which checks the number, decides.
-  if (localServerLink() !== null) {
-    localServerForward();
-    if (cmdArgc() !== 2 || localServer().active === true) return;
+  if (netState.forwardToLocalServer()) {
+    if (cmdArgc() !== 2 || netState.localServerActive() === true) return;
     const n = qAtoi(cmdArgv(1));
     if (n <= 1 && netState.listening) cbufAddText("listen 0\n");
     if (n > 1 && !netState.listening) cbufAddText("listen 1\n");
     return;
   }
 
-  const { sv, svs } = netPort;
+  const { sv, svs } = netState;
   if (sv === null || svs === null) return;
   if (cmdArgc() !== 2) {
     conPrintf('"maxplayers" is "' + svs.maxclients + '"\n');
@@ -169,7 +162,13 @@ function printSlistTrailer() {
   }
 }
 
-/** @see WinQuake/net_main.c NET_Slist_f */
+/**
+ * Deviation: C's `slistSilent` (the menu's search sets it to print nothing) and
+ * `slistLocal` (false skips driver 0, the loopback driver, in Slist_Send and
+ * Slist_Poll) are dropped. Only the `slist` command starts a search here, so
+ * it always prints and asks every driver.
+ * @see WinQuake/net_main.c NET_Slist_f
+ */
 export function netSlistF(): void {
   if (netState.slistInProgress) {
     return;

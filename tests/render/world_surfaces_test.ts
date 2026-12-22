@@ -4,6 +4,7 @@ import { assert, assertEqual, assertNear } from "../support/assert.ts";
 import { hostTiming } from "../../src/sim/frame_clock.ts";
 import { rState } from "../../src/render/render_state.ts";
 import { frontState } from "../../src/render/frontend/state.ts";
+import { handPack } from "../support/hand_pack.ts";
 
 // Bootstrap the renderer's existing circular module graph in its safe order.
 const gl_rsurf = await import("../../src/render/world_surfaces.ts");
@@ -62,15 +63,15 @@ const VECS = [[1, 0, 0, 0], [0, 1, 0, 0]];
 const surfaceGeometry = (surf) =>
   gl_world_meshes.rWorldSurfaceGeometry(worldDescBuild(worldOf([surf])), 0);
 
-const { r_wateralpha } = await import("../../src/render/frontend/refdef.ts");
+const { r_lavaalpha, r_wateralpha } = await import(
+  "../../src/render/frontend/refdef.ts"
+);
 const { cl } = await import("../../src/client/session.ts");
 const gl_materials = await import("../../src/render/materials.ts");
 const gl_world_batch = await import("../../src/render/world_batch.ts");
 const THREE = await import("three");
-const { SURF_DRAWWATER } = await import(
-  "../../src/sim/model/types.ts"
-);
-const mod_types = await import("../../src/sim/model/types.ts");
+const { SURF_DRAWWATER } = await import("../../src/sim/model/types_brush.ts");
+const mod_types = await import("../../src/sim/model/types_brush.ts");
 const { SURF_DRAWTURB } = mod_types;
 const { frustum } = await import("../../src/render/frontend/view_frustum.ts");
 const { ENTALPHA_DEFAULT, ENTSCALE_DEFAULT, entScaleEncode } = await import(
@@ -1170,8 +1171,8 @@ Deno.test("a world liquid's geometry uses DrawGLPoly's winding and the unwarped 
   const uv = g.attributes.uv.array;
   assertEqual(pos.length, 2 * 3 * 3, "two triangles");
   assertEqual(g.attributes.uv1, undefined, "no lightmap coordinates unlit");
-  // BatchedMesh's shader transforms the normal, and warns without one
-  assertEqual(g.attributes.normal.array.length, pos.length, "normals");
+  // no water material reads a normal
+  assertEqual(g.attributes.normal, undefined, "no normal");
   // fan 0, i+2, i+1: (0,0) (64,64) (64,0), then (0,0) (0,64) (64,64)
   const xy = [0, 0, 64, 64, 64, 0, 0, 0, 0, 64, 64, 64];
   for (let i = 0; i < 6; i++) {
@@ -1184,6 +1185,35 @@ Deno.test("a world liquid's geometry uses DrawGLPoly's winding and the unwarped 
   const cross = (pos[3] - pos[0]) * (pos[7] - pos[1]) -
     (pos[4] - pos[1]) * (pos[6] - pos[0]);
   assertEqual(cross < 0, true, "this fan's face looks down, as the poly's");
+});
+
+Deno.test("a liquid's WorldBatch draws its shown triangle lists as given", () => {
+  const tri = (z) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute(
+      "position",
+      new THREE.BufferAttribute(
+        new Float32Array([0, 0, z, 1, 0, z, 0, 1, z]),
+        3,
+      ),
+    );
+    return g;
+  };
+  const batch = new gl_world_batch.WorldBatch(
+    3,
+    9,
+    new THREE.MeshBasicMaterial(),
+    true,
+  );
+  for (let i = 0; i < 3; i++) batch.addSurface(tri(i));
+  const index = () =>
+    Array.from(batch.geometry.index.array)
+      .slice(0, batch.geometry.drawRange.count).join();
+  assertEqual(index(), "0,1,2,3,4,5,6,7,8", "every surface, in order");
+  batch.setVisibleAt(1, false);
+  batch.onBeforeRender();
+  assertEqual(index(), "0,1,2,6,7,8", "the hidden one left out");
+  batch.dispose();
 });
 
 Deno.test("a world liquid's geometry from the WorldDesc is its warp polygons'", () => {
@@ -1215,7 +1245,7 @@ Deno.test("world liquids draw as batches whose material follows the alpha cvars"
   const oldWorldmodel = cl.worldmodel;
   const oldModels = cl.modelPrecache.slice();
   const oldWaterAlpha = r_wateralpha.value;
-  const oldLavaAlpha = mod_types.r_lavaalpha.value;
+  const oldLavaAlpha = r_lavaalpha.value;
   const oldFrame = frontState.rFrameCount;
   const surfaces = waterSurfaces(
     4,
@@ -1236,15 +1266,17 @@ Deno.test("world liquids draw as batches whose material follows the alpha cvars"
     assertEqual(water.material.side, THREE.FrontSide, "front faces only");
     assertEqual(water.material.transparent, false, "opaque by default");
     assertEqual(water.parent.name, "quake_water", "not in the hashed group");
-    assertEqual(water.sortObjects, false, "no sort");
+    assertEqual(water.liquid, true, "a liquid's WorldBatch: one draw");
+    assertEqual(water.material.depthWrite, true, "opaque writes depth");
 
     r_wateralpha.value = 0.5;
-    mod_types.r_lavaalpha.value = 0.25;
+    r_lavaalpha.value = 0.25;
     fillMaterials();
     gl_water.rUpdateWaterBatches();
     assertEqual(water.material.transparent, true, "r_wateralpha 0.5");
     assertEqual(water.material.opacity, 0.5, "water opacity");
-    assertEqual(water.sortObjects, true, "translucent layers sort");
+    // QuakeSpasm R_BeginTransparentDrawing: glDepthMask (GL_FALSE)
+    assertEqual(water.material.depthWrite, false, "translucent: no depth");
     assertEqual(lava.material.opacity, 0.25, "r_lavaalpha 0.25");
     const translucent = water.material;
 
@@ -1252,7 +1284,7 @@ Deno.test("world liquids draw as batches whose material follows the alpha cvars"
     fillMaterials();
     gl_water.rUpdateWaterBatches();
     assertEqual(water.material.transparent, false, "r_wateralpha 1");
-    assertEqual(water.sortObjects, false, "opaque batch skips the sort");
+    assertEqual(water.material.depthWrite, true, "opaque again");
     r_wateralpha.value = 0.5;
     fillMaterials();
     gl_water.rUpdateWaterBatches();
@@ -1267,7 +1299,7 @@ Deno.test("world liquids draw as batches whose material follows the alpha cvars"
     cl.worldmodel = oldWorldmodel;
     cl.modelPrecache.splice(0, cl.modelPrecache.length, ...oldModels);
     r_wateralpha.value = oldWaterAlpha;
-    mod_types.r_lavaalpha.value = oldLavaAlpha;
+    r_lavaalpha.value = oldLavaAlpha;
     frontState.rFrameCount = oldFrame;
   }
 });
@@ -1461,10 +1493,10 @@ Deno.test("buildLightmaps loads an external brush model's rows after the world's
     map.textures = [{ name: "wall", flags: 0 }];
     for (const face of map.faces) face.texinfo = 0;
     const bytes = writeMap(false, map);
-    comAddPack({
+    comAddPack(handPack({
       files: [{ name, filepos: 0, filelen: bytes.length }],
       data: new Uint8Array(bytes).buffer,
-    });
+    }));
     return model_mod.modForName(name, true);
   };
   const world = load("maps/__ext_world.bsp");
@@ -1612,10 +1644,10 @@ async function withAnimatedWorld(name, textures, body) {
   map.textures = textures;
   for (const face of map.faces) face.texinfo = 0;
   const bytes = writeMap(false, map);
-  comAddPack({
+  comAddPack(handPack({
     files: [{ name, filepos: 0, filelen: bytes.length }],
     data: new Uint8Array(bytes).buffer,
-  });
+  }));
   const world = model_mod.modForName(name, true);
   const oldWorldmodel = cl.worldmodel;
   const oldModels = cl.modelPrecache.slice();

@@ -5,6 +5,7 @@
 // headless (apps/headless/host.ts), so the commands are the real ones.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
+import { keyState } from "../../../src/console/keys/key_state.ts";
 import { assert } from "../../support/assert.ts";
 import {
   headlessInit,
@@ -35,7 +36,6 @@ import { cvarFindVar, cvarWriteVariables } from "../../../src/console/cvar.ts";
 import { conSetAgentHook } from "../../../src/console/console.ts";
 import { hostWriteConfiguration } from "../../../src/host/startup.ts";
 import { K_F11, K_F12 } from "../../../src/platform/key_codes.ts";
-import { keybindings } from "../../../src/console/keys/tables.ts";
 import { inAttack } from "../../../src/client/input.ts";
 import { fogGetState } from "../../../src/render/frontend/fog.ts";
 import { localServer, setLocalServer } from "../../../src/host/local_server.ts";
@@ -101,7 +101,7 @@ Deno.test("stufftext: the player's own server is local and fully trusted", () =>
   clClearStuffText();
   try {
     stuff('bind F12 "impulse 9"\nalias stufftest_local "echo x"\n');
-    assert(keybindings[K_F12] === "impulse 9", "local bind ran");
+    assert(keyState.keybindings[K_F12] === "impulse 9", "local bind ran");
     assert(aliasExists("stufftest_local") === true, "local alias ran");
   } finally {
     cmdExecuteString("unbind F12", srcCommand);
@@ -178,7 +178,7 @@ Deno.test("stufftext: demos and remote hosts are not local", () => {
 Deno.test("stufftext: a remote host can't bind, alias, exec, connect or write a file", () => {
   const before = storageSnapshot();
   const netcon = cls.netcon;
-  const binding = keybindings[K_F11];
+  const binding = keyState.keybindings[K_F11];
   let out = "";
   asRemote(() => {
     clClearStuffText();
@@ -196,7 +196,7 @@ Deno.test("stufftext: a remote host can't bind, alias, exec, connect or write a 
     );
   });
 
-  assert(keybindings[K_F11] === binding, "F11 was rebound");
+  assert(keyState.keybindings[K_F11] === binding, "F11 was rebound");
   assert(aliasExists("stufftest_evil") === false, "alias was made");
   assert(cls.netcon === netcon, "the client connected elsewhere");
   assert(storageSnapshot() === before, "something was written to storage");
@@ -222,7 +222,7 @@ Deno.test("stufftext: a remote host can't bind, alias, exec, connect or write a 
 });
 
 Deno.test("stufftext: a remote host can't slip a command past the allowlist", () => {
-  const binding = keybindings[K_F11];
+  const binding = keyState.keybindings[K_F11];
   asRemote(() => {
     clClearStuffText();
     stuff(
@@ -237,7 +237,7 @@ Deno.test("stufftext: a remote host can't slip a command past the allowlist", ()
       "nd F11 quit\n",
     );
   });
-  assert(keybindings[K_F11] === binding, "F11 was rebound");
+  assert(keyState.keybindings[K_F11] === binding, "F11 was rebound");
 
   // an allowed cvar name never reaches the player's alias of that name
   cmdExecuteString('alias r_skyfog "bind F11 quit"', srcCommand);
@@ -246,7 +246,7 @@ Deno.test("stufftext: a remote host can't slip a command past the allowlist", ()
       clClearStuffText();
       stuff("r_skyfog 0.25\n");
     });
-    assert(keybindings[K_F11] === binding, "the alias ran");
+    assert(keyState.keybindings[K_F11] === binding, "the alias ran");
     assert(
       cvarFindVar("r_skyfog").string === "0.25",
       "the cvar was set instead",
@@ -262,7 +262,10 @@ Deno.test("stufftext: a remote host can't slip a command past the allowlist", ()
     clClearStuffText();
     stuff("bind F11 quit\n");
   });
-  assert(keybindings[K_F11] === binding, "F11 was rebound after a blank");
+  assert(
+    keyState.keybindings[K_F11] === binding,
+    "F11 was rebound after a blank",
+  );
 
   // a quoted ';' doesn't split, and a line ending in ';' leaves its mark on
   // nothing but its own empty remainder: the player's next command runs
@@ -275,7 +278,10 @@ Deno.test("stufftext: a remote host can't slip a command past the allowlist", ()
       "gl_texturemode GL_NEAREST\n",
     );
   });
-  assert(keybindings[K_F11] === binding, "a quoted ';' split the line");
+  assert(
+    keyState.keybindings[K_F11] === binding,
+    "a quoted ';' split the line",
+  );
   assert(
     out.includes("Server tried to gl_texturemode"),
     "gl_texturemode, which a disconnect can't undo, ran",
@@ -283,7 +289,10 @@ Deno.test("stufftext: a remote host can't slip a command past the allowlist", ()
   try {
     cbufAddText('bind F12 "impulse 1"\n');
     cbufExecute();
-    assert(keybindings[K_F12] === "impulse 1", "the player's bind was refused");
+    assert(
+      keyState.keybindings[K_F12] === "impulse 1",
+      "the player's bind was refused",
+    );
   } finally {
     cmdExecuteString("unbind F12", srcCommand);
   }
@@ -294,7 +303,10 @@ Deno.test("stufftext: a remote host can't slip a command past the allowlist", ()
     clParseStuffText("bind F11 qu");
   });
   stuff("it\n");
-  assert(keybindings[K_F11] === binding, "a remote fragment ran as local");
+  assert(
+    keyState.keybindings[K_F11] === binding,
+    "a remote fragment ran as local",
+  );
 });
 
 Deno.test("stufftext: allowed commands from a remote host still run", () => {
@@ -310,29 +322,45 @@ Deno.test("stufftext: allowed commands from a remote host still run", () => {
 });
 
 Deno.test("stufftext: a remote host's settings aren't saved and go on disconnect", () => {
-  const color = cvarFindVar("_cl_color");
+  const top = cvarFindVar("topcolor");
+  const bottom = cvarFindVar("bottomcolor");
   const viewsize = cvarFindVar("viewsize");
   const skyfog = cvarFindVar("r_skyfog");
   cmdExecuteString("color 1 2", srcCommand); // the player's own
   cmdExecuteString("viewsize 100", srcCommand);
   cmdExecuteString("r_skyfog 0.5", srcCommand);
-  const storedColor = localStorage.getItem("quake_cvar__cl_color");
-  assert(storedColor === color.string, "the player's colour is saved");
+  assert(
+    localStorage.getItem("quake_cvar_topcolor") === "1" &&
+      localStorage.getItem("quake_cvar_bottomcolor") === "2",
+    "the player's colour is saved",
+  );
 
   asRemote(() => {
     clClearStuffText();
     stuff("color 4 5\n", "sizedown\n", "r_skyfog 0.1\n");
   });
-  assert(color.value === 4 * 16 + 5, "the host's colour is used");
+  assert(
+    top.string === "4" && bottom.string === "5",
+    "the host's colour is used",
+  );
   assert(viewsize.value === 90, "sizedown ran");
+  asRemote(() => {
+    clClearStuffText();
+    stuff("topcolor 9\n", "_cl_color 146\n");
+  });
+  assert(
+    top.string === "4" && bottom.string === "5",
+    "a remote host set the colour cvars or _cl_color",
+  );
   assert(skyfog.string === "0.1", "r_skyfog ran");
   assert(
-    localStorage.getItem("quake_cvar__cl_color") === storedColor,
+    localStorage.getItem("quake_cvar_topcolor") === "1" &&
+      localStorage.getItem("quake_cvar_bottomcolor") === "2",
     "the host's colour reached localStorage",
   );
   const vars = cvarWriteVariables();
   assert(
-    vars.includes('_cl_color "' + storedColor + '"'),
+    vars.includes('topcolor "1"') && vars.includes('bottomcolor "2"'),
     "Cvar_WriteVariables wrote the host's colour",
   );
   assert(
@@ -342,7 +370,7 @@ Deno.test("stufftext: a remote host's settings aren't saved and go on disconnect
   hostWriteConfiguration();
   const config = localStorage.getItem("quake_config");
   assert(
-    config.includes('_cl_color "' + storedColor + '"') &&
+    config.includes('topcolor "1"') && config.includes('bottomcolor "2"') &&
       config.includes('viewsize "100"'),
     "the saved config has the host's values",
   );
@@ -355,7 +383,10 @@ Deno.test("stufftext: a remote host's settings aren't saved and go on disconnect
   );
 
   clDisconnect();
-  assert(color.string === storedColor, "colour not restored on disconnect");
+  assert(
+    top.string === "1" && bottom.string === "2",
+    "colour not restored on disconnect",
+  );
   assert(viewsize.value === 110, "the player's own viewsize was undone");
   assert(skyfog.string === "0.5", "r_skyfog not restored on disconnect");
 });

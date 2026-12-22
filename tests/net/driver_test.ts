@@ -16,7 +16,6 @@ const {
 } = await import("../../src/net/driver.ts");
 const { setNetTime } = await import("../../src/net/commands.ts");
 const { netInit } = await import("../../src/net/driver.ts");
-const { netPort } = await import("../../src/net/framing.ts");
 const { netState } = await import("../../src/net/globals.ts");
 const { MAX_SERVER_CLIENTS } = await import("../../src/sim/limits.ts");
 
@@ -62,6 +61,9 @@ Deno.test("a dead connection flags the socket lost", () => {
     qGetMessage: () => alive ? 0 : -1,
     qSendMessage: () => alive ? 1 : -1,
     sendUnreliableMessage: () => alive ? 1 : -1,
+    // what the driver says of its own connection (NetDriver.isDead)
+    isDead: (s) =>
+      s.driverdata.connected === false || s.driverdata.error !== null,
   };
 
   const sock = new net.NetSocket();
@@ -110,6 +112,15 @@ Deno.test("a dead connection flags the socket lost", () => {
       "send fails",
     );
     assertEqual(sock.lost, true, "send after a driver error marks lost");
+
+    // A driver that can't say is dead once its driverdata is null
+    delete net.netDrivers[FAKE_DRIVER].isDead;
+    sock.lost = false;
+    netSendMessage(sock, net_framing.netMessage);
+    assertEqual(sock.lost, false, "no isDead: driverdata is still there");
+    sock.driverdata = null;
+    netSendMessage(sock, net_framing.netMessage);
+    assertEqual(sock.lost, true, "no isDead: driverdata null is dead");
   } finally {
     net.netDrivers[FAKE_DRIVER] = savedDriver;
   }
@@ -134,16 +145,16 @@ Deno.test("NET_Shutdown closes the open sockets, newest first", () => {
 });
 
 Deno.test("NET_Init takes a socket more than the server's client limit, or than any server's", () => {
-  const saved = netPort.svs;
+  const saved = netState.svs;
   try {
-    netPort.svs = { maxclientslimit: 4, maxclients: 1, clients: [] };
+    netState.svs = { maxclientslimit: 4, maxclients: 1, clients: [] };
     netInit();
     assertEqual(netState.netNumSockets, 5, "with client slots");
-    netPort.svs = null;
+    netState.svs = null;
     netInit();
     assertEqual(netState.netNumSockets, MAX_SERVER_CLIENTS + 1, "a page");
   } finally {
-    netPort.svs = saved;
+    netState.svs = saved;
     netShutdown();
   }
 });
@@ -154,7 +165,7 @@ Deno.test("NET_Init takes a socket more than the server's client limit, or than 
 Deno.test("netSendToAll sends once to each client, even one that is backed up, and doesn't wait", () => {
   const FAKE_DRIVER = net.MAX_NET_DRIVERS - 1;
   const savedDriver = net.netDrivers[FAKE_DRIVER];
-  const savedSvs = netPort.svs;
+  const savedSvs = netState.svs;
   const log = [];
   let reads = 0;
   net.netDrivers[FAKE_DRIVER] = {
@@ -182,7 +193,7 @@ Deno.test("netSendToAll sends once to each client, even one that is backed up, a
   const msg = { data, cursize: 1, maxsize: 4 };
   try {
     const dead = client("dead");
-    netPort.svs = {
+    netState.svs = {
       maxclients: 5,
       clients: [
         client("ok"),
@@ -200,7 +211,7 @@ Deno.test("netSendToAll sends once to each client, even one that is backed up, a
     assertEqual(failed, 1, "the one it couldn't send to");
     assertEqual(dead.netconnection.lost, true, "and its connection is flagged");
   } finally {
-    netPort.svs = savedSvs;
+    netState.svs = savedSvs;
     restoreSockets();
     net.netDrivers[FAKE_DRIVER] = savedDriver;
   }

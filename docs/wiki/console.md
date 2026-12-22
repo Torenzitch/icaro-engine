@@ -75,6 +75,8 @@ A link's settings last for that page load and are never saved.
 | `sv_protocol` | QS, IW | partial | accepted, and changes nothing ([net](net.md)) |
 | `scr_conwidth` | QS, IW | missing | use `scr_conscale` |
 | Keypad key names (`KP_*`) | QS, IW | done | QS's 16 names and IW's `KP_NUMLOCK` (written back as `NUMLOCK`); NumLock changes nothing. In the menus, the console and chat the keypad is the arrows, Enter, Ins, Del and `+ - * / 5`, as before; a menu binding a key gets the `KP_*` key. In game an unbound keypad key still sends its old key, so `default.cfg`'s arrow binds still move the player |
+| `serverinfo` | QSS | done | sets a key of the local server's serverinfo (not one starting with `*`), which QuakeC reads with `infokey(world, key)` and the clients are sent; a serverinfo cvar's name, such as `deathmatch`, sets the cvar. Without a key and value it prints the keys: the connected server's, else the local server's. Not saved, as in QSS. It holds up to 979 characters, and no quotes or line breaks, so the clients get it in one line ([net](net.md)). LibreQuake's `default.cfg` sets `dq` with it |
+| `topcolor`, `bottomcolor` | QSS | done | the player's saved colours, which replace `_cl_color`. `color` sets them and `_cl_color` is a command, so vanilla and LibreQuake configs set them. Not QSS's `0xRRGGBB` colours |
 | `if` | FTE | not planned | needs FTE's expression parser. LibreQuake uses it once, to ask whether the engine is FTE |
 
 ### Commands Icaro doesn't have
@@ -89,11 +91,12 @@ register.
 | `envmap` | id | missing | takes the six pictures of a skybox |
 | `vid_restart` | QS, IW | missing | nobody has checked how each video cvar is applied |
 | `gl_info`, `hunk_print`, `gl_describetexturemodes` | QS, IW | missing | reports on the renderer and memory |
-| `skies`, `skywind_*`, `r_showbboxes_filter*`, `menu_gamepad`, `+gyroaction` | IW | missing | |
+| `skies`, `r_showbboxes_filter*`, `menu_gamepad`, `+gyroaction` | IW | missing | |
+| `skywind_save` | IW | not planned | writes a file into the game directory, which Icaro can't |
 | `saveconfig`, `unset`, `defer`, `cvar_resettodefaults_*` | DP, FTE | missing | |
 | Alias arguments and `$` macros (`$1`, `$cvar`), `vstr` | DP, FTE | missing | neither QS, IW nor QSS has them; only content made for DP or FTE uses them |
 | `setfl` | QSS | missing | |
-| `serverinfo`, `setinfo`, `fullinfo`, `localinfo`, `cprint` | QW, FTE | missing | no content is known to need them. `cprint` is a client QuakeC builtin |
+| `setinfo`, `fullinfo`, `localinfo`, `cprint` | QW, FTE | missing | no content is known to need them. `cprint` is a client QuakeC builtin |
 | `cd` | id | not planned | no CD drive; `music` and its commands play the soundtrack |
 | `vid_describe*`, `vid_nummodes`, `vid_forcemode` | id | not planned | a browser has no video modes |
 | `vid_test`, `vid_unlock`, `vid_describecurrentmode` | QS, IW | not planned | a browser has no video modes |
@@ -109,8 +112,6 @@ register.
   network run apart, so several frames can pass between moves sent, and
   `impulse 7; wait; impulse 2` can lose the first impulse. IW ties `wait` to the
   move it sends (`Cbuf_Waited`).
-- The rows of the Maps and Mods menus are small to tap when a phone is upright,
-  about 16 to 20 pixels high. (unchecked)
 
 ## Decisions
 
@@ -125,7 +126,3 @@ register.
   run of the buffer. id's never ends.
 - `reset` goes back to the value in the code. Ironwail also counts what
   `default.cfg` sets, but Icaro runs configs later.
-
-## Design notes
-
-[librequake-content](../librequake-content.md): what LibreQuake's configs need.

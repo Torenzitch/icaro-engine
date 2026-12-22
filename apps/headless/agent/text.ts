@@ -4,10 +4,14 @@
 
 import { cl, clEntities, cls } from "../../../src/client/session.ts";
 import { ca_connected, SIGNONS } from "../../../src/host/client_port.ts";
+import { hostState } from "../../../src/host/host_state.ts";
+import { clGetPredictedPlayer } from "../../../src/client/predict/prediction.ts";
+import { PF_NOCLIP } from "../../../src/net/protocol/protocol_defs.ts";
 import { gameClientState } from "../../../src/host/game_client.ts";
 import type { ClientMenuState } from "../../../src/game-api/game_module.ts";
 import {
   PITCH,
+  SOLID_BSP,
   STAT_HEALTH,
   STAT_MONSTERS,
   STAT_SECRETS,
@@ -21,8 +25,11 @@ import {
   key_menu,
   key_message,
 } from "../../../src/platform/key_codes.ts";
-import { FL_MONSTER } from "../../../src/sim/edict_constants.ts";
-import { svRecursiveHullCheck } from "../../../src/sim/world.ts";
+import {
+  FL_MONSTER,
+  MOVETYPE_NOCLIP,
+} from "../../../src/sim/edict_constants.ts";
+import { svRecursiveHullCheck } from "../../../src/sim/world_hull.ts";
 import { Trace } from "../../../src/sim/trace.ts";
 import { keyState } from "../../../src/console/keys/key_state.ts";
 import type { Vec3Read } from "../../../src/sim/mathlib.ts";
@@ -30,17 +37,21 @@ import {
   agentEdict,
   agentEdictCount,
   agentServerActive,
+  type AgentServerEdict,
 } from "./server_link.ts";
 import {
   agentBrushKind,
   type AgentEntities,
   type AgentEntity,
+  type AgentFacts,
   type AgentLevel,
   agentMapName,
   type AgentMenu,
   type AgentPlayer,
   type AgentState,
+  type AgentStatus,
   type AgentUI,
+  type AgentUIFacts,
   TRIGGER_KINDS,
 } from "./types.ts";
 import {
@@ -142,6 +153,15 @@ export function agentLevel(): AgentLevel | null {
   };
 }
 
+// Noclip keeps FL_ONGROUND, so the client's onground is stale in the air. The
+// server's edict says where there is one; else what view.ts's vInNoclip reads
+function agentNoclips(ed: AgentServerEdict | null): boolean {
+  if (ed !== null) return ed.v.movetype === MOVETYPE_NOCLIP;
+  if (hostState.noclipAnglehack) return true;
+  const predicted = clGetPredictedPlayer(cl.playerentity - 1);
+  return predicted !== null && (predicted.flags & PF_NOCLIP) !== 0;
+}
+
 /**
  * The status line's player facts, as fields, not rounded; null until a game.
  * With truth and a local server, impulse is the one the game hasn't acted on.
@@ -166,7 +186,7 @@ export function agentPlayer(truth = true): AgentPlayer | null {
     vx: cl.velocity[0],
     vy: cl.velocity[1],
     vz: cl.velocity[2],
-    ground: cl.onground,
+    ground: cl.onground && agentNoclips(ed) === false,
     water: cl.inwater,
     dead: st[STAT_HEALTH] <= 0,
     hp: st[STAT_HEALTH],
@@ -189,8 +209,53 @@ export function agentPlayer(truth = true): AgentPlayer | null {
   return player;
 }
 
+/** The status line's facts, as fields rounded as it rounds them */
+export function agentStatus(truth = true): AgentStatus | null {
+  const level = agentLevel();
+  if (level === null) return null;
+  const st = cl.stats;
+  const me = clEntities[cl.playerentity];
+  const noclip = agentNoclips(
+    truth === true && agentServerActive() ? agentEdict(cl.playerentity) : null,
+  );
+  const { clause: _, ...combat } = gameClientState.agent.combat() ??
+    { clause: "" };
+  return {
+    ...level,
+    time: Number(cl.time.toFixed(1)),
+    dead: st[STAT_HEALTH] <= 0,
+    hp: st[STAT_HEALTH],
+    ...combat,
+    pos: me !== undefined && me !== null ?
+      [
+        Math.round(me.origin[0]),
+        Math.round(me.origin[1]),
+        Math.round(me.origin[2]),
+      ] :
+      null,
+    yaw: Math.round(cl.viewangles[YAW]),
+    pitch: Math.round(cl.viewangles[PITCH]),
+    ground: cl.onground && noclip === false,
+    water: cl.inwater,
+    noclip,
+  };
+}
+
+/** agentUIText's facts, as fields */
+export function agentUIFacts(): AgentUIFacts {
+  const { focus, menu } = agentUI();
+  return {
+    focus,
+    menu: menu === null ? null : {
+      name: menu.menu,
+      cursor: menu.cursor,
+      items: menu.rows.map(({ label, value }) => ({ label, value })),
+    },
+  };
+}
+
 // Status line: one line of numbers that matter every turn
-export function agentStatusText(): string {
+export function agentStatusText(truth = true): string {
   if (cls.demoplayback) {
     return 'state=demo (start a game: icaro.new_game("lq_e1m1", 1))';
   }
@@ -216,8 +281,13 @@ export function agentStatusText(): string {
   }
   s += " yaw=" + Math.round(cl.viewangles[YAW]) + " pitch=" +
     Math.round(cl.viewangles[PITCH]);
-  s += cl.onground ? " ground" : " air";
+  // setpos leaves noclip on
+  const noclip = agentNoclips(
+    truth === true && agentServerActive() ? agentEdict(cl.playerentity) : null,
+  );
+  s += cl.onground && noclip === false ? " ground" : " air";
   if (cl.inwater) s += " water";
+  if (noclip) s += " noclip";
   return s;
 }
 
@@ -227,6 +297,50 @@ export const losStart = new Float32Array(3);
 const losEnd = new Float32Array(3);
 export function agentLineOfSight(from: Vec3Read, to: Vec3Read): boolean {
   return agentWorldTrace(from, to) === 1;
+}
+
+// Whether the segment from a to b crosses the box of a brush entity in the
+// latest update (a closed door, a lift, a func_wall). agentLineOfSight traces
+// only the world. With a local server, brush entities that aren't solid
+// (func_illusionary) don't block. A box holding either end doesn't block, so
+// a player standing inside a door's or lift's box sees through it.
+export function agentBrushBlocks(
+  a: Vec3Read,
+  b: Vec3Read,
+  truth: boolean,
+): boolean {
+  for (let i = 1; i < cl.numEntities; i++) {
+    const ent = clEntities[i];
+    if (ent === undefined || ent === null || ent.model === null) continue;
+    if (ent.msgtime !== cl.mtime[0]) continue;
+    const m = ent.model;
+    if (m.name.charCodeAt(0) !== 42) continue; // '*': brush model
+    if (truth) {
+      const ed = agentEdict(i);
+      if (ed !== null && ed.v.solid !== SOLID_BSP) continue;
+    }
+    let t0 = 0, t1 = 1, insideA = true, insideB = true;
+    for (let k = 0; k < 3 && t0 <= t1; k++) {
+      const lo = ent.origin[k] + m.mins[k], hi = ent.origin[k] + m.maxs[k];
+      if (a[k] < lo || a[k] > hi) insideA = false;
+      if (b[k] < lo || b[k] > hi) insideB = false;
+      const d = b[k] - a[k];
+      if (Math.abs(d) < 1e-6) {
+        if (a[k] < lo || a[k] > hi) t1 = -1; // parallel and outside the slab
+        continue;
+      }
+      let n = (lo - a[k]) / d, f = (hi - a[k]) / d;
+      if (n > f) {
+        const s = n;
+        n = f;
+        f = s;
+      }
+      if (n > t0) t0 = n;
+      if (f < t1) t1 = f;
+    }
+    if (t0 <= t1 && insideA === false && insideB === false) return true;
+  }
+  return false;
 }
 export function agentModelKind(ent: Entity): string | null {
   const name = ent.model!.name; // callers skip entities with no model
@@ -242,9 +356,14 @@ export function agentModelKind(ent: Entity): string | null {
  * The nearest entities the client knows about, with the yaw and pitch change
  * that would face each one (so `yaw` can be passed straight to agentStep).
  * With a local server, `truth` adds monster health, brush entity kinds and
- * the level's exits and teleporters.
+ * the level's exits and teleporters. With seen, only those in the player's
+ * line of sight, past walls and brush entities, are listed and counted.
  */
-export function agentEntities(max = 10, truth = true): AgentEntities {
+export function agentEntities(
+  max = 10,
+  truth = true,
+  seen = false,
+): AgentEntities {
   if (agentReady() === false) return [];
   const me = clEntities[cl.playerentity];
   if (me === undefined || me === null) return [];
@@ -287,7 +406,14 @@ export function agentEntities(max = 10, truth = true): AgentEntities {
       }
     }
 
-    list.push(agentDescribe(i, kind, losEnd, hp, true, facing));
+    const d = agentDescribe(i, kind, losEnd, hp, true, facing);
+    // seen: a closed door or a lift hides it too, as for agentEnemyScan; any
+    // brush box counts, as only truth knows which aren't solid
+    if (
+      seen &&
+      (d.visible === false || agentBrushBlocks(losStart, losEnd, false))
+    ) continue;
+    list.push(d);
   }
 
   if (useTruth) {
@@ -339,10 +465,25 @@ export function agentDescribe(
     z: Math.round(pos[2]),
   };
 }
+// Degrees off the view's pitch from which an entity's line gives it
+const PITCH_SHOWN = 5;
+
+/** agentEntityLine's facts, as fields */
+export function agentEntityFacts(e: AgentEntity): AgentFacts["entities"][0] {
+  return {
+    id: e.id,
+    kind: e.kind,
+    dist: e.dist,
+    yaw: e.yaw,
+    ...(Math.abs(e.pitch) >= PITCH_SHOWN ? { pitch: e.pitch } : {}),
+    hidden: e.visible === false,
+    ...(e.hp !== null ? { hp: e.hp } : {}),
+  };
+}
 export function agentEntityLine(e: AgentEntity): string {
   let s = "#" + e.id + " " + e.kind + " " + e.dist + "u yaw" +
     (e.yaw >= 0 ? "+" : "") + e.yaw;
-  if (Math.abs(e.pitch) >= 5) {
+  if (Math.abs(e.pitch) >= PITCH_SHOWN) {
     s += " pitch" + (e.pitch >= 0 ? "+" : "") + e.pitch;
   }
   if (e.visible === false) s += " hidden";

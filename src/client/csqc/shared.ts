@@ -2,7 +2,7 @@
  * The common builtins in the client program's table (PR 15): the string,
  * math, tokenizer, buffer, hash table, JSON, digest and info builtins the
  * server's table has or Quakespasm-Spiked and FTEQW give both VMs. They are
- * `src/vm/builtins/core.ts`, `shared_builtins.ts`, `string_buffer.ts` and `json.ts`'s,
+ * `src/vm/builtins/` (core, math, strings, tokenize, cvars), `shared_builtins.ts`, `string_buffer.ts` and `json.ts`'s,
  * shared with the server; the few here need the client (`registercvar`'s cap,
  * `gettime`'s client clock and `getresolution`).
  *
@@ -18,22 +18,25 @@
  */
 
 import { conDPrintf } from "../../console/print.ts";
-import { cvarCreate, cvarFindVar } from "../../console/cvar.ts";
+import { cvarFindVar } from "../../console/cvar.ts";
 import { hostTiming } from "../../sim/frame_clock.ts";
 import { sysFloatTime } from "../../platform/sys.ts";
 import { vid } from "../../platform/vid_state.ts";
-import { OFS_PARM0, OFS_PARM1, OFS_RETURN } from "../../vm/opcodes.ts";
-import * as pf from "../../vm/builtins/core.ts";
+import { OFS_PARM0, OFS_RETURN } from "../../vm/opcodes.ts";
+import * as pfCvars from "../../vm/builtins/cvars.ts";
+import * as pfMath from "../../vm/builtins/math.ts";
+import * as pfStrings from "../../vm/builtins/strings.ts";
+import * as pfTokenize from "../../vm/builtins/tokenize.ts";
 import * as pc from "../../vm/shared_builtins.ts";
 import * as sb from "../../vm/string_buffer.ts";
 import * as pj from "../../vm/json.ts";
 import {
   prGlobalFloat,
-  prGlobalString,
   prGlobalVector,
   prSetGlobalFloat,
+  qcvm,
 } from "../../vm/progs.ts";
-import { clQcvm, qcvm } from "../../vm/progs_state.ts";
+import { prGlobalString } from "../../vm/progs_strings.ts";
 import { cl } from "../session.ts";
 
 type Builtin = () => void;
@@ -43,35 +46,27 @@ const MAX_CSQC_CVARS = 256;
 
 let registered = 0;
 
-/** Forgets what the program registered and frees what its builtins hold */
+/**
+ * Forgets what the program registered. What its builtins hold (buffers, hash
+ * tables, JSON) is the VM's, and goes with prClearProgs.
+ */
 export function clCSQCCommonClear(): void {
   registered = 0;
-  pc.prCommonClear(clQcvm);
 }
 
 /**
- * float(string name, string value) registercvar = #93: 1 for a new cvar, 0
- * for one that exists (left as it is) or a name that can't be one.
- * Deviation: capped, and the DarkPlaces flags are ignored (no cvar a program
- * makes is saved or sent); Quakespasm-Spiked reads the value from the name's
- * argument and returns nothing.
- * @see FTEQW engine/common/pr_bgcmd.c PF_registercvar
- * @see Quakespasm-Spiked Quake/pr_ext.c PF_registercvar
+ * registercvar #93, capped. Deviation: Quakespasm-Spiked has no cap; the
+ * server's progs, from the player's own files, has none here either.
  */
 function pfClRegistercvar(): void {
   const name = prGlobalString(OFS_PARM0);
-  prSetGlobalFloat(OFS_RETURN, 0);
-  if (name === "" || /[\s";]/.test(name)) return;
-  if (cvarFindVar(name) !== null) return;
-  if (registered >= MAX_CSQC_CVARS) {
+  if (registered >= MAX_CSQC_CVARS && cvarFindVar(name) === null) {
     conDPrintf("CSQC: can't register cvar %s\n", name);
+    prSetGlobalFloat(OFS_RETURN, 0);
     return;
   }
-  const value = qcvm.prArgc > 1 ? prGlobalString(OFS_PARM1) : "";
-  if (cvarCreate(name, value) !== null) {
-    registered++;
-    prSetGlobalFloat(OFS_RETURN, 1);
-  }
+  pfCvars.pfRegistercvar();
+  if (prGlobalFloat(OFS_RETURN) !== 0) registered++;
 }
 
 /**
@@ -131,25 +126,25 @@ function pfClGetresolution(): void {
 export const csqcCommonRows: [string, Builtin, number][] = [
   ["coredump", pc.pfCoredump, 28],
   ["eprint", pc.pfEprint, 31],
-  ["randomvec", pf.pfRandomvec, 91],
+  ["randomvec", pfMath.pfRandomvec, 91],
   ["registercvar", pfClRegistercvar, 93],
   ["instr", pc.pfInstr, 206],
   ["bitshift", pc.pfBitshift, 218],
-  ["strstrofs", pf.pfStrstrofs, 221],
-  ["strpad", pf.pfStrpad, 225],
-  ["infoadd", pf.pfInfoadd, 226],
-  ["infoget", pf.pfInfoget, 227],
-  ["strcmp", pf.pfStrncmp, 228],
-  ["strncmp", pf.pfStrncmp, 228],
-  ["strcasecmp", pf.pfStrncasecmp, 229],
-  ["strncasecmp", pf.pfStrncasecmp, 230],
+  ["strstrofs", pfStrings.pfStrstrofs, 221],
+  ["strpad", pfStrings.pfStrpad, 225],
+  ["infoadd", pfCvars.pfInfoadd, 226],
+  ["infoget", pfCvars.pfInfoget, 227],
+  ["strcmp", pfStrings.pfStrncmp, 228],
+  ["strncmp", pfStrings.pfStrncmp, 228],
+  ["strcasecmp", pfStrings.pfStrncasecmp, 229],
+  ["strncasecmp", pfStrings.pfStrncasecmp, 230],
   ["calltimeofday", pc.pfCalltimeofday, 231],
   ["rotatevectorsbyangle", pc.pfRotatevectorsbyangle, 235],
   ["rotatevectorsbyvectors", pc.pfRotatevectorsbyvectors, 236],
-  ["stoi", pf.pfStoi, 259],
-  ["itos", pf.pfItos, 260],
-  ["stoh", pf.pfStoh, 261],
-  ["htos", pf.pfHtos, 262],
+  ["stoi", pfStrings.pfStoi, 259],
+  ["itos", pfStrings.pfItos, 260],
+  ["stoh", pfStrings.pfStoh, 261],
+  ["htos", pfStrings.pfHtos, 262],
   ["hash_createtab", sb.pfHashCreatetab, 287],
   ["hash_destroytab", sb.pfHashDestroytab, 288],
   ["hash_add", sb.pfHashAdd, 289],
@@ -158,7 +153,7 @@ export const csqcCommonRows: [string, Builtin, number][] = [
   ["hash_getkey", sb.pfHashGetkey, 292],
   ["hash_getcb", sb.pfHashGetcb, 293],
   ["argescape", pc.pfArgescape, 295],
-  ["cvar_string", pf.pfCvarString, 448],
+  ["cvar_string", pfCvars.pfCvarString, 448],
   ["buf_create", sb.pfBufCreate, 460],
   ["buf_del", sb.pfBufDel, 461],
   ["buf_getsize", sb.pfBufGetsize, 462],
@@ -169,17 +164,17 @@ export const csqcCommonRows: [string, Builtin, number][] = [
   ["bufstr_set", sb.pfBufstrSet, 467],
   ["bufstr_add", sb.pfBufstrAdd, 468],
   ["bufstr_free", sb.pfBufstrFree, 469],
-  ["strlennocol", pf.pfStrlennocol, 476],
-  ["strdecolorize", pf.pfStrdecolorize, 477],
-  ["strftime", pf.pfStrftime, 478],
-  ["tokenizebyseparator", pf.pfTokenizebyseparator, 479],
-  ["strtolower", pf.pfStrtolower, 480],
-  ["strtoupper", pf.pfStrtoupper, 481],
-  ["cvar_defstring", pf.pfCvarDefstring, 482],
-  ["strreplace", pf.pfStrreplace, 484],
-  ["strireplace", pf.pfStrireplace, 485],
+  ["strlennocol", pfStrings.pfStrlennocol, 476],
+  ["strdecolorize", pfStrings.pfStrdecolorize, 477],
+  ["strftime", pfStrings.pfStrftime, 478],
+  ["tokenizebyseparator", pfTokenize.pfTokenizebyseparator, 479],
+  ["strtolower", pfStrings.pfStrtolower, 480],
+  ["strtoupper", pfStrings.pfStrtoupper, 481],
+  ["cvar_defstring", pfCvars.pfCvarDefstring, 482],
+  ["strreplace", pfStrings.pfStrreplace, 484],
+  ["strireplace", pfStrings.pfStrireplace, 485],
   ["crc16", pc.pfCrc16, 494],
-  ["cvar_type", pf.pfCvarType, 495],
+  ["cvar_type", pfCvars.pfCvarType, 495],
   ["uri_escape", pc.pfUriEscape, 510],
   ["uri_unescape", pc.pfUriUnescape, 511],
   ["argv_start_index", pc.pfArgvStartIndex, 515],
@@ -197,7 +192,7 @@ export const csqcCommonRows: [string, Builtin, number][] = [
   ["digest_hex", pc.pfDigestHex, 639],
   ["strtrim", pc.pfStrtrim, 0],
   ["checkbuiltin", pc.pfCheckbuiltin, 0],
-  ["tokenize_menuqc", pf.pfTokenize, 0],
+  ["tokenize_menuqc", pfTokenize.pfTokenize, 0],
   ["ftou", pc.pfFtou, 0],
   ["utof", pc.pfUtof, 0],
   ["json_parse", pj.pfJsonParse, 0],

@@ -6,21 +6,13 @@
 import { BACKDROPS } from "../../../content/base/gen/launcher_art.js";
 import { assert } from "../../../tests/support/assert.ts";
 import {
-  INTRO_PAD_BACK,
-  INTRO_PAD_NEXT,
-  INTRO_PAD_PRESS,
-  INTRO_PAD_PREV,
-  INTRO_PAD_SETTLE,
   INTRO_PLAYED_KEY,
   introAfterPaint,
   introDecide,
-  introFirstPad,
   introGate,
   introIsDevHost,
   introLocalLibreQuake,
   introLocalPaks,
-  introNextFocus,
-  introPadStep,
   introRoomCode,
   introSaveData,
   introWant,
@@ -123,8 +115,14 @@ function fakeDocument() {
   // index.html's viewport, which the launcher changes while it is up
   doc.viewport = new FakeElement(doc, "meta");
   doc.viewport.setAttribute("content", GAME_VIEWPORT);
-  doc.querySelector = (selector) =>
-    selector === 'meta[name="viewport"]' ? doc.viewport : null;
+  // the page's other <meta> tags, by name: what a game's build writes
+  doc.metas = {};
+  doc.querySelector = (selector) => {
+    if (selector === 'meta[name="viewport"]') return doc.viewport;
+    const name = /^meta\[name="([^"]+)"\]$/.exec(selector)?.[1];
+    if (name === undefined || !Object.hasOwn(doc.metas, name)) return null;
+    return { getAttribute: () => doc.metas[name] };
+  };
   doc.getElementById = (id) => {
     for (const root of [doc.head, doc.body]) {
       for (const el of root.walk()) if (el.id === id) return el;
@@ -549,6 +547,49 @@ Deno.test("Intro_Gate: ?launcher=1 shows the launcher on the last pick", async (
   env.document.button(/^Play$/).click();
   assert(await gate.done === "icaro", "the base can be picked");
   assert(env.local.get(UD_CHOICE_KEY) === "icaro", "and is remembered");
+});
+
+Deno.test("Intro_Gate: a game's page goes by its own name and words", async () => {
+  const env = fakeEnv();
+  env.document.metas = {
+    "icaro-name": "Swarm <& friends>",
+    description: "Hold out <b>together</b>",
+    "icaro-game": "swarm",
+  };
+  await open("?base=icaro&game=swarm", env);
+  // text, not markup: the fake document has no parser, so it reads back whole
+  assert(
+    env.document.getElementById("intro-title").textContent ===
+      "Swarm <& friends>",
+    "heading",
+  );
+  assert(
+    env.document.getElementById("intro-about").textContent ===
+      "Hold out <b>together</b>",
+    "description",
+  );
+  assert(
+    headings(env).join("|") === "Swarm <& friends>",
+    headings(env).join("|"),
+  );
+  assertGameFooter(env);
+});
+
+/** A game's page names no LibreQuake in its footer. */
+function assertGameFooter(env) {
+  const text = env.document.text();
+  assert(
+    text.includes("Nothing large downloads until you press a button. "),
+    text,
+  );
+  assert(!text.includes("LibreQuake"), "Icaro's footer");
+}
+
+Deno.test("Intro_Gate: a game's page without icaro.json has its footer too", async () => {
+  const env = fakeEnv();
+  env.document.metas = { "icaro-game": "swarm" };
+  await open("?base=icaro&game=swarm", env);
+  assertGameFooter(env);
 });
 
 Deno.test("Intro_Gate: a link shows only what can start it", async () => {
@@ -1712,7 +1753,7 @@ const padWith = (down = [], axes = [0, 0]) => ({
   })),
   axes,
 });
-const [PAD_A, PAD_B, PAD_START, PAD_UP, PAD_DOWN] = [0, 1, 9, 12, 13];
+const [PAD_A, PAD_B, PAD_UP, PAD_DOWN] = [0, 1, 12, 13];
 
 // One launcher poll with the pad as given
 function poll(env, pad) {
@@ -1737,85 +1778,6 @@ const key = (env, name, target, extra = {}) => {
   });
   return prevented;
 };
-
-Deno.test("Intro_PadStep: a direction acts going down, a press when let go", () => {
-  const state = { down: null, armed: 0, polls: 0 };
-  const step = (pad) => introPadStep(state, pad);
-  assert(step(padWith()) === 0, "first poll");
-  assert(step(padWith([PAD_DOWN])) === INTRO_PAD_NEXT, "down");
-  assert(step(padWith([PAD_DOWN])) === 0, "held: once");
-  assert(step(padWith([PAD_UP])) === INTRO_PAD_PREV, "up");
-  assert(step(padWith()) === 0, "let go of a direction");
-  for (const button of [PAD_A, PAD_START]) {
-    assert(step(padWith([button])) === 0, "nothing while held");
-    assert(step(padWith([button])) === 0, "still held");
-    assert(step(padWith()) === INTRO_PAD_PRESS, "let go: " + button);
-  }
-  step(padWith([PAD_B]));
-  assert(step(padWith()) === INTRO_PAD_BACK, "B");
-});
-
-Deno.test("Intro_PadStep: the left stick counts past 0.6 until back under 0.3", () => {
-  const state = { down: 0, armed: 0, polls: 0 };
-  const stick = (x, y) => introPadStep(state, padWith([], [x, y]));
-  assert(stick(0, 0.5) === 0, "not far enough");
-  assert(stick(0, 0.7) === INTRO_PAD_NEXT, "down");
-  assert(stick(0, 0.4) === 0, "still down");
-  assert(stick(0, 0.7) === 0, "not again");
-  assert(stick(0, 0) === 0, "centred");
-  assert(stick(-0.9, 0) === INTRO_PAD_PREV, "left");
-  assert(stick(0.7, -0.7) === 0, "rolled to a diagonal: still left");
-  assert(stick(0, 0) === 0, "centred again");
-  assert(stick(0.7, -0.8) === INTRO_PAD_PREV, "from rest, the larger axis");
-});
-
-Deno.test("Intro_PadStep: a button held before the launcher, or a pad that goes, presses nothing", () => {
-  const fresh = () => ({ down: null, armed: 0, polls: 0 });
-  // held since before, as after the menu's Launcher row: listed at the first
-  // poll, or a few polls on
-  for (const empty of [0, 3]) {
-    const state = fresh();
-    for (let i = 0; i < empty; i++) introPadStep(state, null);
-    assert(introPadStep(state, padWith([PAD_A])) === 0, "turns up");
-    assert(introPadStep(state, padWith()) === 0, "let go: not ours");
-    introPadStep(state, padWith([PAD_A]));
-    assert(introPadStep(state, padWith()) === INTRO_PAD_PRESS, "the next");
-  }
-
-  // much later, a pad turns up because it was pressed
-  let state = fresh();
-  for (let i = 0; i < INTRO_PAD_SETTLE; i++) introPadStep(state, null);
-  introPadStep(state, padWith([PAD_A]));
-  assert(introPadStep(state, padWith()) === INTRO_PAD_PRESS, "its press");
-
-  // unplugged while held
-  state = { down: 0, armed: 0, polls: 0 };
-  introPadStep(state, padWith([PAD_A]));
-  assert(introPadStep(state, null) === 0, "gone");
-  assert(introPadStep(state, padWith()) === 0, "back, nothing let go");
-
-  // A and Start both down: one press, once both are up
-  state = { down: 0, armed: 0, polls: 0 };
-  introPadStep(state, padWith([PAD_A, PAD_START]));
-  assert(introPadStep(state, padWith([PAD_START])) === 0, "one still held");
-  assert(introPadStep(state, padWith()) === INTRO_PAD_PRESS, "both up");
-});
-
-Deno.test("Intro_FirstPad skips empty slots and unplugged pads", () => {
-  const pad = padWith();
-  assert(introFirstPad([null, { connected: false }, pad]) === pad, "third");
-  assert(introFirstPad([null]) === null, "none");
-});
-
-Deno.test("Intro_NextFocus stops at the ends and starts from either", () => {
-  const list = ["a", "b", "c"];
-  assert(introNextFocus(list, "a", 1) === "b", "on");
-  assert(introNextFocus(list, "c", 1) === null, "end");
-  assert(introNextFocus(list, "a", -1) === null, "start");
-  assert(introNextFocus(list, null, 1) === "a", "from nowhere, forward");
-  assert(introNextFocus(list, "x", -1) === "c", "from nowhere, back");
-  assert(introNextFocus([], null, 1) === null, "empty");
-});
 
 Deno.test("Intro_Gate: a gamepad reaches every control and Play, then is left alone", async () => {
   const env = fakeEnv();

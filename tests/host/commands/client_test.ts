@@ -4,7 +4,7 @@
 // @ts-nocheck: converted from JavaScript, not typed yet
 
 import { assert, assertEqual, assertJson } from "../../support/assert.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+import { qcvm } from "../../../src/vm/progs.ts";
 import { printed } from "../../support/host_commands.ts";
 import {
   guestClient,
@@ -37,12 +37,12 @@ Deno.test("rate sets a client's budget within the clamp (QW SV_Rate_f)", () => {
   const client = new server.Client();
   client.message.data = client.msgbuf;
   client.message.maxsize = client.msgbuf.length;
-  assertEqual(client.rate, SV_RATE_DEFAULT, "default");
+  assertEqual(client.rate.bytesPerSec, SV_RATE_DEFAULT, "default");
   for (
     const [text, rate] of [["2500", 2500], ["1", 500], ["9999999", 100000]]
   ) {
     cmd.cmdExecuteString("rate " + text, cmd_state.srcClient, { client });
-    assertEqual(client.rate, rate, "rate " + text);
+    assertEqual(client.rate.bytesPerSec, rate, "rate " + text);
   }
   assertEqual(client.message.cursize, 0, "setting it says nothing");
   cmd.cmdExecuteString("rate", cmd_state.srcClient, { client });
@@ -175,8 +175,17 @@ Deno.test("a guest can't pause; the loopback player can", async () => {
       true,
       "guest told",
     );
+    const rd = server.sv.reliableDatagram;
+    const setpause = (on) => [24, on].join(); // svc_setpause, the byte
+    const tail = () =>
+      Array.from(rd.data.subarray(Math.max(0, rd.cursize - 2), rd.cursize))
+        .join();
     runAs(hostClient, "pause");
-    assertEqual(server.sv.paused, 1, "host pauses");
+    assertEqual(server.sv.paused, true, "host pauses");
+    assertEqual(tail(), setpause(1), "tells everyone");
+    runAs(hostClient, "pause");
+    assertEqual(server.sv.paused, false, "host unpauses");
+    assertEqual(tail(), setpause(0), "tells everyone");
     server.sv.paused = false;
     cvar.cvarSet("pausable", "0");
     runAs(hostClient, "pause");

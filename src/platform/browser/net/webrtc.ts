@@ -2,8 +2,8 @@
 // Origin: Icaro
 // WebRTC network driver for browser-hosted rooms
 // New module: a player's tab hosts a listen server and
-// other players join it peer to peer over RTCDataChannels. The design is
-// docs/design/browser-hosted-rooms.md (added with the design PR, #195).
+// other players join it peer to peer over RTCDataChannels. How it works is
+// on docs/wiki/netplay.md (the design PR was #195).
 //
 // One driver serves both roles:
 //   - client: rtcConnect( 'rtc:<ROOMCODE>' ) offers a peer connection to the
@@ -79,7 +79,11 @@ import {
   NET_MAX_PACKET_BYTES,
   NET_MAXMESSAGE,
   NET_PACKET_HEADER_BYTES,
+  NET_REMOVED_REASON,
+  netBuildHandshakeReply,
+  netBuildHello,
   netMessage,
+  netMessageSet,
   type NetPort,
   netPort,
   type NetReceived,
@@ -91,16 +95,13 @@ import {
   MAX_PENDING_BYTES_SERVER,
   MAX_PENDING_MESSAGES_CLIENT,
   MAX_PENDING_MESSAGES_SERVER,
-  MAX_QUEUED_UNRELIABLE_CLIENT,
-  MAX_UNRELIABLE_RUN_SERVER,
-  netChannelBuildHandshakeReply,
-  netChannelBuildHello,
-  netChannelEnsureSequencer,
   netChannelInitSocketSequence,
   netChannelParseHandshakeReply,
-  NetChannelSequencer,
+  type NetChannelSequencer,
   netChannelValidateClientHello,
+  netClientSequencer,
   netSecretPending,
+  netServerSequencer,
   type PendingPacket,
 } from "../../../net/channel.ts";
 import { netResumeRoom, netResumeSecret } from "../../../net/resume_secret.ts";
@@ -165,9 +166,6 @@ const conPrintf = (...args: Parameters<NetPort["conPrintf"]>) =>
   netPort.conPrintf(...args);
 const conDPrintf = (...args: Parameters<NetPort["conDPrintf"]>) =>
   netPort.conDPrintf(...args);
-const szClear = (buf: SizeBufLike) => netPort.szClear(buf);
-const szWrite = (buf: SizeBufLike, data: Uint8Array, len: number) =>
-  netPort.szWrite(buf, data, len);
 const clrGiveUp = (reason: string) => netPort.giveUpReconnect(reason);
 const netNewQSocket = (
   driver: number,
@@ -336,9 +334,6 @@ export interface RTCHostRelay {
 
 let rtcRelay: RTCHostRelay | null = null;
 
-/** Why a joiner `kick` removed is refused, and the joiner stops retrying. */
-const RTC_REMOVED_REASON = "The host removed you";
-
 // Joiners this room's host kicked, by peerKey, until its server shuts down
 const rtcRefused = new Set<string>();
 
@@ -443,16 +438,17 @@ class RTCConnection {
     this.connected = false;
     this.error = null;
     this.sock = null;
-    this.sequencer = new NetChannelSequencer({
-      maxPendingMessages: role === "host" ?
-        RTC_MAX_PENDING_MESSAGES_HOST :
-        RTC_MAX_PENDING_MESSAGES_CLIENT,
-      // Only a host: a guest reads the server's 64 KB messages
-      maxPendingBytes: role === "host" ? MAX_PENDING_BYTES_SERVER : 0,
-      // A host keeps its guest's moves; a guest every update, with its events
-      maxUnreliableRun: role === "host" ? MAX_UNRELIABLE_RUN_SERVER : 0,
-      maxQueuedUnreliable: role === "host" ? 0 : MAX_QUEUED_UNRELIABLE_CLIENT,
-    });
+    // A host keeps its guest's moves, and caps the bytes a guest queues; a
+    // guest keeps every update, with its events, and reads the server's 64 KB
+    // messages
+    this.sequencer = role === "host" ?
+      netServerSequencer({
+        maxPendingMessages: RTC_MAX_PENDING_MESSAGES_HOST,
+        maxPendingBytes: MAX_PENDING_BYTES_SERVER,
+      }) :
+      netClientSequencer({
+        maxPendingMessages: RTC_MAX_PENDING_MESSAGES_CLIENT,
+      });
     this.pendingMessages = this.sequencer.pendingMessages;
 
     // Close
@@ -1454,10 +1450,15 @@ function _rtcSendHandshakeReply(
 ) {
   try {
     // The reliable channel delivered the hello this answers
-    conn.reliable!.send(netChannelBuildHandshakeReply(status, reason));
+    conn.reliable!.send(netBuildHandshakeReply(status, reason));
   } catch {
     // The channel's close event reports a dead connection
   }
+}
+
+/** A pending socket whose transport has died claims no place (netSecretPending). */
+function _rtcPendingLive(sock: QSocket): boolean {
+  return _rtcConnection(sock)?.dead !== true;
 }
 
 /**
@@ -1485,13 +1486,13 @@ function _rtcOnHello(conn: RTCConnection, raw: unknown) {
     netPort.secretRefused(hello.secret)
   ) {
     conPrintf("Refusing %s: removed from this room\n", conn.address);
-    _rtcReject(conn, RTC_REMOVED_REASON);
+    _rtcReject(conn, NET_REMOVED_REASON);
     return;
   }
 
   // Count the sockets still waiting to be accepted, so offers in one frame
   // can't claim more sockets than there are free client slots
-  const sock = netSecretPending(rtcPending, hello.secret) ?
+  const sock = netSecretPending(rtcPending, hello.secret, _rtcPendingLive) ?
     null :
     netNewQSocket(rtcDriverlevel, rtcPending.length, hello.secret);
   if (sock === null) {
@@ -1763,7 +1764,7 @@ async function _rtcConnectAttempt(
     conn.replyResolve = replyResolve;
     // Created above, and _rtcWaitOpen saw it open
     conn.reliable!.send(
-      netChannelBuildHello(netResumeSecret(netResumeRoom(host))),
+      netBuildHello(netResumeSecret(netResumeRoom(host))),
     );
     const payload = await attempt.wait(
       netWithTimeout(replyPromise, RTC_HANDSHAKE_TIMEOUT_MS, null),
@@ -1789,7 +1790,7 @@ async function _rtcConnectAttempt(
     if (reply.accepted === false) {
       conPrintf("Host refused connection: " + reply.reason + "\n");
       _rtcFinishClose(conn);
-      if (attempt.quiet === true && reply.reason === RTC_REMOVED_REASON) {
+      if (attempt.quiet === true && reply.reason === NET_REMOVED_REASON) {
         clrGiveUp(reply.reason); // no retry will get in
       }
       return netFailConnect(reply.reason, attempt.quiet, false);
@@ -2002,7 +2003,7 @@ export function rtcQGetMessage(sock: QSocket): NetReceived {
   const conn = _rtcConnection(sock);
   if (conn === null) return -1;
 
-  const seq = netChannelEnsureSequencer(conn);
+  const seq = conn.sequencer;
   if (conn.connected !== true && seq.pendingCount === 0) {
     return -1;
   }
@@ -2011,8 +2012,8 @@ export function rtcQGetMessage(sock: QSocket): NetReceived {
     const next = seq.nextPacket(sock);
     if (next === null) break;
 
-    // Never let a peer-sized payload overflow netMessage (szWrite
-    // would call sysError and kill the tab)
+    // Never let a peer-sized payload overflow netMessage (netMessageSet
+    // would refuse it and end the connection)
     if (next.payload.length > netMessage.maxsize) {
       if (next.reliable === false) {
         if (conn.oversizedLogged !== true) {
@@ -2033,8 +2034,10 @@ export function rtcQGetMessage(sock: QSocket): NetReceived {
       return -1;
     }
 
-    szClear(netMessage);
-    szWrite(netMessage, next.payload, next.payload.length);
+    if (netMessageSet(next.payload, next.payload.length) === false) {
+      _rtcProtocolError(conn, "unreadable message");
+      return -1;
+    }
 
     return next.reliable === true ? 1 : 2;
   }
@@ -2070,7 +2073,7 @@ function _rtcSendPacket(
   data: RTCMessage,
 ) {
   const length = data.cursize;
-  netChannelEnsureSequencer(conn).writePacketInto(
+  conn.sequencer.writePacketInto(
     sock,
     rtcSendbuf,
     rtcSendview,
@@ -2106,6 +2109,17 @@ function _rtcCheckSendable(conn: RTCConnection): conn is RTCSendable {
   return true;
 }
 
+/**
+ * Whether this driver has given up on sock's connection (NetDriver.isDead):
+ * closed, its transport dead, no longer connected, or failed. A message too
+ * large fails a send without it.
+ */
+export function rtcIsDead(sock: QSocket): boolean {
+  const conn = _rtcConnection(sock);
+  return conn === null || _rtcPendingLive(sock) === false ||
+    conn.connected !== true || conn.error !== null;
+}
+
 /** Send a reliable message. SCTP handles ordering and retransmission. */
 export function rtcQSendMessage(sock: QSocket, data: RTCMessage): NetSent {
   const conn = _rtcConnection(sock);
@@ -2115,7 +2129,7 @@ export function rtcQSendMessage(sock: QSocket, data: RTCMessage): NetSent {
   // One message is one data-channel message of up to NET_MAX_PACKET_BYTES
   // (64009) bytes. That is under RFC 8841's 65536-byte default for a peer
   // that states no max-message-size, and under the 262144 that Chromium
-  // reports (docs/design/browser-hosted-rooms.md). A smaller limit makes send()
+  // reports (docs/wiki/netplay.md). A smaller limit makes send()
   // throw, and the catch below closes the connection.
   if (data.cursize > NET_MAXMESSAGE) {
     conPrintf(

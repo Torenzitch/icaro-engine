@@ -45,12 +45,13 @@
 import {
   svHullPointContents,
   svRecursiveHullCheck,
-} from "../../../src/sim/world.ts";
+} from "../../../src/sim/world_hull.ts";
 import { Trace } from "../../../src/sim/trace.ts";
 import { STEPSIZE } from "../../../src/sim/limits.ts";
-import type { Hull, Model } from "../../../src/sim/model/types.ts";
+import type { Hull } from "../../../src/sim/model/types_brush.ts";
+import type { Model } from "../../../src/sim/model/types.ts";
 import type { Vec3Read } from "../../../src/sim/mathlib.ts";
-import { playerMaxs, playerMins } from "../../../src/sim/pmove/pmove.ts";
+import { playerMaxs, playerMins } from "../../../src/sim/pmove/pmove_state.ts";
 import {
   CONTENTS_LAVA,
   CONTENTS_SLIME,
@@ -67,8 +68,8 @@ import {
   SURF_DRAWSKY,
   SURF_DRAWTURB,
   SURF_PLANEBACK,
-  surfaceVertex,
-} from "../../../src/sim/model/types.ts";
+} from "../../../src/sim/model/types_brush.ts";
+import { surfaceVertex } from "../../../src/sim/model/types.ts";
 
 // Node flags
 export const NAV_NODE_WATER = 1; // origin is in liquid
@@ -274,7 +275,7 @@ function traceReset(t: Trace, end: Vec3Read): void {
 
 // Player-box trace from tStart to tEnd against the world and the clips
 // (movers too when movers is true). The result is in tr; traceHitClip
-// says what it stopped on. Like svMove with MOVE_NOMONSTERS, but on
+// says what it stopped on. Like svMoveInto with MOVE_NOMONSTERS, but on
 // submodel hulls straight from the world model, so no server is needed.
 function navTrace(movers: boolean): void {
   traceReset(tr, tEnd);

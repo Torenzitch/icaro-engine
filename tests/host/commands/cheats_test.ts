@@ -3,7 +3,7 @@
 
 import { assertEqual } from "../../support/assert.ts";
 import { TD_MountBase } from "../../support/test_data.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+import { qcvm } from "../../../src/vm/progs.ts";
 import { FL_GODMODE, FL_NOTARGET } from "../../../src/sim/edict_constants.ts";
 import { svUser } from "../../../src/server/state.ts";
 import "../../support/host_commands_client.ts";
@@ -13,8 +13,8 @@ const cmd = await import("../../../src/console/cmd.ts");
 const cmd_state = await import("../../../src/console/cmd_state.ts");
 const { quakeGame } = await import("../../../src/games/quake/game.ts");
 const { hostShutdownServer } = await import("../../../src/host/abort.ts");
-const pr_edict = await import("../../../src/vm/edict.ts");
-const progs = await import("../../../src/vm/progs.ts");
+const pr_edict = await import("../../../src/vm/progs_init.ts");
+const edict_mem = await import("../../../src/vm/edict_mem.ts");
 const server_init = await import("../../../src/server/server_init.ts");
 const model_mod = await import("../../../src/sim/model/load.ts");
 const server = await import("../../../src/server/state.ts");
@@ -42,7 +42,7 @@ Deno.test("god, notarget and give follow Ironwail on the base's start", async ()
     c.message.data = c.msgbuf;
     c.message.maxsize = c.msgbuf.length;
     c.message.allowoverflow = true;
-    c.edict = progs.prEdictNum(1);
+    c.edict = edict_mem.prEdictNum(1);
     // not a guest (hostClientIsGuest): guests get no cheats
     c.privileged = true;
     svUser.svPlayer = c.edict;
@@ -92,6 +92,11 @@ Deno.test("god, notarget and give follow Ironwail on the base's start", async ()
     assertEqual(has(FL_NOTARGET), false, "notarget toggles");
     run("notarget 0");
     assertEqual(has(FL_NOTARGET), false, "notarget 0 stays off");
+    assertEqual(
+      run("notarget 1 2"),
+      "notarget [value] : toggle notarget mode. values: 0 = off, 1 = on\n",
+      "notarget usage",
+    );
 
     // give a: armour type follows the amount, replacing the old armour bit
     const armor = q.IT_ARMOR1 | q.IT_ARMOR2 | q.IT_ARMOR3;

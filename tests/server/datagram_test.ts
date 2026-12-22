@@ -3,10 +3,10 @@
 
 import { assert, assertEqual } from "../support/assert.ts";
 import { Client, sv, svs, svUser } from "../../src/server/state.ts";
-import { svSetIdealPitch } from "../../src/server/player.ts";
+import { svSetIdealPitch } from "../../src/server/client_think.ts";
 import { edFindFieldOffset, prExtfields } from "../../src/vm/edict.ts";
-import { prGetString } from "../../src/vm/progs.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
+import { prGetString } from "../../src/vm/progs_strings.ts";
+import { qcvm } from "../../src/vm/progs.ts";
 import {
   OFS_PARM5,
   OFS_PARM6,
@@ -41,7 +41,7 @@ const FAKE_DRIVER = MAX_NET_DRIVERS - 1;
 function paced(rate, size, seconds) {
   const client = new Client();
   client.netconnection = { driver: 1 };
-  client.rate = rate;
+  client.rate.bytesPerSec = rate;
   let bytes = 0;
   let last = 100;
   let longest = 0;
@@ -141,14 +141,14 @@ Deno.test("a client's rate holds its bytes down without long gaps (QW Netchan_Ca
 
 Deno.test("loopback has no budget, and a paused server owes nothing", () => {
   const client = new Client();
-  client.rate = 500;
+  client.rate.bytesPerSec = 500;
   client.netconnection = { driver: 0 };
   svRateCharge(client, 5000, 100);
-  assertEqual(client.cleartime, 0, "loopback");
+  assertEqual(client.rate.cleartime, 0, "loopback");
 
   client.netconnection = { driver: 1 };
   svRateCharge(client, 5000, 100);
-  assertEqual(client.cleartime, 110.02, "owed");
+  assertEqual(client.rate.cleartime, 110.02, "owed");
   const paused = sv.paused;
   sv.paused = true;
   try {
@@ -156,7 +156,7 @@ Deno.test("loopback has no budget, and a paused server owes nothing", () => {
   } finally {
     sv.paused = paused;
   }
-  assertEqual(client.cleartime, 101, "paused");
+  assertEqual(client.rate.cleartime, 101, "paused");
 });
 
 Deno.test("a customizer that changes sv_player is seen by the next client's ideal pitch", async () => {

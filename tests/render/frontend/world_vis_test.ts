@@ -5,6 +5,7 @@
 // LibreQuake's lq_e1m1 when it is fetched, and always on a synthetic map.
 // No map data is copied into the test: the reference runs on the loaded map.
 import { assert, assertEquals } from "@std/assert";
+import { handPack } from "../../support/hand_pack.ts";
 
 const { frontState } = await import("../../../src/render/frontend/state.ts");
 await import("../../../src/render/scene_passes.ts");
@@ -31,8 +32,11 @@ const worldVisTable = {
 const { rOrigin, rRefdef, vpn, vright, vup } = await import(
   "../../../src/render/frontend/refdef.ts"
 );
-const { r_litwater, r_novis } = await import(
+const { r_litwater, r_novis, r_oldskyleaf } = await import(
   "../../../src/render/frontend/refdef.ts"
+);
+const { worldMarkLeaves } = await import(
+  "../../../src/render/frontend/world_vis.ts"
 );
 const { r_mirroralpha } = await import(
   "../../../src/render/shared/cvars.ts"
@@ -40,7 +44,12 @@ const { r_mirroralpha } = await import(
 const { angleVectors, boxOnPlaneSide, dotProduct } = await import(
   "../../../src/sim/mathlib.ts"
 );
-const { modForName } = await import("../../../src/sim/model/load.ts");
+const { modForName, modPointInLeaf } = await import(
+  "../../../src/sim/model/load.ts"
+);
+const { CONTENTS_SKY } = await import(
+  "../../../src/sim/model/bspfile.ts"
+);
 const { modLeafPVS } = await import("../../../src/sim/model/known.ts");
 const {
   SURF_DRAWSKY,
@@ -48,7 +57,7 @@ const {
   SURF_DRAWTURB,
   SURF_PLANEBACK,
   SURF_UNDERWATER,
-} = await import("../../../src/sim/model/types.ts");
+} = await import("../../../src/sim/model/types_brush.ts");
 const { comAddPack, comLoadPackFile } = await import(
   "../../../src/fs/game_files.ts"
 );
@@ -67,7 +76,7 @@ TR_BindClient();
 frontState.rWorldEntity ??= new Entity(); // frontInit makes it
 
 type Model = import("../../../src/sim/model/types.ts").Model;
-type Texture = import("../../../src/sim/model/types.ts").Texture;
+type Texture = import("../../../src/sim/model/types_brush.ts").Texture;
 type RenderWorld =
   import("../../../src/platform/ports/view_port.ts").RenderWorld;
 /** A node number, or ~leaf, as the tree names a child. */
@@ -274,8 +283,11 @@ function observedMarked(world: Model): Set<Node> {
   return out;
 }
 
-/** Runs the fill for the view set up, as viewPassesDraw does. */
-function fill(world: Model): Walk {
+/**
+ * Runs the fill for the view set up, as viewPassesDraw does, or with
+ * `pvsOrigin` as a portal's pass does.
+ */
+function fill(world: Model, pvsOrigin?: Float32Array): Walk {
   // a surface the walk lights loses its mark: no light is on any
   const surfaces = world.surfaces!;
   surfaces.cachedDlight.fill(1);
@@ -288,6 +300,7 @@ function fill(world: Model): Walk {
     frontState,
     clFrame,
     { worldmodel: world } as unknown as RenderWorld,
+    pvsOrigin,
   );
   const { sky, mirror } = threeScene.tables.world;
   const list = (
@@ -498,7 +511,7 @@ function compareSpecialCases(world: Model): void {
 }
 
 function loadPakMap(pak: Uint8Array, map: string): Model {
-  comAddPack(comLoadPackFile("pak0.pak", pak.slice().buffer)!);
+  comAddPack(comLoadPackFile("pak0.pak", pak.slice().buffer));
   const world = modForName("maps/" + map + ".bsp", true);
   assert(world !== null, map + " loads");
   return world;
@@ -522,20 +535,102 @@ Deno.test({
   compareSpecialCases(world);
 });
 
-Deno.test("visibility matches the old rule on a synthetic map", () => {
+/** smallMap, loaded once */
+let _synthetic: Model | null = null;
+function syntheticMap(): Model {
+  if (_synthetic !== null) return _synthetic;
   const bytes = writeMap(false, smallMap());
   const name = "maps/__world_vis.bsp";
-  comAddPack({
+  comAddPack(handPack({
     files: [{ name, filepos: 0, filelen: bytes.length }],
     data: new Uint8Array(bytes).buffer,
     // deno-lint-ignore no-explicit-any
-  } as any);
+  }) as any);
   const world = modForName(name, true)!;
   // the map has no textures; a face in a real one always has one
   const wall = { name: "wall", animTotal: 0 } as unknown as Texture;
   const { texture } = world.texinfo!;
   for (let i = 0; i < texture.length; i++) texture[i] ??= wall;
   world.textures ??= [wall];
+  _synthetic = world;
+  return world;
+}
+
+Deno.test("visibility matches the old rule on a synthetic map", () => {
+  const world = syntheticMap();
   assert(compareOnMap(world) > 0, "views compared");
   compareSpecialCases(world);
+});
+
+Deno.test("a portal's pass marks a liquid leaf's fat PVS from its point", () => {
+  const world = syntheticMap();
+  cl.worldmodel = world;
+  TR_BuildLightmaps();
+  const leafs = world.leafs!;
+  let water = -1;
+  for (let i = 1; i <= world.numleafs; i++) {
+    if (leafs.contents[i] === -3) water = i; // CONTENTS_WATER
+  }
+  assert(water > 0, "the map has a water leaf");
+  // smallMap's planes: x = 0, then y = 8 between the water and solid
+  const inWater = new Float32Array([32, 32, 0]);
+  assertEquals(modPointInLeaf(inWater, world), water);
+  // the map has no textures to flag it: the leaf holds a liquid surface
+  const oldLiquid = leafs.liquid[water];
+  leafs.liquid[water] = 1;
+  try {
+    frontState.rViewLeaf = water;
+    frontState.rOldViewLeaf = -1;
+    rOrigin.set(inWater);
+    fill(world);
+    const want = observedMarked(world);
+    assert(want.size > 0, "the leaf's fat PVS marks leaves");
+
+    // the portal's camera, behind the far wall in solid; the leaf is the
+    // exit point's, in the water
+    const behind = new Float32Array([32, -32, 0]);
+    assertEquals(leafs.contents[modPointInLeaf(behind, world)], CONTENTS_SOLID);
+    rOrigin.set(behind);
+    frontState.rOldViewLeaf = -1;
+    fill(world, inWater);
+    sameSet(observedMarked(world), want, "marked from the exit point");
+  } finally {
+    leafs.liquid[water] = oldLiquid;
+  }
+});
+
+Deno.test("r_oldskyleaf draws a sky leaf's surfaces, else leaves them out", () => {
+  const world = syntheticMap();
+  const leafs = world.leafs!;
+  let water = -1;
+  for (let i = 1; i <= world.numleafs; i++) {
+    if (leafs.contents[i] === -3) water = i; // CONTENTS_WATER
+  }
+  const inLeaf = world.marksurfaces![leafs.firstmarksurface[water]];
+  const contents = leafs.contents.slice();
+  const st = {
+    rViewLeaf: -1,
+    rOldViewLeaf: -1,
+    rVisFrameCount: 0,
+    rFrameCount: 0,
+  };
+  const visible = new Uint8Array(world.numsurfaces);
+  const origin = new Float32Array(3);
+  const mark = () => worldMarkLeaves(world, st, origin, false, visible);
+  // every open leaf a sky leaf: no surface is left but by r_oldskyleaf
+  for (let i = 1; i <= world.numleafs; i++) {
+    if (leafs.contents[i] !== CONTENTS_SOLID) leafs.contents[i] = CONTENTS_SKY;
+  }
+  try {
+    mark();
+    assertEquals(visible[inLeaf], 0, "r_oldskyleaf 0");
+    // the same view leaf: the cvar alone marks again
+    r_oldskyleaf.value = 1;
+    assertEquals(mark(), true);
+    assertEquals(visible[inLeaf], 1, "r_oldskyleaf 1");
+    assertEquals(mark(), false, "nothing changed");
+  } finally {
+    r_oldskyleaf.value = 0;
+    leafs.contents.set(contents);
+  }
 });

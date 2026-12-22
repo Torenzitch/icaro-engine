@@ -1,4 +1,4 @@
-// The base's QuakeC (docs/base-content.md): the committed content/base/qc/progs.dat was
+// The base's QuakeC (docs/wiki/base-content.md): the committed content/base/qc/progs.dat was
 // compiled from the sources beside it, loads through the engine's progs loader
 // with the CRC the engine expects and defines everything the engine calls; and
 // the pak built with it is within its budget. No compiler is run: after a
@@ -10,19 +10,15 @@ import { fileURLToPath } from "node:url";
 import { comInitArgv } from "../../../src/console/args.ts";
 import { cbufInit, cmdInit } from "../../../src/console/cmd.ts";
 import { memoryInit } from "../../../src/console/flush_command.ts";
-import { prInit, prLoadProgs } from "../../../src/vm/edict.ts";
-import { prGetString } from "../../../src/vm/progs.ts";
-import { qcvm } from "../../../src/vm/progs_state.ts";
+import { prInit, prLoadProgs } from "../../../src/vm/progs_init.ts";
+import { prGetString } from "../../../src/vm/progs_strings.ts";
+import { qcvm } from "../../../src/vm/progs.ts";
 import { quakeGame } from "../../../src/games/quake/game.ts";
-import {
-  ENTVARS_COUNT,
-  entVarsFields,
-  globalVarsFields,
-  PROGHEADER_CRC,
-} from "../../../src/vm/progdefs.ts";
+import { ENTVARS_COUNT, entVarsFields } from "../../../src/vm/entvars.ts";
+import { globalVarsFields, PROGHEADER_CRC } from "../../../src/vm/progdefs.ts";
 import { ev_entity, PROG_VERSION } from "../../../src/vm/opcodes.ts";
 import { Base_Build, BASE_PAK_BUDGET, Base_Progs } from "../gen/build.js";
-import { QC_PROGRAMS, Qc_SourcesHash } from "../gen/qc.js";
+import { Qc_ProgramHash, QC_PROGRAMS, Qc_SourcesHash } from "../gen/qc.js";
 import { Base_ReadSources } from "../gen/sources.js";
 
 const BASE_DIR = fileURLToPath(new URL("../", import.meta.url));
@@ -80,15 +76,30 @@ function load() {
 }
 
 Deno.test("base qc: each program was compiled from the QuakeC as it is now", () => {
-  for (const { prefix, output, hash } of QC_PROGRAMS) {
-    assert(sources.has(prefix + output), prefix + output + " is committed");
+  for (const program of QC_PROGRAMS) {
+    const { dir, prefix, output, hash } = program;
+    const own = dir === BASE_DIR ? sources : Base_ReadSources(dir);
+    assert(own.has(prefix + output), dir + prefix + output + " is committed");
     assertEqual(
-      Qc_SourcesHash(sources, prefix),
-      new TextDecoder().decode(sources.get(prefix + hash)).trim(),
-      prefix + " changed since " + output + " was compiled: run " +
-        "`deno task base-qc` and commit its output; the sources' hash",
+      Qc_ProgramHash(program, own, sources),
+      new TextDecoder().decode(own.get(prefix + hash)).trim(),
+      dir + prefix + " or the base's QuakeC changed since " + output +
+        " was compiled: run `deno task base-qc` and commit its output; " +
+        "the sources' hash",
     );
   }
+});
+
+Deno.test("base qc: a program over the base's QuakeC is hashed with it", () => {
+  const portal = QC_PROGRAMS.find((program) => program.base !== null);
+  const own = Base_ReadSources(portal.dir);
+  const hash = Qc_ProgramHash(portal, own, sources);
+  const copy = new Map(sources);
+  copy.set("qc/world.qc", new TextEncoder().encode("// changed\n"));
+  assert(Qc_ProgramHash(portal, own, copy) !== hash, "the base's QuakeC");
+  copy.set("csqc/hud.qc", new TextEncoder().encode("// changed\n"));
+  copy.set("qc/world.qc", sources.get("qc/world.qc"));
+  assertEqual(Qc_ProgramHash(portal, own, copy), hash, "not its HUD");
 });
 
 Deno.test("base qc: the sources' hash covers every .qc and .src file, no other", () => {

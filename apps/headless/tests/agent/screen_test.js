@@ -1,10 +1,12 @@
 // apps/headless/agent/screen.ts screen tier: agentScreenshot and
 // agentScreenRGBA against
-// stub canvases (the headless host has no renderer), and the MCP screenshot
-// tool, which says it has no pixels headless.
+// stub canvases (the headless host has no renderer).
 
 import { assert } from "../../../../tests/support/assert.ts";
-import { mcp_session } from "../../../../tests/support/agent_mcp_client.ts";
+import {
+  local_open,
+  mcp_session,
+} from "../../../../tests/support/agent_mcp_client.ts";
 import {
   agentAttach,
   agentScreenRGBA,
@@ -20,7 +22,8 @@ import { rRefdef } from "../../../../src/render/frontend/refdef.ts";
 import { d2dPassSkipped } from "../../../../src/ui/draw2d.ts";
 import { GD_MAPS } from "../../../../src/platform/deno/game_data.ts";
 
-// One host per process, kept across tests (see agent_mcp_test.js)
+// One host per process, kept across tests (local_open, in
+// tests/support/agent_mcp_client.ts)
 const ENGINE_TEST = { sanitizeResources: false, sanitizeOps: false };
 
 // A 2D canvas that records what is drawn into it
@@ -135,22 +138,6 @@ Deno.test({
   },
 });
 
-Deno.test({
-  name:
-    "agent screen: the MCP screenshot tool refuses headless and points to screen_rgba",
-  ...ENGINE_TEST,
-  fn: async () => {
-    const session = await mcp_session();
-    await session.raw("start", { map: GD_MAPS.level, skill: 1, seed: 1 });
-    const r = await session.raw("screenshot", { width: 320 });
-    assert(r.isError === true, "screenshot succeeded headless");
-    const text = r.content[0].text;
-    assert(text.includes("screen_rgba"), text);
-    const bad = await session.raw("screenshot", { width: 1 });
-    assert(bad.isError === true, "width 1 accepted");
-  },
-});
-
 // A renderer that only counts: the headless host has none. A view whose
 // beginView returns 0 draws no further, but its frame still ends
 function counting_renderer(count) {
@@ -183,7 +170,7 @@ Deno.test({
   name: "agent screen: a step with render false draws nothing",
   ...ENGINE_TEST,
   fn: async () => {
-    await (await mcp_session()).raw("start", {
+    await (await mcp_session({ open: local_open })).raw("start", {
       map: GD_MAPS.level,
       skill: 1,
       seed: 1,
@@ -214,7 +201,7 @@ Deno.test({
   name: "agent screen: view buffers draw, then read at the size asked",
   ...ENGINE_TEST,
   fn: async () => {
-    await (await mcp_session()).raw("start", {
+    await (await mcp_session({ open: local_open })).raw("start", {
       map: GD_MAPS.level,
       skill: 1,
       seed: 1,

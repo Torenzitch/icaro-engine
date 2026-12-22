@@ -1,4 +1,6 @@
 /**
+ * Origin: Icaro; FTEQW engine/client/pr_csqc.c; FTEQW engine/qclib/pr_multi.c
+ *
  * Client programs built against another engine's CSQC header: FTE's full one
  * (CRC 22390) and DarkPlaces' (52195). Each header declares the system
  * globals and entity fields the engine reads in an order of its own, where the
@@ -17,8 +19,6 @@
  *
  * FTE finds both by name as well (`PR_FindGlobal`, and `PR_RegisterFieldVar`,
  * which pins an engine field to its offset and moves the program's to it).
- *
- * Origin: Icaro; FTEQW engine/client/pr_csqc.c; FTEQW engine/qclib/pr_multi.c
  * @module
  */
 
@@ -33,13 +33,9 @@ import {
   ev_vector,
 } from "./opcodes.ts";
 import type { ProgsFile } from "./progs_load.ts";
-import { EdictFieldAccessor } from "./progs_state.ts";
-import {
-  ENTVARS_COUNT,
-  entVarsFields,
-  GLOBALVARS_COUNT,
-  globalVarsFields,
-} from "./progdefs.ts";
+import { EdictFieldAccessor } from "./progs.ts";
+import { ENTVARS_COUNT, entVarsFields } from "./entvars.ts";
+import { GLOBALVARS_COUNT, globalVarsFields } from "./progdefs.ts";
 
 /** The header CRC of FTE's full CSQC (`PROGHEADER_CRC_CSQC`) */
 export const PROGHEADER_CRC_FTE_CSQC = 22390;

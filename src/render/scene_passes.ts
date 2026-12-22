@@ -5,7 +5,6 @@ import { URL_SAFE } from "../platform/trust.ts";
 import * as THREE from "three";
 import { sysFloatTime } from "../platform/sys.ts";
 import { conPrintf } from "../console/print.ts";
-import { rCheckBatchInternals } from "./batched_mesh.ts";
 import {
   d8to24table,
   isXRActive,
@@ -20,9 +19,11 @@ import {
   xrRenderHUD,
   xrSetCamera,
 } from "../platform/vid_state.ts";
+import type { CvarDesc } from "../platform/cvar_desc.ts";
 import {
   glCreateSpriteMaterial,
   glGetSceneFogNode,
+  glSetOldWater,
   glSetSceneFog,
   glSetSkyFog,
 } from "./materials.ts";
@@ -52,10 +53,10 @@ import {
   rEntAlphaIsClone,
 } from "./entity_alpha.ts";
 import { d2dGetTexture } from "../ui/draw2d.ts";
-import type { CvarDesc, RendererContextLike } from "../platform/vid_state.ts";
+import type { RendererContextLike } from "../platform/vid_state.ts";
 import type { MeshBasicNodeMaterial } from "three/webgpu";
-import type { FogScene, QuakeTexture } from "./definitions.ts";
-import { rRenderDlights } from "./dynamic_light.ts";
+import type { FogScene, QuakeObject3D, QuakeTexture } from "./definitions.ts";
+import { rRenderDlights, rSetDynamicLights } from "./dynamic_light.ts";
 import {
   rDraw2DFlush,
   rTargetBind,
@@ -76,6 +77,7 @@ import {
   rSetStatic,
   rSyncSceneMatrix,
 } from "./surface_state.ts";
+import { aliasBatchDraw } from "./alias_batch.ts";
 import {
   glDrawAliasShadow,
   rDrawAliasModel as rDrawAliasModelMesh,
@@ -95,6 +97,13 @@ import {
   spriteMaterials,
 } from "./entity_meshes.ts";
 import { threeScene } from "./three_scene.ts";
+import {
+  rPortalClip,
+  rPortalMaterial,
+  rPortalNoteView,
+  rPortalRender,
+  rPortalTarget,
+} from "./portal_pass.ts";
 import { rBlendLightmaps } from "./lightmap.ts";
 import {
   INSTANCE_ALIAS,
@@ -102,6 +111,7 @@ import {
   INSTANCE_DECAL,
   INSTANCE_GUN,
   INSTANCE_MIRROR_ONLY,
+  INSTANCE_PORTAL,
   INSTANCE_SHADOW,
   INSTANCE_SKELETAL,
   INSTANCE_SPRITE,
@@ -111,7 +121,7 @@ import {
   type ViewRecord,
 } from "../platform/ports/scene_port.ts";
 import { rReadFrameClock } from "./surface_anim.ts";
-import { drawCache } from "./draw_cache.ts";
+import { type DrawCache, drawCache } from "./draw_cache.ts";
 import { rShowScriptParticles } from "./particles/script_draw.ts";
 import {
   gl_affinemodels,
@@ -132,6 +142,11 @@ import {
   r_speeds,
 } from "./definitions.ts";
 import { r_mirroralpha, r_pos } from "./shared/cvars.ts";
+import {
+  PORTAL_BOX_INDEX,
+  portalBoxCorners,
+  VIEW_NEAR,
+} from "./shared/portal_box.ts";
 import { rState } from "./render_state.ts";
 import { rTexture } from "./texture_handles.ts";
 import { viewCopyEndFrame } from "./view_copy.ts";
@@ -184,7 +199,7 @@ export function rSetupGL(): void {
     rState.camera = new THREE.PerspectiveCamera(
       fovY,
       screenaspect,
-      4, // zNear
+      VIEW_NEAR, // zNear
       gl_farclip.value, // zFar
     );
 
@@ -199,10 +214,10 @@ export function rSetupGL(): void {
     // In XR mode, scene is in meters (1/XR_SCALE). Three.js XR uses
     // camera.near/far for clipping, so convert to meters.
     if (isXRActive()) {
-      rState.camera.near = 4 / XR_SCALE;
+      rState.camera.near = VIEW_NEAR / XR_SCALE;
       rState.camera.far = gl_farclip.value / XR_SCALE;
     } else {
-      rState.camera.near = 4;
+      rState.camera.near = VIEW_NEAR;
       rState.camera.far = gl_farclip.value;
     }
 
@@ -428,12 +443,23 @@ function rRenderToView(scene: THREE.Scene, camera: THREE.Camera): void {
  */
 export function rDrawEntitiesOnList(): void {
   const t = threeScene.tables.instances;
+  // the alias rows that share a model, skin and poses: one draw each
+  // (alias_batch.ts)
+  if (_batched.length < t.count) _batched = new Uint8Array(t.count);
+  aliasBatchDraw(t, _batched, rState.scene);
   for (let row = 0; row < t.count; row++) {
     if ((t.flags[row] & (INSTANCE_VIEWMODEL | INSTANCE_MIRROR_ONLY)) !== 0) {
       continue;
     }
     switch (t.kind[row]) {
       case INSTANCE_ALIAS:
+        if (_batched[row] === 1) {
+          rDrawAliasShadow(t, row);
+          rState.cAliasPolys++;
+        } else {
+          rDrawAliasModel(t, row);
+        }
+        break;
       case INSTANCE_SKELETAL:
         rDrawAliasModel(t, row);
         break;
@@ -449,6 +475,9 @@ export function rDrawEntitiesOnList(): void {
     }
   }
 }
+
+// The rows rDrawEntitiesOnList's batches draw (1), by row
+let _batched = new Uint8Array(0);
 
 // rDrawViewModel
 
@@ -674,24 +703,26 @@ function rDrawAliasModel(t: InstanceTable, row: number): void {
     entityMeshesThisFrame.add(mesh);
   }
 
-  // Draw shadow (Ported from WinQuake/gl_rmain.c:579-591)
-  // (r_shadows, not MOD_NOSHADOW, not the gun: the front-end's flag)
-  if (
-    (t.flags[row] & INSTANCE_SHADOW) !== 0 &&
-    mesh != null && rState.scene != null
-  ) {
-    const shadowMesh = glDrawAliasShadow(t, row);
-    if (shadowMesh != null) {
-      if (!entityMeshesInScene.has(shadowMesh)) {
-        rState.scene.add(shadowMesh);
-        entityMeshesInScene.add(shadowMesh);
-      }
-
-      entityMeshesThisFrame.add(shadowMesh);
-    }
-  }
+  if (mesh != null) rDrawAliasShadow(t, row);
 
   rState.cAliasPolys++;
+}
+
+/**
+ * Row `row`'s shadow, under r_shadows (not MOD_NOSHADOW, not the gun: the
+ * front-end's flag). Ported from WinQuake/gl_rmain.c:579-591.
+ */
+function rDrawAliasShadow(t: InstanceTable, row: number): void {
+  if ((t.flags[row] & INSTANCE_SHADOW) === 0 || rState.scene == null) return;
+  const shadowMesh = glDrawAliasShadow(t, row);
+  if (shadowMesh != null) {
+    if (!entityMeshesInScene.has(shadowMesh)) {
+      rState.scene.add(shadowMesh);
+      entityMeshesInScene.add(shadowMesh);
+    }
+
+    entityMeshesThisFrame.add(shadowMesh);
+  }
 }
 
 // rDrawBrushModel (stub -- full implementation in brush_draw.ts)
@@ -730,7 +761,15 @@ function rDrawSpriteModel(t: InstanceTable, row: number): void {
   const texture = rTexture(t.skin[row]);
   if (texture === null) return;
 
-  const material = rSpriteMaterial(
+  // a portal's surface shows its view; until it has one, its sprite
+  const portal = (t.flags[row] & INSTANCE_PORTAL) !== 0 ?
+    rPortalMaterial(
+      texture,
+      t.portal[row],
+      threeScene.tables.view.portalTarget >= 0,
+    ) :
+    null;
+  const material = portal ?? rSpriteMaterial(
     texture,
     (t.flags[row] & INSTANCE_DECAL) !== 0,
   );
@@ -798,6 +837,13 @@ function rDrawSpriteModel(t: InstanceTable, row: number): void {
 
   posAttr.needsUpdate = true;
 
+  rShowEntityMesh(mesh);
+  if (portal !== null && t.portalDepth[row] > 0) {
+    rDrawPortalBox(cache, portal, t, row, l, r, u, d);
+  }
+}
+
+function rShowEntityMesh(mesh: QuakeObject3D<THREE.Mesh>): void {
   if (rState.scene) {
     if (!entityMeshesInScene.has(mesh)) {
       rState.scene.add(mesh);
@@ -806,6 +852,68 @@ function rDrawSpriteModel(t: InstanceTable, row: number): void {
 
     entityMeshesThisFrame.add(mesh);
   }
+}
+
+const _portalQuad = {
+  origin: new Float32Array(3),
+  right: new Float32Array(3),
+  up: new Float32Array(3),
+  left: 0,
+  rightEdge: 0,
+  top: 0,
+  bottom: 0,
+};
+
+/**
+ * A portal surface the view's eye is in the hole of: also its box, reaching
+ * t.portalDepth[row] behind the plane (render/shared/portal_box.ts), with the
+ * portal's material. Its corners take their quad corner's texture place, so
+ * the back keeps the sprite's shape.
+ */
+function rDrawPortalBox(
+  cache: DrawCache,
+  material: THREE.Material,
+  t: InstanceTable,
+  row: number,
+  l: number,
+  r: number,
+  u: number,
+  d: number,
+): void {
+  let mesh = cache.portalBoxMesh;
+  if (mesh === null) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute(
+      "position",
+      new THREE.BufferAttribute(new Float32Array(24), 3),
+    );
+    const quadUV = [0, 1, 1, 1, 1, 0, 0, 0];
+    geometry.setAttribute(
+      "uv",
+      new THREE.BufferAttribute(new Float32Array([...quadUV, ...quadUV]), 2),
+    );
+    geometry.setIndex([...PORTAL_BOX_INDEX]);
+    mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = false; // rewritten every frame, as the quad's
+    cache.portalBoxMesh = mesh;
+  } else if (mesh.material !== material) {
+    mesh.material = material;
+  }
+  mesh._quakeLabel = t.label[row];
+  const q = _portalQuad;
+  for (let i = 0; i < 3; i++) {
+    q.origin[i] = t.origin[row * 3 + i];
+    q.right[i] = t.right[row * 3 + i];
+    q.up[i] = t.up[row * 3 + i];
+  }
+  q.left = l;
+  q.rightEdge = r;
+  q.top = u;
+  q.bottom = d;
+  const pos = mesh.geometry.attributes.position;
+  portalBoxCorners(pos.array as Float32Array, q, t.portalDepth[row]);
+  pos.needsUpdate = true;
+  rShowEntityMesh(mesh);
 }
 
 // rPolyBlend
@@ -886,7 +994,7 @@ export function rSetupFog(scene: FogScene | null, view: ViewRecord): void {
 
   // The scene keeps its fog node with density 0 while the fog is off. A fog
   // node coming or going changes every render object's cache key, so three
-  // rebuilds them, a shader compile each, and three r187 can do that in the
+  // rebuilds them, a shader compile each, and three (seen on r187) can do that in the
   // middle of a render: it frees a shared uniform buffer that draws already
   // queued still use (WebGPU "used in submit while destroyed").
   if (_threeFog === null) {
@@ -916,6 +1024,7 @@ function rRenderScene(inSkyRoom = false): void {
 
   if (rState.scene !== null) rSyncSceneMatrix(rState.scene);
   rSetupFog(rState.scene, threeScene.tables.view); // johnfitz (Ironwail R_SetupView)
+  glSetOldWater(threeScene.tables.view.oldWaterWave);
 
   // rDrawBrushModel and the world's legacy chains read it
   rReadFrameClock();
@@ -929,6 +1038,13 @@ function rRenderScene(inSkyRoom = false): void {
   rDrawEntitiesOnList();
   // after the entities: a brush one drawn for the first time samples its page
   rBlendLightmaps();
+  if (rState.camera !== null) {
+    rSetDynamicLights(
+      threeScene.tables.dlights,
+      rState.camera,
+      isXRActive() === false,
+    );
+  }
 
   // Remove entity meshes that were in the scene last frame but not this frame
   for (const mesh of entityMeshesInScene) {
@@ -979,6 +1095,33 @@ function rDrawSkyRoomPass(): void {
     renderer.clear(false, true, false); // depth only: the view goes over it
   }
   // the room's water and sky meshes stay out of the view
+  _skyMeshesThisFrame.clear();
+  rCleanupSkyMeshesRsurf();
+}
+
+/**
+ * The view behind a portal (frontend/portal_views.ts), into its target
+ * (view.portalTarget) at view.portalScale of the view's size, clipped at the
+ * far portal's plane. Like the skyroom's pass, it shows the particles the
+ * view stepped and draws no coronas, weapon, mirror or blend.
+ * @see FTEQW engine/gl/gl_rmain.c GLR_DrawPortal
+ */
+function rDrawPortalPass(): void {
+  const renderer = vidState.renderer;
+  const view = threeScene.tables.view;
+  rRenderScene(true);
+  if (renderer !== null && rState.scene !== null && rState.camera !== null) {
+    rViewBufferSize();
+    const target = rPortalTarget(
+      view.portalTarget,
+      Math.max(1, Math.round(_postViewSize[0] * view.portalScale)),
+      Math.max(1, Math.round(_postViewSize[1] * view.portalScale)),
+    );
+    rPortalClip(renderer, rState.camera, view.portalPlane);
+    rState.scene.background = null;
+    rPortalRender(renderer, rState.scene, rState.camera, target);
+  }
+  // its water and sky meshes stay out of the view
   _skyMeshesThisFrame.clear();
   rCleanupSkyMeshesRsurf();
 }
@@ -1096,6 +1239,11 @@ function rBeginViewPasses(): boolean {
  */
 export function rDrawPass(pass: ScenePass): void {
   const view = threeScene.tables.view;
+  // into a target of its own, before the view's first pass begins
+  if (pass === "portal") {
+    rDrawPortalPass();
+    return;
+  }
   if (view.skyMask === false && rBeginViewPasses() === false) return;
   rState.viewPasses++;
   if (pass === "skyroom") rDrawSkyRoomPass();
@@ -1115,6 +1263,7 @@ function rDrawViewPass(): void {
 
   // render normal view
   rRenderScene();
+  if (rState.camera !== null) rPortalNoteView(rState.camera);
   rSetSkyMask(false);
   rDrawViewModel();
 
@@ -1300,7 +1449,6 @@ export function rInit(): void {
   cvarRegisterVariable(r_softemu_metric);
   vidDynResInit(); // web-only: vid_dynres; Ironwail's r_scale
   rGPUTimeInit(); // web-only: r_gputime
-  rCheckBatchInternals(); // web-only: three.js BatchedMesh's private members
 
   // create the Three.js scene
   rState.scene = rSetStatic(new THREE.Scene());

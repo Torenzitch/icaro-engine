@@ -23,11 +23,18 @@ Ironwail's additions, including Ironwail's modern HUD and its menus.
   draws the beams (`clUpdateTEnts`). Prediction reads what linking has just put
   down, so it can't go first as in QuakeWorld.
 - `src/client/`: `session.ts` (Quake's `cl` and `cls`), `connection.ts`,
-  `input.ts`, `view/` (the view and the chase camera), `predict/prediction.ts`,
-  `lerp.ts` (drawing others between snapshots) and `demo/readers.ts` (old demos).
+  `input.ts`, `view/` (the view and the chase camera), `predict/` (prediction,
+  with `metrics.ts`, the netcode rings `netstats` sums up, and `movevars.ts`,
+  the server's `_movevars`), `lerp.ts` (drawing others between snapshots) and
+  `demo/readers.ts` (old demos).
 - `src/client/net/`: recording and playing demos, downloads, and `parse/`, which
   reads the server's messages.
-- `src/sim/pmove/pmove.ts`: QuakeWorld's movement, which the server runs too.
+- `src/sim/pmove/`: QuakeWorld's movement, which the server runs too.
+  `pmove.ts` is the entry (`runPlayerMove`, `playerMove`); `pmove_state.ts` has
+  the move's types and the bound state, `pmove_hull.ts` and `pmove_trace.ts` the
+  position tests and traces, `pmove_slide.ts`, `pmove_water.ts`,
+  `pmove_ground.ts` and `pmove_position.ts` the moves, and `pmove_nq.ts`
+  NetQuake's physics mode.
 - `src/console/keys/` (keys and bindings) and `src/ui/` (the screen and menus).
 - `src/games/quake/`: Quake's status bars and HUD. Icaro's base draws its own in
   client QuakeC ([quakec](quakec.md#making-a-hud)).
@@ -67,7 +74,8 @@ own a `PlayerMove` and a `Movevars` (the speeds and frictions) and pass them in.
 | Codes at the start of a centre print (`/P`, `/W`, `/F`, `/I`) | QSS, FTE | missing | they show as text |
 | Entities attached to another by the server (`setattachment`) | QSS, FTE | missing | done for client QuakeC's own entities |
 | `EF_ADDITIVE`, `EF_FULLBRIGHT`, `EF_NOSHADOW`, `EF_GREEN` and `EF_NOMODELFLAGS` on an entity | QSS | missing | all but the first need more than the one byte that effects are sent in |
-| Menu QuakeC (`menu.dat`), and `in_bind` | QSS, FTE | missing | client QuakeC can set and switch sets of bindings itself |
+| Menu QuakeC (`menu.dat`) | QSS, FTE | not planned | it doesn't serve link-shared multiplayer web games (owner, 21 December 2026) |
+| `in_bind` | QSS, FTE | missing | client QuakeC can set and switch sets of bindings itself |
 | Reduced motion, captions and colour-blind aids in the game | Icaro | missing | only the intro page follows the reduced-motion setting |
 | Spectators, and their cameras (`cl_cam.c`) | QW | planned | the movement for flying through a level is there and a server's QuakeC can use it; joining without a player, following one and being sent what they see are not |
 
@@ -77,7 +85,6 @@ own a `PlayerMove` and a `Movevars` (the speeds and frictions) and pass them in.
   Ironwail doesn't. Whether to ignore it or show a scoreboard is undecided.
 - In VR, the cost of uploading the HUD is unmeasured, and the gun hasn't been
   looked at without a tracked controller. (unchecked)
-- Playing a demo recorded in a browser hasn't been tried. (unchecked)
 - Drawing entities:
   - During an intermission on a remote server, with the chase camera on and a
     mod that leaves the player's modelindex set, the camera uses the frozen
@@ -90,7 +97,8 @@ own a `PlayerMove` and a `Movevars` (the speeds and frictions) and pass them in.
 - The quad, suit and ring tints stay on the screen at the end of a level, as id's
   did; QuakeSpasm and Ironwail drop them.
 - A connection lost while you type a chat line leaves the keys going to it until
-  Escape. (unchecked)
+  Escape, or until a reconnect gives up and opens the menu (headless, 21 December
+  2026).
 - Most of the comparison with the C was read side by side, not run.
 
 ## Decisions

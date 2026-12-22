@@ -9,6 +9,7 @@
  */
 
 import {
+  checkPackDirectory,
   comErrorMessage,
   type ComProgress,
   isPack,
@@ -33,6 +34,12 @@ export type PakFetchFn = (
  * read whole into memory (e.g. 2021 rerelease `pak0.pak` archives).
  */
 export const COM_LAZY_PAK_SIZE = 64 * 1024 * 1024;
+
+/**
+ * A pak `.bsp` bigger than this is a map; one of this size or less is an item
+ * model (QuakeSpasm/Ironwail host_cmd.c ExtraMaps_Init).
+ */
+export const MIN_MAP_SIZE = 32 * 1024;
 
 // Coalesce eager entries closer together than this into one Range request.
 const RANGE_GAP = 256 * 1024;
@@ -83,7 +90,7 @@ export function isPakEntryDeferred(name: string, filelen: number): boolean {
     ) {
       return false;
     }
-    return filelen > 32 * 1024 && name.startsWith("maps/b_") === false;
+    return filelen > MIN_MAP_SIZE && name.startsWith("maps/b_") === false;
   }
   if (name.startsWith("gfx/") && name.endsWith(".wad")) {
     return true;
@@ -243,7 +250,7 @@ interface OpenLazyPackOptions extends LoadPackOptions {
 
 /** Whether a host that plays no sounds or demos can leave `name` unfetched. */
 function isSoundOrDemo(name: string): boolean {
-  return /\.(wav|ogg|mp3|flac|dem)$/.test(name);
+  return /\.(wav|ogg|opus|mp3|flac|dem)$/.test(name);
 }
 
 /**
@@ -308,6 +315,14 @@ export async function openLazyPack(
   const view = new DataView(header.buffer, header.byteOffset, 12);
   const dirofs = view.getInt32(4, true);
   const dirlen = view.getInt32(8, true);
+  // as COM_LoadPackFile: check the header before reading what it points at
+  checkPackDirectory(
+    filename,
+    dirofs,
+    dirlen,
+    options !== undefined ? options.paksize : undefined,
+    options,
+  );
 
   const pack = loadPackDirectory(
     filename,
@@ -319,7 +334,7 @@ export async function openLazyPack(
 
   const onProgress = options !== undefined ? options.onProgress : undefined;
 
-  if (reader.readSync !== null && reader.readSync !== undefined) {
+  if (reader.readSync !== null) {
     if (onProgress !== undefined) onProgress(1);
     return pack;
   }

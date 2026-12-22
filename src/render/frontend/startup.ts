@@ -6,6 +6,7 @@ import { conPrintf } from "../../console/print.ts";
 import { cvarRegisterVariable } from "../../console/cvar.ts";
 import { r_decal_noperpendicular } from "../../fx/decal.ts";
 import { partCapInit } from "../../fx/particle_cap.ts";
+import { portalViewsInit } from "./portal_views.ts";
 import {
   r_part_beams,
   r_part_contentswitch,
@@ -35,6 +36,7 @@ import { dLightStyleValue } from "../shared/tables.ts";
 import { gl_dlightcap } from "./coronas.ts";
 import { r_showbboxes, r_showtris } from "./debug_view.ts";
 import {
+  r_dlightpixel,
   r_dlightpvs,
   r_flatlightstyles,
   r_lerplightstyles,
@@ -52,12 +54,20 @@ import {
   r_drawviewmodel,
   r_drawworld,
   r_dynamic,
+  r_fastsky,
+  r_lavaalpha,
   r_litwater,
   r_nolerp_list,
   r_norefresh,
   r_noshadow_list,
   r_novis,
+  r_oldskyleaf,
+  r_oldwater,
   r_shadows,
+  r_skyalpha,
+  r_skywind,
+  r_slimealpha,
+  r_telealpha,
   r_wateralpha,
   r_waterstyle,
   rRefdef,
@@ -141,13 +151,22 @@ export function frontInit(): void {
   cvarRegisterVariable(r_shadows);
   cvarRegisterVariable(r_mirroralpha);
   cvarRegisterVariable(r_wateralpha);
+  cvarRegisterVariable(r_lavaalpha);
+  cvarRegisterVariable(r_slimealpha);
+  cvarRegisterVariable(r_telealpha);
   cvarRegisterVariable(r_waterstyle); // FTEQW renderer.c
   cvarRegisterVariable(r_litwater); // QuakeSpasm/Ironwail gl_rmisc.c
   cvarRegisterVariable(r_dynamic);
   cvarRegisterVariable(r_flatlightstyles); // Ironwail gl_rmisc.c R_Init
   cvarRegisterVariable(r_lerplightstyles);
   cvarRegisterVariable(r_dlightpvs); // Icaro: DarkPlaces-style dlight PVS
+  cvarRegisterVariable(r_dlightpixel); // Icaro: Ironwail-style clustered dlights
   cvarRegisterVariable(r_novis);
+  cvarRegisterVariable(r_oldskyleaf);
+  cvarRegisterVariable(r_oldwater);
+  cvarRegisterVariable(r_fastsky);
+  cvarRegisterVariable(r_skyalpha);
+  cvarRegisterVariable(r_skywind);
   cvarRegisterVariable(r_pos);
   cvarRegisterVariable(gl_texsort);
   cvarRegisterVariable(gl_flashblend);
@@ -175,6 +194,7 @@ export function frontInit(): void {
   cvarRegisterVariable(r_part_rain);
   cvarRegisterVariable(r_part_rain_quantity);
   partCapInit(); // web-only: r_part_adaptive
+  portalViewsInit(); // FTEQW renderer.c r_portalrecursion, r_portaladaptive
 
   // Fog_Init (Ironwail gl_rmisc.c R_Init) moved to the client (wire/client_setup.ts
   // initClient): fog is client state the frame carries, and the headless

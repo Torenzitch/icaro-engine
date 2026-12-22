@@ -14,6 +14,7 @@ import {
   msgReadAngle,
   msgReadAngle16,
   msgReadByte,
+  msgState,
 } from "../../src/net/msg_read.ts";
 import { msgWriteAngle, msgWriteAngle16 } from "../../src/net/msg_write.ts";
 import { szClear } from "../../src/net/sizebuf.ts";
@@ -22,9 +23,8 @@ import { clQuantizeAngle } from "../../src/client/predict/prediction.ts";
 import { cl, cls } from "../../src/client/session.ts";
 import { MAX_NET_DRIVERS, netDrivers } from "../../src/net/socket.ts";
 import { clc_move } from "../../src/games/shared/protocol.ts";
-import { svReadClientMove } from "../../src/server/player.ts";
+import { svReadClientMove } from "../../src/server/client_move.ts";
 import { SV_TestState } from "../support/sv_test_state.ts";
-import { msgState } from "../../src/net/msg_state.ts";
 
 // Difference between two angles, wrapped into [-180, 180)
 function angleDiff(a, b) {
@@ -117,10 +117,10 @@ Deno.test("SV_ReadClientMove reads the angles CL_SendMove predicts with", () => 
     pingTimes: new Float32Array(16),
     numPings: 0,
     edict: edict,
-    lastcmd: null,
+    move: { last: null, sequence: -1 },
+    teleport: {},
     cmd: move,
     spawned: false,
-    moveSequence: -1,
   };
   const restoreServer = SV_TestState({ sv: { time: 0 }, client });
 

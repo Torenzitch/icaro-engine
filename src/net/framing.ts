@@ -1,11 +1,9 @@
 // Origin: Icaro; WinQuake/net_main.c
 // Wire framing constants/helpers and target-neutral network driver port.
 // Shared by Deno server drivers (apps/room-server/*_server.ts), browser client
-// drivers (src/platform/browser/net_web*.ts, rtc_lobby.ts), and core
-// networking (src/net/socket.ts).
+// drivers (src/platform/browser/net/), and core networking (src/net/socket.ts).
 
 import { sysPrintf } from "../platform/sys.ts";
-import type { Server, ServerStatic } from "../server/state.ts";
 
 /** Structural shape of a Quake `sizebuf_t` buffer shared across platform and core. */
 export interface SizeBufLike {
@@ -70,6 +68,66 @@ export type NetReceived = -1 | 0 | 1 | 2;
  */
 export type NetSent = -1 | 0 | 1;
 
+/**
+ * net.h net_driver_t: a transport's functions, one entry of netDrivers
+ * @see WinQuake/net.h net_driver_t
+ */
+export interface NetDriver {
+  name: string;
+  /** Init succeeded; the driver loops skip the others */
+  initialized: boolean;
+  /**
+   * level is the driver's index in netDrivers, for the sockets it makes: C's
+   * net_driverlevel, which a connect that awaits can't read when it finishes.
+   * Returns whether the driver can run here (C: its control socket, or -1).
+   * @see WinQuake/net.h net_driver_t.Init
+   */
+  init: (level: number) => boolean;
+  /**
+   * a server driver's listen resolves to whether it could listen
+   * @see WinQuake/net.h net_driver_t.Listen
+   */
+  listen: (state: boolean) => void | Promise<boolean>;
+  /** @see WinQuake/net.h net_driver_t.SearchForHosts */
+  searchForHosts: (xmit: boolean) => void;
+  /**
+   * remote drivers connect asynchronously
+   * @see WinQuake/net.h net_driver_t.Connect
+   */
+  connect: (
+    host: string | null,
+  ) => QSocket | null | Promise<QSocket | null>;
+  /** @see WinQuake/net.h net_driver_t.CheckNewConnections */
+  checkNewConnections: () => QSocket | null;
+  /** @see WinQuake/net.h net_driver_t.QGetMessage */
+  qGetMessage: (sock: QSocket) => NetReceived;
+  /** @see WinQuake/net.h net_driver_t.QSendMessage */
+  qSendMessage: (sock: QSocket, data: SizeBufLike) => NetSent;
+  /** @see WinQuake/net.h net_driver_t.SendUnreliableMessage */
+  sendUnreliableMessage: (sock: QSocket, data: SizeBufLike) => NetSent;
+  /** @see WinQuake/net.h net_driver_t.CanSendMessage */
+  canSendMessage: (sock: QSocket) => boolean;
+  /** @see WinQuake/net.h net_driver_t.CanSendUnreliableMessage */
+  canSendUnreliableMessage: (sock: QSocket) => boolean;
+  /** @see WinQuake/net.h net_driver_t.Close */
+  close: (sock: QSocket) => void;
+  /**
+   * Web addition: whether this driver has given up on sock's connection. A send
+   * that returns -1 flags the socket lost only if this says so (a message too
+   * large fails without it). A driver without it is dead once its driverdata
+   * is null (netConnectionDead).
+   */
+  isDead?: (sock: QSocket) => boolean;
+  /**
+   * Web addition: keeps this peer's browser out until forgetRefused, where the
+   * driver can know it again
+   */
+  refuse?: (sock: QSocket) => void;
+  forgetRefused?: () => void;
+  /** @see WinQuake/net.h net_driver_t.Shutdown */
+  shutdown: () => void;
+}
+
 interface HandshakeReply {
   /** the sender's ICARO_REVISION */
   version: number;
@@ -112,14 +170,13 @@ export interface JoinFailure {
   step?: JoinStep;
 }
 
+/**
+ * What the platform's network drivers call up into the engine. Core reads the
+ * local server from netState (globals.ts), not from here.
+ */
 export interface NetPort {
-  /** the local server (server/state.ts), or null without one */
-  sv: Server | null;
-  svs: ServerStatic | null;
   conPrintf: (fmt: string, ...args: unknown[]) => void;
   conDPrintf: (fmt: string, ...args: unknown[]) => void;
-  szClear: (buf: SizeBufLike) => void;
-  szWrite: (buf: SizeBufLike, data: ArrayLike<number>, length: number) => void;
   /** driver: the caller's index in netDrivers, which its init was given */
   newQSocket: (
     driver: number,
@@ -130,7 +187,6 @@ export interface NetPort {
   secretRefused: (secret: Uint8Array | null) => boolean;
   freeQSocket: (sock: QSocket) => void;
   quietConnect: () => boolean;
-  clcDisconnect: number;
   cvarSet: (name: string, val: string) => void;
   /** The tab's local server, or null before the engine registers it */
   getServer: () => NetServerLike | null;
@@ -161,6 +217,25 @@ export const netMessage: SizeBufLike = {
   cursize: 0,
 };
 
+/**
+ * Replaces netMessage with the first `length` bytes of `bytes`: how a driver
+ * hands up what it received. netMessage doesn't allow overflow, so a message
+ * that doesn't fit, or a bad length, returns false and leaves netMessage as it
+ * was: never a truncated message, and never an error, since the bytes come from
+ * a peer. The caller ends that connection.
+ * @see WinQuake/common.c SZ_Clear, SZ_Write
+ */
+export function netMessageSet(bytes: Uint8Array, length: number): boolean {
+  const data = netMessage.data;
+  const limit = netMessage.maxsize < data.byteLength ?
+    netMessage.maxsize :
+    data.byteLength;
+  if (length < 0 || length > bytes.length || length > limit) return false;
+  data.set(length === bytes.length ? bytes : bytes.subarray(0, length));
+  netMessage.cursize = length;
+  return true;
+}
+
 // Wire protocol of the WebSocket and WebRTC transports
 //
 // Game packets: [magic:u8][sequence:u32le][ack:u32le][quake payload]
@@ -169,7 +244,7 @@ export const netMessage: SizeBufLike = {
 //   client -> server: "ICARO" [revision:u8] [secret:16 bytes], 22 bytes in all
 //   server -> client: "ICARO" [revision:u8] [status:u8] [reason: utf-8]
 //
-// The revision byte is ICARO_REVISION (protocol_defs.ts), the same number
+// The revision byte is ICARO_REVISION (below), the same number
 // svc_serverinfo carries, so a build of another revision is refused here,
 // before any game data. The field is a byte, as it was when it was a separate
 // version: a build from before revision 16 reads the byte at the same place and
@@ -184,12 +259,12 @@ export const NET_PACKET_HEADER_BYTES = 9; // [magic:u8][sequence:u32][acknowledg
 export const NET_MAX_PACKET_BYTES = NET_MAXMESSAGE + NET_PACKET_HEADER_BYTES;
 
 /**
- * Icaro's wire revision (docs/design/protocol-design.md, "Versioning rules"):
+ * Icaro's wire revision (docs/wiki/net.md, "Versioning rules"):
  * the one number a client and a server compare, in this handshake and in
  * svc_serverinfo. It is declared here, in the platform layer, because the
  * handshake is; protocol_defs.ts re-exports it with the history of each bump.
  */
-export const ICARO_REVISION = 18;
+export const ICARO_REVISION = 21;
 
 export const HANDSHAKE_ACCEPT = 0;
 export const HANDSHAKE_REJECT = 1;
@@ -219,6 +294,27 @@ export const NET_LOST_TIMEOUT =
 
 /** Bytes of the secret a hello carries, right after the revision. */
 export const HELLO_SECRET_BYTES = 16;
+
+/**
+ * The refusal a joiner gets when `kick` removed it (netRefuseSecret on a
+ * WebSocket room server, the host's refused peers on WebRTC): the client
+ * stops retrying on it.
+ */
+export const NET_REMOVED_REASON = "The host removed you";
+
+/**
+ * True if a and b are the same bytes, in time that doesn't depend on where
+ * they differ. Hello secrets are compared only with this.
+ */
+export function netSecretsEqual(
+  a: Uint8Array | null,
+  b: Uint8Array | null,
+): boolean {
+  if (a === null || b === null || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
 
 /** A revision-18 hello is always this long: magic, revision, the secret. */
 export const HELLO_BYTES = HANDSHAKE_MAGIC_BYTES + 1 + HELLO_SECRET_BYTES;
@@ -326,33 +422,12 @@ export const WS_MAX_MESSAGE_BYTES = WS_CHANNEL_BYTES + NET_MAX_PACKET_BYTES;
  * realm with no provider for a member passes the one here.
  */
 export const netDefaults: Readonly<NetPort> = Object.freeze({
-  sv: null,
-  svs: null,
   conPrintf: (fmt: string, ...args: unknown[]) => sysPrintf(fmt, ...args),
   conDPrintf: (_fmt: string, ..._args: unknown[]) => {},
-  szClear: (buf: SizeBufLike | null | undefined) => {
-    if (buf !== null && buf !== undefined) buf.cursize = 0;
-  },
-  szWrite: (
-    buf: SizeBufLike | null | undefined,
-    data: ArrayLike<number>,
-    length: number,
-  ) => {
-    if (buf === null || buf === undefined || buf.data === null) return;
-    const n = Math.min(length, buf.maxsize - buf.cursize);
-    if (n <= 0) return;
-    if (data instanceof Uint8Array) {
-      buf.data.set(data.subarray(0, n), buf.cursize);
-    } else {
-      for (let i = 0; i < n; i++) buf.data[buf.cursize + i] = data[i];
-    }
-    buf.cursize += n;
-  },
   newQSocket: () => null,
   secretRefused: () => false,
   freeQSocket: (_sock: QSocket) => {},
   quietConnect: () => false,
-  clcDisconnect: 2,
   cvarSet: (_name: string, _val: string) => {},
   getServer: () => null,
   setKeyDestMenu: () => {},
@@ -363,9 +438,10 @@ export const netDefaults: Readonly<NetPort> = Object.freeze({
 });
 
 /**
- * Target-neutral runtime bridge for network drivers (P1). src/wire/server.ts
- * fills it (netInstall), so browser and Deno drivers never import core or
- * game modules directly.
+ * Target-neutral runtime bridge for network drivers (P1). src/wire/host.ts
+ * fills it (netInstall; wire/server.ts and wire/page.ts call it through
+ * wireHostPorts), so browser and Deno drivers never import core or game
+ * modules directly.
  */
 export const netPort: NetPort = { ...netDefaults };
 

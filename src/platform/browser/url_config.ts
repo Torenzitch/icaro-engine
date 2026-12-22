@@ -15,7 +15,7 @@
 //   ?base=<name>         data layout (static/, rerelease, librequake, icaro)
 //   ?particles=<n>       -particles <n>
 //   ?listen[=<n>]        -listen [n]
-//   ?agent=<mode>        attach the agent API (docs/design/agent-interface.md)
+//   ?agent=<mode>        attach the agent API (docs/wiki/agent.md)
 //   ?map=<name>          start this map, with ?skill=<0-3>: single player,
 //                        or with ?listen a server for that many players
 //   ?launcher=1          show the launcher (intro.ts) where it would be
@@ -38,9 +38,9 @@
 // on the map a server names before fetching it, and urlCfgAssetPathIsSafe
 // (sys.ts) the one on skybox and model names that are fetched.
 //
-// The design is docs/audit/multiplayer-security.md, "URL-param config
-// design". Deliberate departures from it: no ?bind.<key>= (AGENTS.md: URL
-// parameters never bind keys) and no ?cfg= shorthand (one form to check).
+// No ?bind.<key>= (AGENTS.md: URL parameters never bind keys), no ?cfg=
+// shorthand (one form to check) and no raw command text: a URL is untrusted
+// input.
 //
 // Pure: no cvar, DOM or engine state, so it can be tested on its own. Its
 // imports are pure tables and functions used only after import, so video.ts can
@@ -98,7 +98,7 @@ interface URLCfgDirs {
 
 /**
  * Engine-owned ?base= names and their directories. ?base=icaro is Icaro's own
- * base (docs/base-content.md), a game directory of its own and no id1:
+ * base (docs/wiki/base-content.md), a game directory of its own and no id1:
  * static/icaro/icaro/pak0.pak, with its mods beside it. Game-specific bases
  * (rerelease, librequake) come from productsGet().baseDirs. Without any of
  * them (?base=id1), id1's paks are static/pak*.pak and game directories are
@@ -125,7 +125,7 @@ export const URLCFG_PARTICLES_MAX = 262144;
 // with no value is -listen alone, 8 players.
 const LISTEN_ARG = /^[0-9]{1,3}$/;
 
-// ?agent=, ?map= and ?skill= (docs/design/agent-interface.md). The map name is
+// ?agent=, ?map= and ?skill= (docs/wiki/agent.md). The map name is
 // checked, so a shared link can't run other commands.
 const AGENT_MODES = ["lockstep", "realtime"];
 const AGENT_MAP_ARG = /^[A-Za-z0-9_]{1,32}$/;
@@ -154,8 +154,7 @@ const URLCFG_MAX_GAMES = 8;
  * menu's Advanced pages (cvars.ts), so the two stay in step. A slider row
  * gives its min and max; a choice row the lowest and highest of its values
  * (whole numbers if every value is one); a toggle row 0 or 1. Each is
- * client-local, can't affect other players and is safe to set from a link
- * (multiplayer-security.md, "Classification", "Safe").
+ * client-local, can't affect other players and is safe to set from a link.
  */
 const MENU_CVARS = [
   // Display & HUD
@@ -746,7 +745,7 @@ export function urlCfgGameSwitchSearch(
 
 // ?server= and the map a server names: addresses and paths that come from
 // someone else (a crafted link, a remote host), checked before the engine
-// connects to them or fetches them (multiplayer-security.md, S7).
+// connects to them or fetches them.
 
 // A DNS label: letters, digits and hyphens, not at either end (RFC 1123)
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;

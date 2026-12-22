@@ -1,6 +1,6 @@
 /**
  * The map tour: `deno task dev-tour [flags] [maps]` loads each map of any base
- * or game in a developer-tool session (session.ts), runs it for a moment and
+ * or game in a developer-tool session (apps/headless/mcp/sessions.ts), runs it for a moment and
  * reports its errors, warnings and load time, then changes level from the first
  * map to the second. It exits with 1 if any had an error. Web-only: no C
  * counterpart.
@@ -18,7 +18,7 @@ import {
   type DevLogEntry,
   type DevOpenOptions,
   type DevSession,
-} from "./session.ts";
+} from "../../apps/headless/mcp/sessions.ts";
 
 export type DevTourOptions = {
   base?: string; // as open's; default "librequake"
@@ -170,7 +170,7 @@ export async function dev_tour(
     // a full turn in four steps, so more than the spawn's view is drawn
     for (let i = 0; i < 4; i++) {
       const n = Math.floor(tics * (i + 1) / 4) - Math.floor(tics * i / 4);
-      await s.step(n, { yaw: 90 });
+      await s.step({ tics: n, yaw: 90 });
       if (backend === "browser") await s.shot(shot);
     }
   };
@@ -184,7 +184,7 @@ export async function dev_tour(
   ) => {
     await s.map(from);
     await s.cmd("changelevel " + to);
-    await s.step(tics);
+    await s.step({ tics });
     const on = await s.serverEval(async (load) =>
       (await load("src/server/state.ts")).sv.name
     );

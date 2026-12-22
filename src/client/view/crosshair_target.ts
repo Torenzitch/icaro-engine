@@ -22,13 +22,11 @@ import {
   type Vec3Read,
   vectorCopy,
 } from "../../sim/mathlib.ts";
-import { type AliasHdr, mod_alias, type Model } from "../../sim/model/types.ts";
-import {
-  playerMaxs,
-  playerMins,
-  pmRecursiveHullCheck,
-  PmTrace,
-} from "../../sim/pmove/pmove.ts";
+import { type AliasHdr } from "../../sim/model/types_alias.ts";
+import { mod_alias, type Model } from "../../sim/model/types.ts";
+import { playerMaxs, playerMins } from "../../sim/pmove/pmove_state.ts";
+import { hullLogHooks, hullRecursiveCheck } from "../../sim/hull.ts";
+import { Trace } from "../../sim/trace.ts";
 import {
   clGetEntityFrame,
   clGetPredictedPlayer,
@@ -76,7 +74,7 @@ const _point = new Float32Array(3);
 const _edge = new Float32Array(3);
 const _from = new Float32Array(3);
 const _to = new Float32Array(3);
-const _trace = new PmTrace();
+const _trace = new Trace();
 
 // The nearest enemy under the ray, the nearest thing in its way, and the
 // enemy nearest to it in angle, during one clCrosshairTarget
@@ -143,7 +141,16 @@ function hullClear(model: Model, start: Vec3Read, end: Vec3Read): boolean {
   _trace.startsolid = false;
   _trace.fraction = 1;
   vectorCopy(end, _trace.endpos);
-  pmRecursiveHullCheck(hull, hull.firstclipnode, 0, 1, start, end, _trace);
+  hullRecursiveCheck(
+    hull,
+    hull.firstclipnode,
+    0,
+    1,
+    start,
+    end,
+    _trace,
+    hullLogHooks,
+  );
   return _trace.fraction === 1 && !_trace.startsolid;
 }
 

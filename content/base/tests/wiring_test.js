@@ -1,4 +1,4 @@
-// How the engine finds Icaro's own base (docs/base-content.md, step 7): the
+// How the engine finds Icaro's own base (docs/wiki/base-content.md): the
 // names src/platform/deno/game_data.ts, url_config.ts and the Vite dev server give it,
 // TD_MountBase, headless_init's opts.base, and the dev server's in-memory pak.
 
@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   agent_mcp_headless_options,
   agent_mcp_parse_args,
-} from "../../../apps/headless/agent_mcp.ts";
+} from "../../../apps/headless/mcp/content.ts";
 import { DataDir_Candidates } from "../../../src/platform/deno/data_files.ts";
 import {
   GD_BASE_MAPS,

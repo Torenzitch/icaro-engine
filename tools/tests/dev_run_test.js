@@ -10,7 +10,7 @@ import {
 } from "../../tests/support/assert.ts";
 import { fileURLToPath } from "node:url";
 import { dev_run, dev_script_path } from "../dev/run.ts";
-import { dev_open } from "../dev/session.ts";
+import { dev_open } from "../../apps/headless/mcp/sessions.ts";
 import { analyse } from "../layer_graph.js";
 import { Pak_Write } from "../formats/pak.js";
 import { GD_BASE_MAPS, GD_MAPS } from "../../src/platform/deno/game_data.ts";
@@ -47,7 +47,7 @@ Deno.test("dev-run: a script loads a map and reads state", async () => {
     const state = await s.eval(${READ_STATE});
     const mark = await s.mark();
     const echoed = await s.cmd("echo from the script");
-    const observation = await s.step(36, { buttons: "forward" });
+    const observation = await s.step({ tics: 36, buttons: "forward" });
     const since = await s.log(mark);
     const refusal = await s.dev("guard", "devWriteRefusal");
     return { state, echoed, observation, since, refusal, mark };
@@ -218,7 +218,11 @@ Deno.test("dev session: what open, load, dev and eval refuse", async () => {
       /local is not defined/,
       "a closure",
     );
-    await assertRejects(() => s.step(1.5), /whole number/, "half a tic");
+    await assertRejects(
+      () => s.step({ tics: 1.5 }),
+      /whole number/,
+      "half a tic",
+    );
     assertJson(await s.eval((_load, n) => n * 2, 21), 42, "arg and result");
     assertJson(
       await s.eval((_load, o = {}) => o.x ?? "default"),
@@ -312,6 +316,46 @@ Deno.test("dev guard: a write needs a local game with no guest", async () => {
       "client 1 is not the loopback one",
       "the reason",
     );
+  } finally {
+    await s.close();
+  }
+});
+
+Deno.test("dev session: the play child's ops, with the tic count and hash, marked after a write", async () => {
+  const s = await dev_open({ base: "icaro" });
+  try {
+    const start = { map: GD_BASE_MAPS.hub, skill: 1, seed: 7 };
+    const first = await s.request("start", start);
+    assert(/^start /.test(first.text), "start's observation: " + first.text);
+    assert(first.hash !== "", "a hash, from the server Worker");
+    const walked = await s.request("step", { tics: 36, buttons: "forward" });
+    assertJson(walked.tic, first.tic + 36, "the tics since start");
+    const seen = await s.request("observe", {});
+    assertJson(seen.written, undefined, "not written");
+    assertJson(seen.hash, walked.hash, "observe doesn't advance");
+    await assertRejects(
+      () => s.request("nosuch", {}),
+      /unknown op "nosuch"/,
+      "an op of neither table",
+    );
+    await assertRejects(
+      () => s.request("step", 1),
+      /the arguments are one object/,
+      "the positional form",
+    );
+
+    await s.eval(() => 1);
+    assertJson((await s.request("observe", {})).written, true, "after eval");
+
+    // a seeded start again: the same game, no longer written
+    const again = await s.request("start", start);
+    assertJson(again.written, undefined, "start begins a game unwritten");
+    assertJson(again.hash, first.hash, "the same seed's hash");
+    const walked_again = await s.request("step", {
+      tics: 36,
+      buttons: "forward",
+    });
+    assertJson(walked_again.hash, walked.hash, "and after the same step");
   } finally {
     await s.close();
   }
@@ -417,12 +461,14 @@ Deno.test("dev-run: a game directory beside Icaro's base", async () => {
 
 // THE IMPORT GRAPH
 
-// What may never reach a dev tool: the page, the room server, and the MCP
-// server a playing agent talks to
+// What may never reach a dev tool: the page, the room server, the MCP
+// server agents talk to (with its dev profile's tool module, which names the
+// dev functions but runs them only in a dev child), and its play session child
 const ROOTS = [
   "apps/web/src/main.ts",
   "apps/room-server/game_server.ts",
   "apps/headless/agent_mcp.ts",
+  "apps/headless/mcp/session_child.ts",
 ];
 
 // Dev files the roots reach, and files outside apps/headless/dev/ that name it in a
@@ -457,6 +503,8 @@ Deno.test("dev tools: the game and the servers don't import apps/headless/dev/",
       "apps/web/src/engine_start.ts",
       "src/host/startup.ts",
       "src/server/spawn.ts",
+      "apps/headless/mcp/dev_tools.ts",
+      "apps/headless/mcp/dev_calls.ts",
     ]
   ) {
     assert(reached.has(file), "the walk misses " + file);

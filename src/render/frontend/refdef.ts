@@ -2,7 +2,8 @@
 // public interface to refresh functions
 
 import { URL_SAFE } from "../../platform/trust.ts";
-import { type CvarDesc, VRect } from "../../platform/vid_state.ts";
+import { VRect } from "../../platform/vid_state.ts";
+import type { CvarDesc } from "../../platform/cvar_desc.ts";
 
 // Constants
 
@@ -217,11 +218,63 @@ export const gl_subdivide_size: CvarDesc = {
   archive: true,
 };
 
+/**
+ * How liquids warp. 0 draws the wave of QuakeSpasm Quake/gl_warp.c
+ * R_UpdateWarpTextures for each pixel, as Ironwail's gl_shaders.h does; 1
+ * warps at the corners of gl_subdivide_size's polygons (DrawWaterPoly).
+ */
+export const r_oldwater: CvarDesc = {
+  name: "r_oldwater",
+  string: "0",
+  value: 0,
+  archive: true,
+};
+
 export const r_novis: CvarDesc = {
   name: "r_novis",
   string: "0",
   value: 0,
   archive: true,
+};
+
+/**
+ * Sky in one flat colour, the average of the cloud layer's opaque pixels, or
+ * the fog colour in fog; no skybox or skyroom either.
+ * @see QuakeSpasm Quake/gl_sky.c Sky_DrawSky (Ironwail registers it but never
+ * reads it)
+ */
+export const r_fastsky: CvarDesc = { name: "r_fastsky", string: "0", value: 0 };
+
+/**
+ * Scales the speed of a skybox's wind (the skywind commands, sky.ts); 0 stops
+ * it.
+ * @see Ironwail Quake/gl_sky.c r_skywind
+ */
+export const r_skywind: CvarDesc = {
+  name: "r_skywind",
+  string: "1",
+  value: 1,
+  archive: true,
+};
+
+/**
+ * The cloud layer's opacity over the scrolling sky (not a skybox).
+ * @see QuakeSpasm Quake/gl_sky.c Sky_DrawFaceQuad
+ */
+export const r_skyalpha: CvarDesc = {
+  name: "r_skyalpha",
+  string: "1",
+  value: 1,
+};
+
+/**
+ * 0 doesn't draw the surfaces a sky leaf holds; 1 draws them, as GLQuake did.
+ * @see QuakeSpasm Quake/r_world.c R_MarkSurfaces
+ */
+export const r_oldskyleaf: CvarDesc = {
+  name: "r_oldskyleaf",
+  string: "0",
+  value: 0,
 };
 
 /** The liquids' opacity (liquid_alpha.ts). */
@@ -230,6 +283,34 @@ export const r_wateralpha: CvarDesc = {
   string: "1",
   value: 1,
   archive: true,
+  flags: URL_SAFE,
+};
+
+// Deliberate deviation, from QuakeSpasm (gl_rmain.c): per-liquid alpha.
+// 0 means "use r_wateralpha", so the defaults keep GLQuake's look. QS
+// registers them in R_Init (gl_rmisc.c); here frontInit (startup.ts) does.
+
+/** Per-liquid lava alpha override cvar (`0` falls back to `r_wateralpha`). */
+export const r_lavaalpha: CvarDesc = {
+  name: "r_lavaalpha",
+  string: "0",
+  value: 0,
+  flags: URL_SAFE,
+};
+
+/** Per-liquid slime alpha override cvar (`0` falls back to `r_wateralpha`). */
+export const r_slimealpha: CvarDesc = {
+  name: "r_slimealpha",
+  string: "0",
+  value: 0,
+  flags: URL_SAFE,
+};
+
+/** Per-liquid teleporter alpha override cvar (`0` falls back to `r_wateralpha`). */
+export const r_telealpha: CvarDesc = {
+  name: "r_telealpha",
+  string: "0",
+  value: 0,
   flags: URL_SAFE,
 };
 

@@ -7,7 +7,7 @@
 // fetched until a person presses a button here, so crawlers, link previews
 // and other bots that load the page don't download them (and sw.js fetches no
 // pak on install). Play starts
-// Icaro's own base (docs/base-content.md); beside it are LibreQuake,
+// Icaro's own base (docs/wiki/base-content.md); beside it are LibreQuake,
 // downloaded on first use (librequake.ts), and "Your Quake data": the player's
 // own paks and mods, added with a file picker or dropped on the page, and a
 // list of the games what is stored can start (userdata.ts). The Multiplayer
@@ -26,9 +26,10 @@
 // by a click here or in the Game data panel, so a bot loading the page fresh
 // still stops here. ?launcher=1 shows it anyway. Every control is reached by
 // Tab, the arrow keys, or a gamepad's D-pad and left stick; A or Start presses
-// it and B pauses a download. The pad is polled only here, and the game's own
-// input (web_input.ts) takes it over once the page is gone.
-// docs/librequake-content.md has the rules.
+// it and B pauses a download (pad_nav.ts, which the Game data panel shares). The
+// pad is polled only here, and the game's own input (web_input.ts) takes it over
+// once the page is gone.
+// docs/wiki/web.md and docs/wiki/games.md#librequake have the rules.
 
 /// <reference lib="dom" />
 
@@ -57,9 +58,25 @@ import {
 } from "../../../src/platform/browser/librequake.ts";
 import { modStoredItems } from "../../../src/platform/browser/mod_install.ts";
 import {
+  padAct,
+  padFirst,
+  type PadLike,
+  padNeedsPress,
+  padNextFocus,
+  type PadPage,
+  type PadState,
+  padStep,
+  padUserActive,
+} from "../../../src/platform/browser/pad_nav.ts";
+import {
   urlCfgGames,
   urlCfgLauncher,
 } from "../../../src/platform/browser/url_config.ts";
+import {
+  PAGE_GAME_META,
+  PAGE_NAME_META,
+  pageSetting,
+} from "../../../src/platform/page_settings.ts";
 import {
   UD_CHOICE_KEY,
   UD_MOD_NAME_RULE,
@@ -137,7 +154,7 @@ interface IntroEnv {
   /** Fetches one of Icaro's own paks ahead of Play */
   prefetch(url: string): void;
   /** The gamepads, as navigator.getGamepads() lists them */
-  gamepads(): ArrayLike<IntroPad | null>;
+  gamepads(): ArrayLike<PadLike | null>;
   /** Calls fn on the next animation frame */
   frame(fn: () => void): void;
   /**
@@ -147,122 +164,11 @@ interface IntroEnv {
   userActive(): boolean;
 }
 
-/** What the launcher reads of a Gamepad */
-interface IntroPad {
-  readonly connected: boolean;
-  readonly buttons: ArrayLike<{ readonly pressed: boolean } | undefined>;
-  readonly axes: ArrayLike<number | undefined>;
-}
-
 // A button, link or field of the launcher
 type IntroControl = HTMLElement & {
   readonly disabled?: boolean;
   readonly type?: string;
 };
-
-/** introPadStep's actions, as bits */
-export const INTRO_PAD_PREV = 1;
-export const INTRO_PAD_NEXT = 2;
-export const INTRO_PAD_PRESS = 4;
-export const INTRO_PAD_BACK = 8;
-
-/** introPadStep's memory, { down: null, armed: 0, polls: 0 } to begin */
-interface IntroPadState {
-  /** What was down at the last poll, null when no pad was listed */
-  down: number | null;
-  /** PRESS and BACK seen going down, which act when let go */
-  armed: number;
-  /** Polls so far */
-  polls: number;
-}
-
-// A browser may list a pad only some polls after the page opens. One that
-// turns up this soon (a second of frames at 60 Hz) may be held from before the
-// launcher.
-export const INTRO_PAD_SETTLE = 60;
-
-// Standard mapping, as web_input.ts reads it (the entry chunk carries no engine
-// code): 0 A, 1 B, 9 Start, 12-15 D-pad up, down, left, right; axes 0 and 1
-// the left stick. A stick counts past 0.6 and until it is back under 0.3.
-function introPadDown(pad: IntroPad, was: number): number {
-  const down = (i: number) => pad.buttons[i]?.pressed === true;
-  const x = pad.axes[0] ?? 0;
-  const y = pad.axes[1] ?? 0;
-  const next = (was & INTRO_PAD_NEXT) !== 0 ? 0.3 : 0.6;
-  const prev = (was & INTRO_PAD_PREV) !== 0 ? 0.3 : 0.6;
-  let up = x < -prev || y < -prev;
-  let on = x > next || y > next;
-  // a diagonal asks for both: a held stick keeps its way, one from rest takes
-  // its larger axis
-  if (up && on) {
-    const held = was & (INTRO_PAD_PREV | INTRO_PAD_NEXT);
-    on = held === INTRO_PAD_NEXT ||
-      (held !== INTRO_PAD_PREV && (Math.abs(x) > Math.abs(y) ? x : y) > 0);
-    up = !on;
-  }
-  let bits = 0;
-  if (down(12) || down(14) || up) bits |= INTRO_PAD_PREV;
-  if (down(13) || down(15) || on) bits |= INTRO_PAD_NEXT;
-  if (down(0) || down(9)) bits |= INTRO_PAD_PRESS;
-  if (down(1)) bits |= INTRO_PAD_BACK;
-  return bits;
-}
-
-/** The first connected pad, as the game picks it, or null. */
-export function introFirstPad(
-  pads: ArrayLike<IntroPad | null>,
-): IntroPad | null {
-  for (let i = 0; i < pads.length; i++) {
-    const pad = pads[i];
-    if (pad !== null && pad !== undefined && pad.connected) return pad;
-  }
-  return null;
-}
-
-/**
- * One poll of the launcher's pad: the INTRO_PAD_* actions it asks for. A
- * direction acts as it goes down. PRESS and BACK act as they are let go, so
- * the game, which starts with no memory of the pad, never sees the button that
- * started it still held; and only for a press seen going down here. What a
- * pad already holds when it turns up within INTRO_PAD_SETTLE polls does
- * nothing, since it may be held since before the launcher (the menu's
- * Launcher row). Later, a pad turns up because a button was pressed.
- */
-export function introPadStep(
-  state: IntroPadState,
-  pad: IntroPad | null,
-): number {
-  state.polls++;
-  const was = state.down;
-  const down = pad === null ? null : introPadDown(pad, was ?? 0);
-  state.down = down;
-  // a pad that goes away lets nothing go
-  if (down === null || (was === null && state.polls <= INTRO_PAD_SETTLE)) {
-    state.armed = 0;
-    return 0;
-  }
-  const pressed = down & ~(was ?? 0);
-  const released = (was ?? 0) & ~down & state.armed;
-  state.armed = (state.armed | pressed) & down &
-    (INTRO_PAD_PRESS | INTRO_PAD_BACK);
-  return (pressed & (INTRO_PAD_PREV | INTRO_PAD_NEXT)) | released;
-}
-
-/**
- * The control one step (1 or -1) from current in controls, or null past either
- * end. From anywhere else, the first or the last.
- */
-export function introNextFocus<T>(
-  controls: readonly T[],
-  current: T | null,
-  step: 1 | -1,
-): T | null {
-  const at = current === null ? -1 : controls.indexOf(current);
-  if (at === -1) {
-    return controls[step === 1 ? 0 : controls.length - 1] ?? null;
-  }
-  return controls[at + step] ?? null;
-}
 
 /** Calls fn after the next paint: never in a tab that isn't shown. */
 export function introAfterPaint(fn: () => void): void {
@@ -487,12 +393,37 @@ function introJoins(params: URLSearchParams): boolean {
 }
 
 /** What a URL that names its content starts, in words. */
-export function introDescribe(params: URLSearchParams): string {
-  return introJoins(params) ? "a multiplayer game" : introContent(params);
+export function introDescribe(
+  params: URLSearchParams,
+  site: IntroSite | null = null,
+): string {
+  return introJoins(params) ? "a multiplayer game" : introContent(params, site);
+}
+
+/** What a page built for a game says of itself (its icaro.json). */
+export interface IntroSite {
+  name: string;
+  description: string | null;
+  /** the page's game directory, which goes by name */
+  game: string | null;
+}
+
+/** The page's own game, or null on a page built without icaro.json. */
+export function introSite(doc: Document): IntroSite | null {
+  const name = pageSetting(PAGE_NAME_META, doc);
+  if (name === null) return null;
+  return {
+    name,
+    description: pageSetting("description", doc),
+    game: pageSetting(PAGE_GAME_META, doc),
+  };
 }
 
 // The content a URL names, in words: what a room's link needs, too
-function introContent(params: URLSearchParams): string {
+function introContent(
+  params: URLSearchParams,
+  site: IntroSite | null = null,
+): string {
   const { intro } = productsGet();
   // the last directory is the one on top
   const game = urlCfgGames(params).at(-1) ?? null;
@@ -505,7 +436,7 @@ function introContent(params: URLSearchParams): string {
   }
   // a game directory over Icaro's base: a fork's game
   if (base === "icaro" && game !== null && game.mission === false) {
-    return game.dir;
+    return site !== null && site.game === game.dir ? site.name : game.dir;
   }
   if (base === "icaro") return "Icaro's own base content";
   if (label !== null) return label;
@@ -628,7 +559,7 @@ function introBrowserEnv(): IntroEnv {
     frame: (fn) => {
       globalThis.requestAnimationFrame(() => fn());
     },
-    userActive: () => globalThis.navigator?.userActivation?.isActive === true,
+    userActive: padUserActive,
   };
 }
 
@@ -740,7 +671,11 @@ function introEl<K extends keyof HTMLElementTagNameMap>(
 }
 
 // What a link that names its content starts, and why, above its card
-function introWhy(params: URLSearchParams, want: IntroWanted): string {
+function introWhy(
+  params: URLSearchParams,
+  want: IntroWanted,
+  site: IntroSite | null,
+): string {
   if (want.base === "librequake") {
     if (introJoins(params)) {
       return "This link starts a multiplayer game, which runs LibreQuake.";
@@ -749,7 +684,7 @@ function introWhy(params: URLSearchParams, want: IntroWanted): string {
       return "This link starts a map by name. LibreQuake runs it.";
     }
   }
-  return "This link starts " + introDescribe(params) + ".";
+  return "This link starts " + introDescribe(params, site) + ".";
 }
 
 // The launcher itself; resolves with the base to start once a person picks.
@@ -787,12 +722,15 @@ function introShow(
     const box = introEl(doc, "main", null, page);
     box.className = "intro-box";
 
-    introEl(doc, "h1", "Icaro", box).id = "intro-title";
+    // a game's own name and words (icaro.json), set as text
+    const site = introSite(doc);
+    introEl(doc, "h1", site?.name ?? "Icaro", box).id = "intro-title";
     introEl(
       doc,
       "p",
-      "A web-native indie game engine. Play in the browser, or add your own " +
-        "pak files. A link joins a multiplayer room.",
+      site?.description ??
+        "A web-native indie game engine. Play in the browser, or add your " +
+          "own pak files. A link joins a multiplayer room.",
       box,
     ).id = "intro-about";
 
@@ -812,7 +750,7 @@ function introShow(
             "This link starts ") +
           introContent(params) + ", which needs id Software's own files. " +
           "They aren't in this browser. Add them below, or play LibreQuake." :
-          introWhy(params, want),
+          introWhy(params, want, site),
         box,
       );
       why.id = "intro-why";
@@ -857,23 +795,12 @@ function introShow(
     const padPress = new Map<Element, () => void>();
     // what its B does
     let padBack = () => {};
-    // A file picker and a new tab need the person's own press, which a
-    // gamepad button isn't: say so rather than do nothing
     const needsPress = (
       el: HTMLElement,
       say: (text: string) => void,
       what: string,
     ) => {
-      padPress.set(el, () => {
-        if (env.userActive()) {
-          el.click();
-          return;
-        }
-        say(
-          "To " + what + ", press Enter on a keyboard, click or tap: the " +
-            "browser doesn't let a gamepad do it.",
-        );
-      });
+      padPress.set(el, () => padNeedsPress(el, env.userActive(), say, what));
     };
     const finish = (base: string | null) => {
       started = true;
@@ -926,7 +853,7 @@ function introShow(
       // Icaro's base alone; a game directory over it goes by its own name
       const game = link ? urlCfgGames(params).at(-1) ?? null : null;
       const own = base === "icaro" && (game === null || game.mission);
-      const section = card(own ? "Icaro" : introDescribe(params));
+      const section = card(own ? "Icaro" : introDescribe(params, site));
       if (own) {
         introEl(
           doc,
@@ -1270,7 +1197,7 @@ function introShow(
         }
         if (why !== null) {
           why.textContent = "Added. This link starts " +
-            introDescribe(params) + ".";
+            introDescribe(params, site) + ".";
         }
         play ??= button(
           section,
@@ -1411,8 +1338,12 @@ function introShow(
       );
     }
 
+    // a game's page, with or without its own words (icaro.json)
     const foot = small(
-      "LibreQuake and your paks download when you press a button. ",
+      pageSetting(PAGE_GAME_META, doc) === null && site === null ?
+        "LibreQuake downloads when you press a button. Your paks are copied " +
+        "from this device, never uploaded. " :
+        "Nothing large downloads until you press a button. ",
       box,
     );
     introEl(doc, "a", "Privacy", foot).href = "privacy/";
@@ -1457,41 +1388,31 @@ function introShow(
       if (forward === false && back === false) return;
       // in a text field, left and right move the caret
       if (along && at.tagName === "INPUT" && at.type === "text") return;
-      const next = introNextFocus(list, at, forward ? 1 : -1);
+      const next = padNextFocus(list, at, forward ? 1 : -1);
       if (next === null) return; // past the end, the page scrolls
       e.preventDefault();
       focusOn(next);
     });
 
-    const pad: IntroPadState = { down: null, armed: 0, polls: 0 };
+    const pad: PadState = { down: null, armed: 0, polls: 0 };
+    const nav: PadPage<IntroControl> = {
+      root: page,
+      controls,
+      focused: () => doc.activeElement,
+      focusOn,
+      main: () => main,
+      press: (el) => {
+        const own = padPress.get(el);
+        if (own !== undefined) own();
+        else el.click();
+      },
+      back: () => padBack(),
+    };
     // Polled while the page is up, a navigation included: coming back with
     // the Back button may show this same page again, with no new gate
     const poll = () => {
       if (up === false) return;
-      const actions = introPadStep(pad, introFirstPad(env.gamepads()));
-      if (actions !== 0) {
-        const list = controls();
-        const focused = doc.activeElement as IntroControl | null;
-        const at = focused !== null && list.includes(focused) ? focused : null;
-        if (actions & (INTRO_PAD_PREV | INTRO_PAD_NEXT)) {
-          const step = actions & INTRO_PAD_NEXT ? 1 : -1;
-          const next = introNextFocus(list, at, step);
-          // past the end there may be text left to read
-          if (next !== null) focusOn(next);
-          else page.scrollBy?.(0, step * page.clientHeight / 2);
-        }
-        if (actions & INTRO_PAD_PRESS) {
-          // with the focus nowhere, show where it goes before pressing it
-          if (at === null) {
-            if (main !== null) focusOn(main);
-          } else {
-            const own = padPress.get(at);
-            if (own !== undefined) own();
-            else at.click();
-          }
-        }
-        if (actions & INTRO_PAD_BACK) padBack();
-      }
+      padAct(padStep(pad, padFirst(env.gamepads())), nav);
       if (up) env.frame(poll);
     };
     poll();

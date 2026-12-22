@@ -47,14 +47,14 @@ import { hostState } from "../host/host_state.ts";
 import { serverCmdInstall } from "../server/commands/deps.ts";
 import { monsterMoveInstall } from "../server/monster_move.ts";
 import { playerInstall } from "../server/player.ts";
-import { serverFrameInstall } from "../server/server_frame.ts";
-import { autosaveInstall, hostCheckAutosave } from "../server/autosave.ts";
 import { svDropClient } from "../server/client_drop.ts";
+import { svServerinfoF } from "../server/serverinfo.ts";
 import { svMainInstall } from "../server/server_init.ts";
+import { svHoldsPlace } from "../server/signon.ts";
 import { svReserveSignonSpace } from "../server/signon_buffer.ts";
-import { svUnlinkEdict } from "../sim/world.ts";
+import { svUnlinkEdict } from "../sim/world_link.ts";
 import { edictInstall } from "../vm/edict.ts";
-import { progsInstall } from "../vm/progs.ts";
+import { progsInstall, svQcvm } from "../vm/progs.ts";
 
 import {
   localServerCommand,
@@ -63,7 +63,7 @@ import {
 import { localClient } from "../host/local_player.ts";
 import { ca_dedicated, clientHostState } from "../host/client_port.ts";
 
-import { sv, svs } from "../server/state.ts";
+import { localClientInstall, sv, svs } from "../server/state.ts";
 
 import { hostClearMemory } from "../host/startup.ts";
 import { hostError } from "../host/abort.ts";
@@ -100,7 +100,8 @@ function serverModule(game: HostGame): GameModule {
  */
 export function wireServerCalls(): void {
   wireHostCalls();
-  progsInstall({ sv, svs, hostError });
+  progsInstall({ hostError });
+  svQcvm.edictTable = sv; // the server VM's edicts are the server's
   localServerInstall({ sv, svs });
   edictInstall({
     svUnlinkEdict,
@@ -133,6 +134,7 @@ export function wireServerCalls(): void {
     rate: svRateF,
     color: svColorF,
     ping: svPingF,
+    serverinfo: svServerinfoF,
     kick: svKickF,
     kill: svKillF,
     god: svGodF,
@@ -153,11 +155,9 @@ export function wireServerCalls(): void {
     load: svLoadSave,
     viewthing: svViewthingFrame,
   });
-  playerInstall({ svDropClient, localClient });
-  serverFrameInstall({ localClient, checkAutosave: hostCheckAutosave });
-  autosaveInstall({ localClient });
+  playerInstall({ svDropClient });
+  localClientInstall(localClient);
   serverCmdInstall({
-    localClient,
     setNoclipAnglehack: (on) => {
       hostState.noclipAnglehack = on;
     },
@@ -171,5 +171,5 @@ export function wireServerCalls(): void {
  */
 export function wireServerPorts(client: ClientPorts): void {
   wireServerCalls();
-  wireHostPorts(client, { sv, svs });
+  wireHostPorts(client, { sv, svs, holdsPlace: svHoldsPlace });
 }

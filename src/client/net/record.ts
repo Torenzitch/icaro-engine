@@ -33,7 +33,6 @@ import {
   B_LARGEMODEL,
   B_SCALE,
   DEFAULT_VIEWHEIGHT,
-  type PacketEntities,
   PRFL_INT32COORD,
   PRFL_SHORTANGLE,
   PROTOCOL_RMQ,
@@ -63,6 +62,8 @@ import {
   svc_deltapacketentities,
   svc_disconnect,
   svc_fog,
+  svc_icaro_baseline,
+  svc_icaro_static,
   svc_packetentities,
   svc_playerinfo,
   svc_serverinfo,
@@ -101,7 +102,8 @@ import {
   U_SIGNAL,
   U_SKIN,
 } from "../../net/protocol/protocol_defs.ts";
-import { MSG_NOTE_ANGLE8, msgState } from "../../net/msg_state.ts";
+import type { PacketEntities } from "../../net/protocol/packet_entities.ts";
+import { MSG_NOTE_ANGLE8, msgState } from "../../net/msg_read.ts";
 import { conPrintf } from "../../console/print.ts";
 import { qFormatFloat } from "../../vm/qc_sprintf.ts";
 import { comArgsState } from "../../console/args_state.ts";
@@ -422,7 +424,8 @@ export function recEndCmd(cmd: number, start: number, end: number): void {
     case svc_playerinfo:
       if (src[start + 1] < REC_MAX_CLIENTS) playersSeen[src[start + 1]] = 1;
       break;
-    case svc_spawnbaseline: // Icaro's own baselines are always the wide kind
+    case svc_icaro_baseline: // recorded as FitzQuake's wide kind
+    case svc_spawnbaseline:
     case svc_spawnbaseline2: {
       const num = src[start + 1] | (src[start + 2] << 8);
       if (num < REC_MAX_ENTITIES) {
@@ -430,6 +433,7 @@ export function recEndCmd(cmd: number, start: number, end: number): void {
       }
       break;
     }
+    case svc_icaro_static:
     case svc_spawnstatic:
     case svc_spawnstatic2:
       // both engines stop at more than MAX_STATIC_ENTITIES
@@ -567,8 +571,15 @@ const STUFF_ALLOWED = new Set([
   "-strafe",
   "-attack",
 ]);
-// the comments Icaro's reader takes lines from (stufftext.ts)
-const STUFF_COMMENTS = new Set(["//st", "//sts", "//v_water"]);
+// the comments Icaro's reader takes lines from (stufftext.ts); 999's
+// Cmd_TokenizeString skips a line from "//", so they run nothing there
+const STUFF_COMMENTS = new Set([
+  "//st",
+  "//sts",
+  "//v_water",
+  "//fullserverinfo",
+  "//svi",
+]);
 
 /**
  * Whether a line of stuffed text only runs allowed commands. The engines'
@@ -582,7 +593,8 @@ function stuffLineAllowed(line: string): boolean {
   for (let i = 0; i <= line.length; i++) {
     const c = i < line.length ? line.charCodeAt(i) : 59;
     if (c === 34) quotes++;
-    if (c !== 59 || (quotes & 1) !== 0) continue;
+    // the line's end ends its last statement even inside an open quote
+    if (i < line.length && (c !== 59 || (quotes & 1) !== 0)) continue;
     // the first word: the engines read characters up to a space as one
     let a = from;
     while (a < i && line.charCodeAt(a) <= 32) a++;

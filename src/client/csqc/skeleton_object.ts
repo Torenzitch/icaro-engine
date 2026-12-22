@@ -1,4 +1,6 @@
 /**
+ * Origin: FTEQW engine/client/pr_skelobj.c; FTEQW engine/client/pr_csqc.c
+ *
  * The skeleton objects of a CSQC program (FTE_CSQC_SKELETONOBJECTS): the bone
  * matrices a program builds from a model's animation, changes bone by bone,
  * and gives to an entity (`skeletonindex`), and the pose an entity with a
@@ -16,8 +18,6 @@
  * - `skel_build` on no skeleton gives the new one the model it was built
  *   from.
  *
- * Origin: FTEQW engine/client/pr_skelobj.c; FTEQW engine/client/pr_csqc.c
- *
  * @module
  */
 import type { Entity } from "../../sim/entity_types.ts";
@@ -28,7 +28,8 @@ import {
   type SkelFrameState,
   type SkelModel,
 } from "../../sim/model/skeleton.ts";
-import { type AliasHdr, mod_alias, type Model } from "../../sim/model/types.ts";
+import { type AliasHdr } from "../../sim/model/types_alias.ts";
+import { mod_alias, type Model } from "../../sim/model/types.ts";
 
 /** Skeleton objects at once */
 export const MAX_SKEL_OBJECTS = 1024;

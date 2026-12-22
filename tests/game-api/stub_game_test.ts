@@ -3,13 +3,15 @@
 // code. The test brings the server up as apps/room-server/game_server.ts's
 // Host_Init_Server does, minus the network, with no ClientHost
 // (src/host/client_port.ts), so it is a dedicated server. The map is Icaro's
-// base's (docs/base-content.md), so no data folder is needed. The stub's
+// base's (docs/wiki/base-content.md), so no data folder is needed. The stub's
 // progs.dat is built here in memory: the engine's field layout (EntVars and
 // GlobalVars from progdefs.ts), empty functions for every entry point the
 // server calls, a worldspawn and a StartFrame that counts frames. A second test
 // walks this file's import graph and fails if it reaches src/games/.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
+import { svWriteQuakeClientdata } from "../../src/server/client_data.ts";
+import { QUAKE_CLIENTDATA_FIELDS } from "../../src/net/protocol/snapshot_state.ts";
 import { assert } from "../support/assert.ts";
 import { analyse } from "../../tools/layer_graph.js";
 import { gameChains, reachableFrom } from "../support/import_graph.ts";
@@ -28,7 +30,7 @@ import { cvarRegisterVariable } from "../../src/console/cvar.ts";
 import { serverState } from "../support/server_state.ts";
 import { clientHostState } from "../../src/host/client_port.ts";
 import { memoryInit } from "../../src/console/flush_command.ts";
-import { prInit } from "../../src/vm/edict.ts";
+import { prInit } from "../../src/vm/progs_init.ts";
 import {
   prInitBuiltins,
   prInitProgsBuiltins,
@@ -37,11 +39,8 @@ import { serverFrame } from "../../src/server/server_frame.ts";
 import { svInit } from "../../src/server/server_init.ts";
 import { svSpawnServer } from "../../src/server/spawn.ts";
 import { Client, sv, svs } from "../../src/server/state.ts";
-import {
-  ENTVARS_COUNT,
-  entVarsFields,
-  globalVarsFields,
-} from "../../src/vm/progdefs.ts";
+import { ENTVARS_COUNT, entVarsFields } from "../../src/vm/entvars.ts";
+import { globalVarsFields } from "../../src/vm/progdefs.ts";
 import {
   ev_entity,
   ev_float,
@@ -59,10 +58,11 @@ import {
 } from "../../src/vm/opcodes.ts";
 import { modInit, rInitTextures } from "../../src/sim/model/load.ts";
 import { modSetLoadClientAssets } from "../../src/sim/model/known.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
+import { qcvm } from "../../src/vm/progs.ts";
 import { hostTiming } from "../../src/sim/frame_clock.ts";
 import { GD_BASE_MAPS } from "../../src/platform/deno/game_data.ts";
 import { TD_MountBase } from "../support/test_data.ts";
+import { handPack } from "../support/hand_pack.ts";
 await import("../support/model_bind.ts");
 await import("../support/server_calls.ts");
 
@@ -94,6 +94,8 @@ const stubGame = {
   assets: { playerModel: null },
   roomRules: null,
   commands: { stub_game: () => {} },
+  clientdataFields: QUAKE_CLIENTDATA_FIELDS,
+  writeClientdata: svWriteQuakeClientdata,
 };
 
 // The stub progs.dat's globals, after GlobalVars's last (SetChangeParms, 91)
@@ -294,10 +296,10 @@ Deno.test({
       locInit();
       // Mounted last, so its progs.dat is found before the base's
       const progs = buildStubProgs();
-      comAddPack({
+      comAddPack(handPack({
         files: [{ name: "progs.dat", filepos: 0, filelen: progs.bytes.length }],
         data: progs.bytes.buffer,
-      });
+      }));
 
       assert(clientHostState.host === null, "a ClientHost is installed");
       assert(

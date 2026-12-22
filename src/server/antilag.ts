@@ -2,7 +2,7 @@
 /**
  * Hitscan lag compensation. A PROTOCOL_ICARO revision 6 move carries the
  * time its frame drew other players at (lerp.ts `clLerpTime`, on the
- * server's clock). While the move runs (player.ts `svRunCmd`), a
+ * server's clock). While the move runs (client_move.ts `svRunCmd`), a
  * `traceline` or `aim` that ignores the player who sent it finds the other
  * players where that frame drew them, from a history of where the server
  * sent them each tick, so a shot that was on target on screen hits.
@@ -27,9 +27,10 @@ import {
   PE_UPDATE_MASK,
 } from "../net/protocol/protocol_defs.ts";
 import type { Vec3Read } from "../sim/mathlib.ts";
-import type { Edict } from "../vm/progs.ts";
+import type { Edict } from "../vm/edict_mem.ts";
 import { type Client, sv, svs } from "./state.ts";
-import { svMoveInto, svMoveLaggedInto } from "../sim/world.ts";
+import { svMoveInto } from "../sim/world.ts";
+import { svMoveLaggedInto } from "../sim/world_clip.ts";
 import { MOVE_NOMONSTERS, type Trace } from "../sim/trace.ts";
 import { sv_antilag } from "../sim/server_cvars.ts";
 
@@ -124,8 +125,8 @@ export function svAntilagNoteAck(client: Client, sequence: number): void {
     (sequence - ANTILAG_INTERVAL_FRAMES) & PE_UPDATE_MASK
   ].senttime;
   const interval = (sent - before) / ANTILAG_INTERVAL_FRAMES;
-  client.antilagAckTime = sent;
-  client.antilagInterval = interval > 0 ? interval : 0;
+  client.antilag.ackTime = sent;
+  client.antilag.interval = interval > 0 ? interval : 0;
 }
 
 /**
@@ -143,9 +144,9 @@ export function svAntilagClampViewtime(
   client: Client,
   viewtime: number,
 ): number {
-  if (!(viewtime >= 0) || client.antilagAckTime < 0) return viewtime;
-  const earliest = client.antilagAckTime -
-    (CL_INTERP_RATIO_MAX + 1) * client.antilagInterval - ANTILAG_SLACK;
+  if (!(viewtime >= 0) || client.antilag.ackTime < 0) return viewtime;
+  const earliest = client.antilag.ackTime -
+    (CL_INTERP_RATIO_MAX + 1) * client.antilag.interval - ANTILAG_SLACK;
   return viewtime < earliest ? earliest : viewtime;
 }
 

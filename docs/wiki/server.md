@@ -27,15 +27,31 @@ developer tools.
 ## In the code
 
 - `src/server/`: `server_frame.ts` is the tick, the same for every host.
-  - The world: `physics.ts`, `pmove_driver.ts` (walking players), `player.ts`,
-    `monster_move.ts`, `qc_overrides.ts` (a mod's own player physics).
+  - The world: `physics.ts`, `push.ts` (brush entities that push and rotate),
+    `phys_world.ts` (SV_Impact and SV_PushEntity, which both use),
+    `pmove_driver.ts` (walking players), `movevars.ts` (the movevars it and
+    clients move by), `monster_move.ts`, `qc_overrides.ts` (a mod's
+    own player physics).
+  - What clients send and do (`sv_user.c`): `player.ts` runs the clients each
+    frame (`svRunClients`); `client_messages.ts` reads a client's messages
+    (`clc_*`, commands, QC requests, packets); `client_move.ts` runs its moves
+    (the move clock, the flood limits, `svReadClientMove`); `client_think.ts` is
+    NetQuake's think (`svClientThink`, `svSetIdealPitch`).
   - What clients are sent: `datagram.ts`, `entity_send.ts`, `entity_delta.ts`,
-    `pvs.ts`, `client_data.ts`.
+    `pvs.ts`, `client_data.ts`, `pusher_stop.ts` (where a pusher stops, for
+    prediction).
   - Its life: `server_init.ts`, `spawn.ts` (a new level), `signon.ts` (a client
     joining) and `client_drop.ts` (one leaving).
   - A room's fixed tick: `room_clock.ts`.
-- `src/sim/world.ts`: collision. It and the movement code are in `src/sim/`
-  because the client and client QuakeC run them too.
+- `src/sim/world.ts` and `world_*.ts`: collision. `world.ts` has `svClearWorld`
+  and the four calls other modules make (`svMoveInto`, `svLinkEdict`,
+  `svPointContents`, `svTestEntityPosition`), which tests stub with
+  `svWorldTestHooks`; calls between the world files go direct. `world_clip.ts`
+  is SV_Move, `world_link.ts` the area nodes, linking and trigger touches,
+  `world_contents.ts` point contents, `world_hull.ts` the hulls, and
+  `world_deps.ts` the VM record and the EntVars slots they share. It and the
+  movement code are in `src/sim/` because the client and client QuakeC run them
+  too.
 - `src/host/frame.ts`: the frame. `src/host/commands/` and `src/server/commands/`
   are the host's commands; one with a part on both sides is registered by the
   page's half, which passes the rest to the server.
@@ -97,6 +113,11 @@ Known limits of prediction:
 - A mod with its own jump speed is mispredicted once a jump.
 - `runstandardplayerphysics` in client QuakeC doesn't know about the moment after a
   teleport when a player can't walk backwards, as in Quakespasm-Spiked.
+- A walk through a `SOLID_PORTAL` is predicted only for a pair the client can
+  see as the renderer draws it (an oriented sprite, the pair's key in `skin`;
+  [QuakeC](quakec.md#portals)), and by the half turn that contract fixes, not by
+  a client program's `camera_transform`; see [netplay](netplay.md). A portal's
+  `camera_transform` that calls `runstandardplayerphysics` moves nothing.
 
 ## Saves
 
@@ -123,6 +144,7 @@ rerelease save goes to the game it names, over the running base.
 | Saves in browser storage | — | done | deflated after the first three lines (`src/platform/save_store.ts`): an Arcane Dimensions `ad_tears` save is 3.3 million characters as a file and under 200,000 stored; export and import use plain `.sav` text |
 | Saves from the 2021 rerelease (version 6) | IW | done | `load <name> kex` takes no other version; a save from another game says how to switch to it, where Ironwail switches |
 | `MOVETYPE_FOLLOW`, `SOLID_CORPSE`, `.customphysics`, contents from a model's skin | QSS, FTE | done | |
+| `SOLID_PORTAL` (21): a portal's hole through the world | FTE | partial | Server traces (QuakeC `traceline`, objects' moves, stuck tests) go into the hole (`.impulse` units square, facing `.angles`) and stop at the portal. Players moved by `pmove` go through to the other side by the portal's QuakeC `camera_transform` (FTE's), which turns their `v_angle`; the client predicts it for a pair it can see ([netplay](netplay.md)), and objects don't go through; see Open issues and [QuakeC](quakec.md#portals) |
 | Fixes for old physics bugs | Icaro, QSS, DP | done | most always on; two cvars, off; see Decisions |
 | `sv_gameplayfix_spawnbeforethinks`, `_bouncedownslopes` | QSS | done | off by default |
 | `sv_gameplayfix_elevators`: a lift nudges a player it would catch on | IW | done | on by default (2), as in Ironwail |
@@ -153,6 +175,23 @@ rerelease save goes to the game it names, over the running base.
   loading a save, and a large one, are tried in Chromium only. (unchecked)
 - Collision is worked out in doubles, where C uses floats, so a trace that only
   just touches may differ. Nobody has measured how often.
+
+Portals (`SOLID_PORTAL`, `src/sim/portal.ts`, `src/sim/pmove/`):
+
+- Only players moved by `pmove` go through. Objects stop at a portal: FTE's
+  `WPhys_PortalTransform`, which its `WPhys_FlyMove` calls, isn't ported into
+  `svFlyMove` (`src/server/physics.ts`) or `svPushEntity` (`src/server/phys_world.ts`).
+- A portal's box isn't rotated by its angles, as FTE's is: a portal with no
+  brush model at an angle off the axes is clipped by its axis-aligned
+  `mins`/`maxs`.
+- The server's traces (`svClipMoveToEntity`) grow a portal with no brush model
+  by the trace's box, as for any box; `pmove` clips portals by the origin only.
+- The water step and the unstick push don't follow a portal; the next move
+  crosses.
+- Not tested: a pitched (floor or ceiling) portal in the server's traces, a
+  trace's return out of a portal's front, `MOVE_MISSILE`'s larger box, a portal
+  linked with touch triggers, and a crossing in the ground move's step-up or
+  press-down, the unstick slide, or a refused exit. (unchecked)
 
 ## Decisions
 
@@ -207,7 +246,7 @@ solid therefore starts from the rounded position, as Quakespasm-Spiked's
 freed by NetQuake's `SV_TryUnstick`, which `pmGroundMove` runs when the slide and
 the step up both go nowhere. Rounding every step, as it does, was tried and dropped: slow drift across
 an axis was lost, and players who had stood by a wall stopped dead when they
-walked along it. The comments in `src/sim/pmove/pmove.ts` have the cases.
+walked along it. The comments in `src/sim/pmove/pmove_position.ts` have the cases.
 
 Other differences:
 

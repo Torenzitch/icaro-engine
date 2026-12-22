@@ -1,13 +1,9 @@
 // Origin: WinQuake/sv_main.c; QuakeSpasm Quake/sv_main.c; Ironwail Quake/sv_main.c; QW/server/sv_init.c
 // Spawning a new level.
 
+import { SV_DELTA_MAX_BYTES, svWriteDeltaFromNull } from "./entity_delta.ts";
 import { conDPrintf, conPrintf } from "../console/print.ts";
-import {
-  msgWriteAngle,
-  msgWriteByte,
-  msgWriteCoord,
-  msgWriteShort,
-} from "../net/msg_write.ts";
+import { msgWriteByte, msgWriteShort } from "../net/msg_write.ts";
 import { cvarSet, cvarSetValue } from "../console/cvar.ts";
 import {
   ENTALPHA_DEFAULT,
@@ -18,8 +14,7 @@ import {
 } from "../sim/limits.ts";
 import {
   CSPROGS_MAX_BYTES,
-  ICARO_BASELINE_BITS,
-  svc_spawnbaseline2,
+  svc_icaro_baseline,
 } from "../net/protocol/protocol_defs.ts";
 import { sv, svClearServer, svs } from "./state.ts";
 import { coop, deathmatch, skill } from "../sim/rules_cvars.ts";
@@ -38,16 +33,12 @@ import {
 import { comBlockChecksum } from "../util/mdfour.ts";
 import { vectorCopy } from "../sim/mathlib.ts";
 import { modForName } from "../sim/model/load.ts";
-import {
-  edClearEdict,
-  edLoadFromFile,
-  edMaxEdicts,
-  edNewString,
-  nomonsters,
-  prAllocEdicts,
-  prLoadProgs,
-} from "../vm/edict.ts";
-import { prEdictNum, prGetString, progsDeps } from "../vm/progs.ts";
+import { edClearEdict, edMaxEdicts, nomonsters } from "../vm/edict.ts";
+import { edLoadFromFile, edNewString } from "../vm/edict_text.ts";
+import { prAllocEdicts, prLoadProgs } from "../vm/progs_init.ts";
+import { prEdictNum } from "../vm/edict_mem.ts";
+import { prGetString } from "../vm/progs_strings.ts";
+import { prGlobalStruct, progsDeps, qcvm, serverSkill } from "../vm/progs.ts";
 import { svClearWorld } from "../sim/world.ts";
 import { svClearPhysicsScratch, svPhysics } from "./physics.ts";
 import { svPmoveNewLevel } from "./pmove_driver.ts";
@@ -60,11 +51,11 @@ import { svAntilagClear } from "./antilag.ts";
 import { svLoadNav } from "./nav_graph.ts";
 import { hostTiming } from "../sim/frame_clock.ts";
 import { perfMark, perfMeasure } from "../platform/perf_marks.ts";
-import { prGlobalStruct, qcvm, serverSkill } from "../vm/progs_state.ts";
 import { svAddSignonBuffer, svReserveSignonSpace } from "./signon_buffer.ts";
 import { svModelIndex } from "./precache.ts";
 import { svAllocFatPVS, svParseSkyRoom } from "./pvs.ts";
 import { svResetPlayerModel } from "./entity_send.ts";
+import { svResetPusherMarks } from "./pusher_stop.ts";
 import { localmodels, svMainDeps, svPlayerModel } from "./server_init.ts";
 import { svSnapshotMovevars, svStartSignon } from "./signon.ts";
 import { svSendReconnect } from "./client_drop.ts";
@@ -72,7 +63,7 @@ import { svSendReconnect } from "./client_drop.ts";
 // Module-level state
 
 // The edicts svSpawnServer allocates up front; more are added on demand
-// (progs.ts edGrowEdicts). Not in C, which allocates sv.max_edicts.
+// (edict_mem.ts edGrowEdicts). Not in C, which allocates sv.max_edicts.
 const SV_INITIAL_EDICTS = 1024;
 
 // SERVER SPAWNING
@@ -109,24 +100,10 @@ function svCreateBaseline() {
 
     // add to the message
     //
-    // svc_spawnbaseline2 with a short model index, a short frame (Ironwail
-    // B_LARGEFRAME) and an alpha byte, and PROTOCOL_ICARO's 4-byte coords.
-    // svc + entnum + bits + model + frame + colormap, skin + 3 coords and
-    // angles + alpha.
-    svReserveSignonSpace(1 + 2 + 1 + 2 + 2 + 2 + 3 * (4 + 1) + 1);
-    msgWriteByte(sv.signon!, svc_spawnbaseline2);
+    svReserveSignonSpace(1 + 2 + SV_DELTA_MAX_BYTES);
+    msgWriteByte(sv.signon!, svc_icaro_baseline);
     msgWriteShort(sv.signon!, entnum);
-    msgWriteByte(sv.signon!, ICARO_BASELINE_BITS);
-
-    msgWriteShort(sv.signon!, svent.baseline.modelindex);
-    msgWriteShort(sv.signon!, svent.baseline.frame);
-    msgWriteByte(sv.signon!, svent.baseline.colormap);
-    msgWriteByte(sv.signon!, svent.baseline.skin);
-    for (let i = 0; i < 3; i++) {
-      msgWriteCoord(sv.signon!, svent.baseline.origin[i]);
-      msgWriteAngle(sv.signon!, svent.baseline.angles[i]);
-    }
-    msgWriteByte(sv.signon!, svent.baseline.alpha);
+    svWriteDeltaFromNull(svent.baseline, sv.signon!);
   }
 }
 
@@ -156,6 +133,7 @@ export function svSpawnServer(server: string): void {
 
   // Reset cached player model index so it's re-looked-up for the new map
   svResetPlayerModel();
+  svResetPusherMarks(); // not in C: the last level's pushers
   svAntilagClear(); // not in C: the last level's players
 
   // tell all connected clients that we are going to a new level
@@ -209,7 +187,7 @@ export function svSpawnServer(server: string): void {
   // Allocate edicts array using entityfields from loaded progs. As in C the
   // field data is one block of sv.maxEdicts rows, but only the first
   // SV_INITIAL_EDICTS records: prEdictNum and edAlloc grow the array up to
-  // sv.maxEdicts (progs.ts edGrowEdicts).
+  // sv.maxEdicts (edict_mem.ts edGrowEdicts).
   const entityfields = qcvm.progs ? qcvm.progs.entityfields : 105; // 105 is default for standard Quake
   sv.edicts = prAllocEdicts(
     Math.min(SV_INITIAL_EDICTS, sv.maxEdicts),
@@ -233,6 +211,7 @@ export function svSpawnServer(server: string): void {
 
   // leave slots at start for clients only
   sv.numEdicts = svs.maxclients + 1;
+  sv.reservedEdicts = sv.numEdicts; // edAlloc leaves the world and the clients
   for (let i = 0; i < svs.maxclients; i++) {
     const ent = prEdictNum(i + 1);
     svs.clients[i].edict = ent;
@@ -374,13 +353,13 @@ export function svSpawnServer(server: string): void {
     const client = svs.clients[i];
     if (client.active) {
       svStartSignon(client);
-    } else if (client.held) {
+    } else if (client.hold.held) {
       // its player isn't in this level: it joins the slot, with its parms
       // (svSaveSpawnparms), when it comes back
-      client.heldInLevel = false;
+      client.hold.inLevel = false;
       client.spawned = false;
       client.knowntoqc = false;
-      client.rejoining = false;
+      client.hold.rejoining = false;
     }
   }
 

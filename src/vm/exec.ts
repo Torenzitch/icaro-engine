@@ -9,13 +9,16 @@
 
 import { conPrintf } from "../console/print.ts";
 import {
-  PRBadEdictError,
-  prEdicts,
-  prGetString,
+  LOCALSTACK_SIZE,
+  MAX_STACK_DEPTH,
+  prGlobalStruct,
   prHostError,
-  prProgToEdict,
-  prStrcmpOfs,
+  PRVectorRangeError,
+  type Qcvm,
+  qcvm,
 } from "./progs.ts";
+import { PRBadEdictError, prEdictTable, prProgToEdict } from "./edict_mem.ts";
+import { prGetString, prStrcmpOfs, prStringIsEmpty } from "./progs_strings.ts";
 import {
   OFS_PARM0,
   OFS_RETURN,
@@ -28,22 +31,15 @@ import {
   OPX_COUNT,
 } from "./opcodes.ts";
 import type { DFunction } from "./opcodes.ts";
-import type { Qcvm } from "./progs_state.ts";
+import * as opcodes from "./opcodes.ts";
 import { prExecExt } from "./exec_ext.ts";
 import { PRPointerError, prPtrEdict } from "./pointer.ts";
-import {
-  LOCALSTACK_SIZE,
-  MAX_STACK_DEPTH,
-  prGlobalStruct,
-  qcvm,
-} from "./progs_state.ts";
 import {
   edPrint,
   prGlobalString,
   prGlobalStringNoContents,
 } from "./value_print.ts";
 import { ss_active } from "../sim/edict_constants.ts";
-import { svServer } from "./progs.ts";
 
 /** @see WinQuake/pr_exec.c pr_opnames */
 const prOpnames = [
@@ -115,6 +111,34 @@ const prOpnames = [
   "BITOR",
 ];
 
+// the names of FTE's opcodes, and Icaro's OPX_ ones, past id's: built when a
+// trace or an error first prints one
+let extOpnames: Map<number, string> | null = null;
+
+/**
+ * An opcode's name as a trace prints it: id's table for its own, and the
+ * names opcodes.ts gives FTE's and Icaro's (OP_ADD_I, OPX_ADDRESS) past them.
+ * undefined for a number that is none, such as a version 6 program's opcode
+ * past id's with 0x10000 set (prHideExtendedOps). Not in C, which has only id's.
+ */
+export function prOpName(op: number): string | undefined {
+  if (op >= 0 && op < prOpnames.length) return prOpnames[op];
+  if (extOpnames === null) {
+    extOpnames = new Map();
+    for (const [key, value] of Object.entries(opcodes)) {
+      const name = /^OPX?_([A-Z0-9_]+)$/.exec(key);
+      if (
+        typeof value !== "number" || name === null || key === "OPX_COUNT" ||
+        extOpnames.has(value)
+      ) {
+        continue;
+      }
+      extOpnames.set(value, name[1]);
+    }
+  }
+  return extOpnames.get(op);
+}
+
 /**
  * Prints statement s, or nothing for a number outside the program.
  * @see WinQuake/pr_exec.c PR_PrintStatement
@@ -128,8 +152,9 @@ function prPrintStatement(s: number): void {
   const op = code[o], a = code[o + 1], b = code[o + 2], c = code[o + 3];
   let line = "";
 
-  if (op < prOpnames.length) {
-    line += prOpnames[op];
+  const name = prOpName(op);
+  if (name !== undefined) {
+    line += name;
     while (line.length < 10) {
       line += " ";
     }
@@ -170,7 +195,7 @@ function prStackTrace(): void {
   for (let i = prDepth; i >= 0; i--) {
     const f = prStack[i].f;
 
-    if (!f) {
+    if (f === null) {
       conPrintf("<NO FUNCTION>\n");
     } else {
       conPrintf("%12s : %s\n", prGetString(f.sFile), prGetString(f.sName));
@@ -234,6 +259,13 @@ export function prEnterFunction(f: DFunction): number {
   return f.firstStatement - 1; // offset the s++
 }
 
+/**
+ * A frame's locals that the stack no longer holds. Thrown by prLeaveFunction,
+ * which doesn't know the statement that returned, for prRun to make a
+ * prRunError at it.
+ */
+class PRStackError extends Error {}
+
 /** @see WinQuake/pr_exec.c PR_LeaveFunction */
 function prLeaveFunction(): number {
   // id has Sys_Error; Host_Error is Ironwail's (deliberate deviation)
@@ -248,7 +280,9 @@ function prLeaveFunction(): number {
   const localstack = vm.localstack;
   const localstackUsed = vm.localstackUsed -= c;
   if (localstackUsed < 0) {
-    prRunError("PR_ExecuteProgram: locals stack underflow\n");
+    // prRun's catch reports it: the statement counter is a local there, and
+    // prXstatement holds the last call's or error's
+    throw new PRStackError("PR_ExecuteProgram: locals stack underflow\n");
   }
 
   const gi = vm.prGlobalsInt;
@@ -261,6 +295,21 @@ function prLeaveFunction(): number {
   const prDepth = --vm.prDepth;
   vm.prXfunction = vm.prStack[prDepth].f;
   return vm.prStack[prDepth].s;
+}
+
+/**
+ * Cold path, for prRun's catch and prExecuteProgram's direct builtin call:
+ * turn an error a builtin or opcode threw for a bad edict, pointer, vector
+ * offset or locals stack into a PR_RunError. Any other error returns, for the
+ * caller to rethrow.
+ */
+function prRunErrorFromThrow(e: unknown): void {
+  if (
+    e instanceof PRBadEdictError || e instanceof PRPointerError ||
+    e instanceof PRVectorRangeError || e instanceof PRStackError
+  ) {
+    prRunError(e.message);
+  }
 }
 
 /**
@@ -279,6 +328,7 @@ function prCheckBadEdict(): void {
   let n: number;
   switch (op) {
     case 30: // OP_ADDRESS
+    case 300: // OPX_ADDRESS (a version 7 progs' OP_ADDRESS)
     case 126: // OP_LOAD_I (FTE), which shares OP_LOAD_F's case
     case 153: // OP_LOAD_P (FTE)
     case 24: // OP_LOAD_F
@@ -307,7 +357,10 @@ function prCheckBadEdict(): void {
       return;
   }
 
-  if (prEdicts()[n] === undefined) {
+  // with no map there is no edict to name (prEdicts() would throw a plain Error
+  // here, and replace the TypeError)
+  const edicts = prEdictTable().edicts;
+  if (edicts === null || edicts[n] === undefined) {
     prRunError("bad edict number " + n);
   }
 }
@@ -374,13 +427,14 @@ function prCaseInRange(
  * The interpretation main loop: runs the active VM's function fnum.
  *
  * Port addition: in C a bad edict number in OP_LOAD_*, OP_STOREP_*,
- * OP_ADDRESS or OP_STATE reads or writes stray memory (Ironwail range-checks
+ * OP_ADDRESS (a version 7 progs' OPX_ADDRESS) or OP_STATE reads or writes stray memory (Ironwail range-checks
  * only under PARANOID). A number below sv.maxEdicts is not bad: as in C it
  * reads a zeroed edict (PROG_TO_EDICT grows sv.edicts). For a negative one,
  * or one at or past sv.maxEdicts, sv.edicts[ n ] is undefined and the opcode
  * throws a TypeError, which hostFrame rethrows and the room dies. Turn that
  * into a PR_RunError (a Host_Error, as Ironwail's PARANOID NUM_FOR_EDICT
- * check does). A builtin's edict argument does the same: prGlobalEdict throws a
+ * check does). A builtin's edict argument, and an edict opcode of FTE's
+ * (OP_THINKTIME, OP_STOREF_*, OP_LOAD_I64), do the same: prBuiltinEdict throws a
  * PRBadEdictError. The check runs only after a throw, so the interpreter
  * loop pays nothing for it. The loop keeps its statement counter in a local
  * and writes prXstatement only where something reads it (a call, an error,
@@ -418,7 +472,23 @@ export function prExecuteProgram(fnum: number): void {
     if (i >= vm.prNumbuiltins) {
       prHostError("PR_ExecuteProgram: bad builtin call number");
     }
-    vm.prBuiltins[i]();
+    // The call is outside prRun's try, so it gets the same conversion of a
+    // bad edict, pointer or vector into a PR_RunError (FTEQW's builtins call
+    // PR_RunError themselves; id's, QuakeSpasm's and Ironwail's have no such
+    // entry). The try is here, not in the opcode loop. A TypeError is not
+    // converted: there is no statement to check.
+    try {
+      vm.prBuiltins[i]();
+    } catch (e) {
+      // At the top level there is no statement of its own: don't print the
+      // last one that ran. Inside a builtin's nested call, the calling
+      // statement is the one to print.
+      if (vm.prDepth === 0) {
+        vm.prXstatement = -1;
+      }
+      prRunErrorFromThrow(e);
+      throw e;
+    }
     vm.prAbort = false; // abort or sleep: there is no frame of its to end
     return;
   }
@@ -458,7 +528,7 @@ export function prRun(
   const exitOuter = vm.prExitDepth;
   vm.prExitDepth = exitdepth;
 
-  // The VM state the loop reads, in locals (qcvm's fields, progs_state.ts).
+  // The VM state the loop reads, in locals (qcvm's fields, progs.ts).
   // None of these change while a program runs: prLoadProgs and
   // svSpawnServer, which replace them, can't run from QuakeC. prTrace and
   // prXfunction can, so trace and xf are re-read where they may change.
@@ -470,8 +540,7 @@ export function prRun(
   const prBuiltins = vm.prBuiltins;
   const prNumbuiltins = vm.prNumbuiltins;
   const prNumfunctions = prFunctions.length;
-  // prEdictTable (progs.ts), inline: Server for the server's VM
-  const sv = vm.edictTable !== null ? vm.edictTable : svServer();
+  const sv = vm.edictTable;
   const edicts = sv.edicts!; // grows in place (edGrowEdicts)
   let xf = vm.prXfunction!; // prXfunction, which only prEnterFunction and prLeaveFunction change
   // prTrace, which only the traceon and traceoff builtins change (and a
@@ -591,7 +660,7 @@ export function prRun(
             0;
           break;
         case 46: // OP_NOT_S
-          gf[stC] = (gi[stA] === 0 || vm.prStringsData[gi[stA]] === 0) ? 1 : 0;
+          gf[stC] = prStringIsEmpty(gi[stA]) ? 1 : 0;
           break;
         case 48: // OP_NOT_FNC
           gf[stC] = (gi[stA] === 0) ? 1 : 0;
@@ -977,8 +1046,8 @@ export function prRun(
     vm.prXstatement = s;
     if (e instanceof TypeError) {
       prCheckBadEdict();
-    } else if (e instanceof PRBadEdictError || e instanceof PRPointerError) {
-      prRunError(e.message);
+    } else {
+      prRunErrorFromThrow(e);
     }
     throw e;
   } finally {

@@ -30,8 +30,11 @@ Mods are the test bed: they must load and play, though the feel may differ.
 
 ## How a game is chosen
 
-Each entry point mounts its paks, then reads the first line of the first
-`icaro-module.txt` in the search path. Icaro's base says `icaro`. In the base's
+Whoever starts a host passes it a `GameChoice`: `apps/web/src/main.ts` the
+page, the server's own entry `roomServerMain`, and a test the headless host.
+The shipped choices take what the content names: each mounts its paks, then
+reads the first line of the first `icaro-module.txt` in the search path.
+Icaro's base says `icaro`. In the base's
 own `pak0.pak` the file also lifts Quake's check that a modified game needs the
 registered version, which id's `common.c` does not allow for. Never put it in
 `engine.pak`, which is mounted under every game.
@@ -45,13 +48,59 @@ letters, digits, `_`, `-` and `.`, because it goes into URLs and storage keys;
 QuakeSpasm refuses only paths. `id1`, `rerelease`, `librequake`, `icaro`,
 `maps`, `music`, `screenshots` and `splash` are reserved.
 
+## The portal game
+
+`content/portal/` is a game directory of Icaro's own over the base, `portal`,
+with a portal gun ([README](../../content/portal/README.md)): the base's QuakeC
+and `portal.qc`, compiled into its own `progs.dat`, so the base keeps no
+weapons. Its portals are FTEQW's `SOLID_PORTAL` entities with a
+`camera_transform`, following the engine's [portal contract](quakec.md#portals):
+the server moves players through ([server](server.md)), the client predicts the
+crossing and turns its view ([netplay](netplay.md)), and the renderer draws the
+far side through each ([renderer](renderer.md)).
+`deno task portal-build` writes its pak to `<data>/icaro/portal/pak0.pak`, and
+`?base=icaro&game=portal` plays it.
+
 ## LibreQuake
 
 [LibreQuake](https://github.com/lavenderdotpet/LibreQuake) is a free replacement
 for id's maps, art and QuakeC. The repository holds no pak, so the tests,
 benchmarks and game server run LibreQuake too (`deno task fetch-data`). The
-browser selects it with `?base=librequake`. How it is downloaded is on
-[web](web.md) and in [librequake-content](../librequake-content.md).
+browser selects it with `?base=librequake`; the launcher that offers it is on
+[web](web.md#how-a-launch-works).
+
+- **Full or lite.** Both zips of v0.09-beta are pinned by size and SHA-256 in
+  `LQ_RELEASES` (`src/platform/librequake_release.ts`): full (116 MB, episodes 0
+  to 4, the `lqdm*` maps) is the main button, and lite (56 MB, episode 0) the
+  second. A newer release needs new sizes, hashes and a new `LQ_DOWNLOAD_BASE`
+  folder.
+- **The gate.** Nothing of LibreQuake's, or of a player's own data, is fetched
+  before a person presses a button, so bots and link previews that load the page
+  download neither. `sw.js` caches neither; they live in the browser's storage
+  (`src/platform/browser/librequake.ts`). On a local development host the page
+  first asks the dev server, with a HEAD, for the LibreQuake that
+  `deno task fetch-data` put in the data folder, and reads it from there by URL;
+  each dev-server port is a new origin, and would download the zip again.
+- **Download.** The zip is stored in 8 MiB parts as it arrives. Pressing the
+  button again resumes with `Range: bytes=N-`: a 206 carries on, a 200 starts from
+  zero, and a 206 from another offset is an error. The whole zip is then hashed,
+  zip.js unpacks it (its web workers off, because `worker-src` is `'self'`) under
+  the URLs `?base=librequake` fetches, and `librequake/manifest.json` is written
+  last, so an unpack that stops part way leaves nothing used.
+- **Storage.** `navigator.storage.estimate()` must show room for the rest of the
+  zip and the unpacked files (365 MB for full) before anything is fetched, and the
+  page asks for persistent storage when the download starts. The browser may
+  still evict it, and the launcher then offers it again.
+- **Hosting.** GitHub's release downloads can't be fetched by a page: their
+  redirect has no `Access-Control-Allow-Origin`. So the game's own origin serves
+  `static/librequake/<version>/` from an R2 bucket, through the Worker in
+  `apps/edge/librequake/` on a route in front of the client Worker, and the
+  download is same-origin. Another host would need that header for the game's
+  origin, and `Access-Control-Expose-Headers: Content-Range`; without it a resume
+  is trusted and the hash check catches a bad one. `tools/client-build/build.js`
+  denies `static/librequake/`.
+
+LibreQuake's `lq_e1m1` looks dark in Icaro too: its own lightmaps are dark.
 
 ## Features
 
@@ -60,10 +109,11 @@ browser selects it with `?base=librequake`. How it is downloaded is on
 | Mission packs and Quoth | id, QS | done | |
 | 2021 rerelease and Dimension of the Machine | IW | partial | `?base=rerelease`; the gaps are below |
 | A game chosen by its content | Icaro | done | |
+| The portal game: two portals a player opens on walls, floors and ceilings (`content/portal/`) | FTEQW, Icaro | partial | placing, pairing and closing them, players passing through, predicted at any ping, and the far side drawn through each, are done; objects don't pass, and there are no sounds, no crosshair and no touch or gamepad input for the second portal; see Open issues |
 | A fork's game directory, built and deployed over the base | Icaro | done | [client README](../../apps/edge/client/README.md#a-forks-game-directory) |
-| A game's own title, description, address, share card, icons and contact, from `icaro.json` | Icaro | done | the engine's settings are checked but not read: the launcher and room menu stay Icaro's ([client README](../../apps/edge/client/README.md#the-games-own-page-icarojson)) |
+| A game's own title, description, address, share card, icons, contact, lobby, first map, player counts and room menu, and its name on the launcher, from `icaro.json` | Icaro | done | the touch buttons are on [mobile](mobile.md#a-games-buttons); `source` is checked but not read ([client README](../../apps/edge/client/README.md#the-games-own-page-icarojson)) |
 | Adding a game for Icaro's base in Options, Game data | Icaro | missing | the panel takes only mods of id's data |
-| The browser and game server take the game from their caller | Icaro | missing | needed to [ship a game](../design/shipping-a-game.md); the headless host already does |
+| The browser and game server take the game from their caller | Icaro | partial | `engineStart` and `roomServerMain` take a `GameChoice`, as the headless host does; the page's server Worker finds the server half by name in `server_games.ts`, and the launcher's LibreQuake wording is Icaro's |
 
 ### The 2021 rerelease
 
@@ -76,7 +126,7 @@ runs its content, so Ironwail is the reference.
 | Bots | missing | the design waits for a decision on the parts it had to guess |
 | ctf's team prompt (`ex_prompt`) | missing | ctf asks `checkextension` first, then falls back to a message and impulses 1 and 2 or jump |
 | ctf's score display (`ctfscores`) | missing | ctf sends the command, and Icaro doesn't know it. FTEQW has it, and Ironwail doesn't. It is the only way a client hears the team captures, so players see a capture only as frags. Whether to ignore it or draw a scoreboard is undecided |
-| ctf's team pick and grapple switch in a room | missing | they are `teamplay` bits 1024 and 2048, and the menu and the game server offer only the ordinary values. A browser host can type `teamplay 1025` in the console (unchecked) |
+| ctf's team pick and grapple switch in a room | missing | they are `teamplay` bits 1024 (team pick) and 2048 (no grapple), and the menu and the game server offer only the ordinary values. A browser host can type `teamplay 1025` in the console, and a guest then picks a team (desktop Chromium, 21 December 2026) |
 | `mg3`'s Laser Cannon and Mjolnir on the status bar | missing | as in Ironwail's classic bar |
 | `mg3` over original id1 data turns `scr_usekfont` on | missing | Ironwail does; the rerelease's own config does it already |
 | The episode list in `mapdb.json` | missing | the file only identifies the pak |
@@ -128,23 +178,37 @@ Still Quake's, whichever module runs:
 - The room menu wants episodes, so Icaro's module has one, "All levels".
 - `maps` leaves out maps of 32 KB or less, as QuakeSpasm does, so a game's small
   maps are missed.
-- A fork must edit the launcher's wording and the LibreQuake installer.
+- A fork must edit the launcher's LibreQuake wording and installer.
+
+The portal game:
+
+- Players only go through; objects stop at a portal ([server](server.md)).
+- No sounds for firing or a failed shot, and no crosshair showing which portals
+  are open, which would need a client program of its own
+  ([QuakeC](quakec.md#portals)).
+- The second portal is `+button3` (`+use`), which `autoexec.cfg` binds to the
+  right mouse button and `q`. The touch overlay has no button for it and a
+  gamepad no default bind; a WebXR grip sends `+use`.
+- Not tested: refusing the sky, and the check for solid behind a world wall
+  thinner than 8 units; the test room has neither. (unchecked)
 
 Not tested:
 
 - Third-party Copper and Quoth maps; any mod played past its first seconds;
   a rerelease finale. (unchecked)
-- ctf in a browser-hosted room, a carrier fragged by an enemy, and a dropped
-  flag left to return by itself. (unchecked)
-- Joining a room from the menu during a LibreQuake game, and a player with
-  LibreQuake lite joining a room on `start`, whose map differs from the full
-  release's. (unchecked)
+- ctf flags, captures and the grapple in a browser-hosted room, and a flag carrier
+  fragged by an enemy. (unchecked) Hosting, joining and picking a team work in such
+  a room, and a dropped flag returns by itself (headless, after the carrier's
+  `kill`; 21 December 2026).
+- A player with LibreQuake lite joining a room on `start`, whose map differs from
+  the full release's. (unchecked) Joining a room from the menu during a LibreQuake
+  game works (desktop Chromium, 21 December 2026).
 
 ## Decisions
 
 - A game stays in Quake's formats: QuakeC, BSP maps and Quake's fields. A
-  Hexen II profile is planned, and needs its own design first
-  ([protocol-design](../design/protocol-design.md)).
+  Hexen II profile is not planned: it doesn't serve link-shared multiplayer web
+  games (owner, 21 December 2026).
 - Games are written in QuakeC. A TypeScript game API was built and removed in
   December 2026.
 - A game module is part of the engine's build, not loaded from a pak.

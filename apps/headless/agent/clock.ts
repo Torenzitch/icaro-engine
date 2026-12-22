@@ -23,7 +23,9 @@ import {
   localServer,
   localServerLink,
 } from "../../../src/host/local_server.ts";
+import { netIsLocalClientSocket } from "../../../src/net/transports.ts";
 import { conSetAgentHook } from "../../../src/console/console.ts";
+import { clSetAgentPrintHook } from "../../../src/client/net/parse/svc.ts";
 import { scrSetAgentHook } from "../../../src/ui/screen/center_print.ts";
 import { scrState } from "../../../src/ui/screen_state.ts";
 import { clClampPitch } from "../../../src/client/input.ts";
@@ -40,6 +42,8 @@ import {
   agentMapName,
   type AgentMode,
   agentPushEvent,
+  agentRateAsked,
+  agentServerPrintHook,
   agentStore,
   setConPartial,
 } from "./types.ts";
@@ -131,7 +135,9 @@ export function agentAttach(mode: string = "realtime"): AgentMode {
     throw new Error('mode must be "realtime" or "lockstep"');
   }
 
+  if (mode === "lockstep") agentCheckRemote();
   conSetAgentHook(agentConsoleHook);
+  clSetAgentPrintHook(agentServerPrintHook);
   scrSetAgentHook(agentCenterHook);
 
   if (mode === "lockstep" && agentStore.mode !== "lockstep") {
@@ -168,6 +174,8 @@ export function agentDetach(): void {
   agentReleaseButtons();
   if (agentStore.mode === "lockstep") agentRestoreCvars();
   conSetAgentHook(null);
+  clSetAgentPrintHook(null);
+  agentRateAsked.length = 0;
   scrSetAgentHook(null);
   agentStore.mode = "off";
   inSetAgentDriven(false);
@@ -178,8 +186,8 @@ export function agentMode(): AgentMode {
 }
 
 // Tics stepped in lockstep since the first attach (map loads included). A
-// virtual clock built on it (apps/headless/agent_mcp.ts) advances exactly with the
-// game.
+// virtual clock built on it (apps/headless/mcp/session_child.ts) advances exactly
+// with the game.
 export function agentTics(): number {
   return agentStore.tics;
 }
@@ -207,10 +215,32 @@ function agentCheckUnlinkedWorker(): void {
   }
 }
 
+export const AGENT_REMOTE_SERVER =
+  "lockstep needs a local game: a server joined over the network keeps its " +
+  'own clock, so tics run past before it answers. Use attach("realtime").';
+// Joined over the network: with a linked Worker or without
+export function agentCheckRemote(): void {
+  if (
+    cls.state === ca_connected && cls.demoplayback === false &&
+    cls.netcon !== null && netIsLocalClientSocket(cls.netcon) === false
+  ) throw new Error(AGENT_REMOTE_SERVER);
+}
+
+// goto, use and attack. A server joined over the network refuses first:
+// attach("lockstep") would only say the same
+export function agentRequireLockstep(call: string): void {
+  agentCheckRemote();
+  if (agentStore.mode !== "lockstep") {
+    throw new Error(call + ' needs lockstep mode: attach("lockstep") first');
+  }
+}
+
 // One lockstep tic. The extra microsecond keeps the frame above
 // _Host_FilterTime's host_maxfps gate; host_framerate makes the game time
 // exactly one tic regardless.
 export async function agentTic(): Promise<void> {
+  agentCheckRemote(); // a connect made in lockstep
+  agentCheckCancel();
   const server = agentServerWorker();
   if (server === null) {
     agentCheckUnlinkedWorker();
@@ -221,6 +251,24 @@ export async function agentTic(): Promise<void> {
   }
   agentStore.tics++;
   agentStatEvents();
+}
+
+/** Thrown at the next tic of a call that agentCancel stopped */
+export const AGENT_CANCELLED = "cancelled";
+
+/**
+ * Asks the call running to stop at its next tic (step, goto, attack; a
+ * realtime step at its next wait), with AGENT_CANCELLED. The game stays where
+ * that tic left it. agentCancel(false) withdraws the ask, as before a call.
+ */
+export function agentCancel(on = true): void {
+  agentStore.cancel = on;
+}
+
+export function agentCheckCancel(): void {
+  if (agentStore.cancel === false) return;
+  agentStore.cancel = false;
+  throw new Error(AGENT_CANCELLED);
 }
 
 // Let promises and fetches (map loads) settle. A MessageChannel task is not

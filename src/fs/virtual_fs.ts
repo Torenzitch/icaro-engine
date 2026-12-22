@@ -23,6 +23,7 @@ import {
   decodeLatin1,
   GAME_MODULE_FILE,
   isPack,
+  isPakFormatError,
   loadPackFile,
   type LoadPackOptions,
   LOOSE_LISTING_FILE,
@@ -36,7 +37,8 @@ import {
   validatePack,
 } from "./pak_format.ts";
 import { type PakFileRead } from "../platform/ports/audio_port.ts";
-import { COM_GAMEDIR_NAME } from "../platform/sys.ts";
+import { COM_GAMEDIR_NAME, sysIsFatalError } from "../platform/sys.ts";
+import { ByteSource, isDiskNotFound, isFallbackPage } from "./byte_source.ts";
 import {
   canReadBlobSync,
   COM_LAZY_PAK_SIZE,
@@ -45,6 +47,7 @@ import {
   fetchPakEntries,
   isPakEntryDeferred,
   isPakModel,
+  MIN_MAP_SIZE,
   openBlobPak,
   openLazyPack,
   type PakFetchFn,
@@ -168,20 +171,31 @@ interface GameDirEntry {
   listed: boolean;
 }
 
-/**
- * C: `searchpath_t`, a pak (`pack`) or a game directory's loose files
- * (`gamedir`; `pack` `null`).
- * @see Quakespasm-Spiked Quake/common.c searchpath_t
- */
-interface SearchPathEntry {
-  pack: Pack | null;
+/** A pak in the search path. */
+interface PakSearchPath {
+  kind: "pak";
+  pack: Pack;
   path: string | null;
   pathId: number;
-  gamedir: GameDirEntry | null;
 }
+
+/** A game directory's loose files in the search path. */
+interface GamedirSearchPath {
+  kind: "gamedir";
+  gamedir: GameDirEntry;
+  path: string | null;
+  pathId: number;
+}
+
+/**
+ * C: `searchpath_t`, a pak or a game directory's loose files.
+ * @see Quakespasm-Spiked Quake/common.c searchpath_t
+ */
+type SearchPathEntry = PakSearchPath | GamedirSearchPath;
 
 /** A game directory's loose file that wins a lookup. */
 interface FoundLooseEntry {
+  kind: "gamedir";
   gamedir: GameDirEntry;
   /** Its entry, or `null` for a file found on disk (read at `path`). */
   entry: LooseEntry | null;
@@ -194,7 +208,9 @@ interface PackIndexCache {
   index: Map<string, Packfile>;
 }
 
+/** A pak entry that wins a lookup. */
 interface FoundPackEntry {
+  kind: "pak";
   pack: Pack;
   file: Packfile;
   pathId: number;
@@ -203,6 +219,8 @@ interface FoundPackEntry {
 interface FetchPakResult {
   pack: Pack | null;
   missing: boolean;
+  /** Why a pak that is there could not be read, when it is not a pak. */
+  reason?: string;
 }
 
 // Loose files asked for when a web server gives a game directory no listing
@@ -220,10 +238,6 @@ const LOOSE_FETCHES = 8;
 
 // A name that could leave its directory on disk
 const UNSAFE_LOOSE_NAME = /(^|[/\\])\.\.([/\\]|$)|^[/\\]|:/;
-
-// QuakeSpasm/Ironwail host_cmd.c ExtraMaps_Init: pak entries of 32 KiB or less
-// are item models, not maps.
-const MIN_MAP_SIZE = 32 * 1024;
 
 function noopPrint(_fmt: string, ..._args: unknown[]): void {}
 
@@ -243,25 +257,16 @@ async function defaultReadBody(
   return buffer;
 }
 
-function diskFileExists(path: string): boolean {
-  try {
-    return Deno.statSync(path).isFile;
-  } catch {
-    return false;
-  }
+/** What a failed pak request says: its status, and its text when it has one. */
+function httpFailure(response: Response): string {
+  return "HTTP " + response.status +
+    (response.statusText !== "" ? " " + response.statusText : "");
 }
 
-function diskDirExists(path: string): boolean {
-  try {
-    return Deno.statSync(path).isDirectory;
-  } catch {
-    return false;
-  }
-}
-
-/** Whether `url` names a file on this machine's disk (Deno, not a URL). */
-function isDiskPath(url: string): boolean {
-  return typeof Deno !== "undefined" && !/^https?:/.test(url);
+/** Whether `pack`'s entries are read synchronously (Deno, a Worker). */
+function readsSync(pack: Pack): boolean {
+  const reader = pack.reader;
+  return reader !== null && reader.readSync !== null;
 }
 
 // The map a file of maps/ goes with: maps/<name>@<crc>.ent too
@@ -279,19 +284,29 @@ function isLooseDeferred(name: string, size: number): boolean {
     LOOSE_DEFERRED_EXTENSIONS.some((ext) => name.endsWith(ext));
 }
 
+/** A `LOOSE_LISTING_FILE` body. */
+interface LooseListing {
+  /** `[name, size]` pairs. */
+  files: [string, number][];
+  /** `files` names every pak of the directory. */
+  allPaks: boolean;
+}
+
 /**
- * The `[name, size]` pairs of a `LOOSE_LISTING_FILE` body, or `null` when it
- * isn't one (a web server's page for a missing file, say).
+ * The listing a `LOOSE_LISTING_FILE` body holds, or `null` when it isn't one
+ * (a web server's page for a missing file, say).
  */
-function parseLooseListing(text: string): [string, number][] | null {
+function parseLooseListing(text: string): LooseListing | null {
   let json: unknown;
   try {
     json = JSON.parse(text);
   } catch {
     return null;
   }
-  if (json === null || typeof json !== "object") return null;
-  const files = (json as { files?: unknown }).files;
+  if (json === null || typeof json !== "object" || !("files" in json)) {
+    return null;
+  }
+  const files = json.files;
   if (!Array.isArray(files)) return null;
   const out: [string, number][] = [];
   for (const row of files) {
@@ -303,7 +318,8 @@ function parseLooseListing(text: string): [string, number][] | null {
       out.push([row[0], row[1]]);
     }
   }
-  return out;
+  const allPaks = "allPaks" in json && json.allPaks === true;
+  return { files: out, allPaks };
 }
 
 /**
@@ -345,7 +361,11 @@ export class PakFileSystem {
   readonly #warnedUnfetched = new Set<string>();
   readonly #pendingFetches = new Map<Packfile, Promise<Uint8Array>>();
   readonly #pendingLoose = new Map<LooseEntry, Promise<Uint8Array | null>>();
+  // The reused results of a lookup (`#locate`, `#findPackFile`): the next
+  // lookup overwrites them, so a caller copies the fields it needs before any
+  // `await`. They are not allocated per call.
   readonly #foundLoose: FoundLooseEntry = {
+    kind: "gamedir",
     gamedir: {
       dir: "",
       pathId: 0,
@@ -358,6 +378,7 @@ export class PakFileSystem {
   };
   readonly #packIndexes = new WeakMap<Pack, PackIndexCache>();
   readonly #foundScratch: FoundPackEntry = {
+    kind: "pak",
     pack: new Pack(),
     file: new Packfile(),
     pathId: 0,
@@ -376,6 +397,7 @@ export class PakFileSystem {
     | undefined;
   readonly #packOptions: LoadPackOptions;
   readonly #fetchFn: PakFetchFn | undefined;
+  readonly #bytes: ByteSource;
   readonly #takePrefetched: (
     url: string,
     onProgress?: ComProgress,
@@ -391,40 +413,26 @@ export class PakFileSystem {
 
   /** Constructs a new isolated `PakFileSystem` instance with optional hooks. */
   constructor(options: PakFileSystemOptions = {}) {
-    this.#conPrintf = options.conPrintf !== undefined ?
-      options.conPrintf :
-      noopPrint;
-    this.#sysPrintf = options.sysPrintf !== undefined ?
-      options.sysPrintf :
-      noopPrint;
+    this.#conPrintf = options.conPrintf ?? noopPrint;
+    this.#sysPrintf = options.sysPrintf ?? noopPrint;
     this.#fatalErrorFn = options.fatalError;
     this.#fetchFn = options.fetchFn;
-    this.#takePrefetched = options.takePrefetched !== undefined ?
-      options.takePrefetched :
-      () => null;
-    this.#readBody = options.readBody !== undefined ?
-      options.readBody :
-      defaultReadBody;
-    this.#isBasePakUrl = options.isBasePakUrl !== undefined ?
-      options.isBasePakUrl :
-      () => false;
-    this.#isValidGameDir = options.isValidGameDir !== undefined ?
-      options.isValidGameDir :
-      (name: string) => COM_GAMEDIR_NAME.test(name);
+    this.#bytes = new ByteSource(
+      (url, init) => this.#fetch(url, init),
+      (url) => this.#userFiles.get(url),
+    );
+    this.#takePrefetched = options.takePrefetched ?? (() => null);
+    this.#readBody = options.readBody ?? defaultReadBody;
+    this.#isBasePakUrl = options.isBasePakUrl ?? (() => false);
+    this.#isValidGameDir = options.isValidGameDir ??
+      ((name: string) => COM_GAMEDIR_NAME.test(name));
     this.#getModifiedFn = options.getModified;
     this.#setModifiedFn = options.setModified;
-    this.#looseFileBasePaths = options.looseFileBasePaths !== undefined ?
-      options.looseFileBasePaths.slice() :
+    this.#looseFileBasePaths = options.looseFileBasePaths?.slice() ??
       ["static/"];
-    this.#lazyPakSize = options.lazyPakSize !== undefined ?
-      options.lazyPakSize :
-      COM_LAZY_PAK_SIZE;
-    this.#userPaks = options.userPaks !== undefined ?
-      options.userPaks :
-      new Map<string, Blob>();
-    this.#userFiles = options.userFiles !== undefined ?
-      options.userFiles :
-      new Map<string, Blob>();
+    this.#lazyPakSize = options.lazyPakSize ?? COM_LAZY_PAK_SIZE;
+    this.#userPaks = options.userPaks ?? new Map<string, Blob>();
+    this.#userFiles = options.userFiles ?? new Map<string, Blob>();
     this.#wildPaks = options.wildPaks ?? (() => true);
     this.#packOptions = {
       onModified: () => this.#setModified(true),
@@ -452,6 +460,22 @@ export class PakFileSystem {
       this.#fatalErrorFn(message, code);
     }
     throw new PakError(code, message);
+  }
+
+  /**
+   * `#fetch` of a pak. A request that fails outright (offline, refused) is
+   * not a missing pak, and is not Sys_Error either (C has no network), so it
+   * still escapes, but with the pak's name.
+   */
+  async #fetchPak(url: string, init?: RequestInit): Promise<Response> {
+    try {
+      return await this.#fetch(url, init);
+    } catch (e) {
+      throw new Error(
+        "Failed to fetch " + url + ": " + String(comErrorMessage(e)),
+        { cause: e },
+      );
+    }
   }
 
   #fetch(url: string, init?: RequestInit): Promise<Response> {
@@ -496,7 +520,7 @@ export class PakFileSystem {
   #findPackFile(search: string, maxPathId = Infinity): FoundPackEntry | null {
     for (let i = 0; i < this.#searchpaths.length; i++) {
       const entry = this.#searchpaths[i];
-      if (entry.pack === null || entry.pathId > maxPathId) continue;
+      if (entry.kind !== "pak" || entry.pathId > maxPathId) continue;
       const file = this.#getPackIndex(entry.pack).get(search);
       if (file !== undefined) {
         this.#foundScratch.pack = entry.pack;
@@ -522,7 +546,7 @@ export class PakFileSystem {
     }
     if (gamedir.disk === false || UNSAFE_LOOSE_NAME.test(name)) return false;
     const path = gamedir.dir + name;
-    if (diskFileExists(path) === false) return false;
+    if (this.#bytes.stat(path)?.isFile !== true) return false;
     this.#foundLoose.gamedir = gamedir;
     this.#foundLoose.entry = null;
     this.#foundLoose.path = path;
@@ -541,13 +565,12 @@ export class PakFileSystem {
   ): FoundPackEntry | FoundLooseEntry | null {
     for (let i = 0; i < this.#searchpaths.length; i++) {
       const entry = this.#searchpaths[i];
-      if (entry.gamedir !== null) {
+      if (entry.kind === "gamedir") {
         if (this.#findLoose(entry.gamedir, search, name)) {
           return this.#foundLoose;
         }
         continue;
       }
-      if (entry.pack === null) continue;
       const file = this.#getPackIndex(entry.pack).get(search);
       if (file !== undefined) {
         this.#foundScratch.pack = entry.pack;
@@ -565,12 +588,8 @@ export class PakFileSystem {
     const entry = found.entry;
     if (entry === null) {
       // On disk: read now, as C opens it, so a file written since is current
-      try {
-        const data = Deno.readFileSync(found.path);
-        return { data, size: data.length, pathId };
-      } catch {
-        return null;
-      }
+      const data = this.#bytes.readDiskSync(found.path);
+      return data === null ? null : { data, size: data.length, pathId };
     }
     if (entry.data === null && entry.blob !== null && canReadBlobSync()) {
       try {
@@ -602,19 +621,14 @@ export class PakFileSystem {
 
   /** A pak entry's bytes, or `null` while a lazily opened pak's isn't fetched. */
   #readPackEntry(pack: Pack, file: Packfile): Uint8Array | null {
-    if (pack.data !== null && pack.data !== undefined) {
+    if (pack.data !== null) {
       return new Uint8Array(pack.data, file.filepos, file.filelen);
     }
-    if (file.data !== null && file.data !== undefined) return file.data;
+    if (file.data !== null) return file.data;
     // Deno and a browser's Worker read a lazily opened pak synchronously, and
     // keep the bytes until releaseOtherMaps
     const reader = pack.reader;
-    if (
-      reader !== null &&
-      reader !== undefined &&
-      reader.readSync !== null &&
-      reader.readSync !== undefined
-    ) {
+    if (reader !== null && reader.readSync !== null) {
       try {
         file.data = reader.readSync(file.filepos, file.filelen);
       } catch (e) {
@@ -622,7 +636,7 @@ export class PakFileSystem {
         this.#conPrintf(
           "Couldn't read %s from %s: %s\n",
           file.name,
-          pack.filename ?? "",
+          pack.filename,
           comErrorMessage(e),
         );
         return null;
@@ -665,12 +679,8 @@ export class PakFileSystem {
       let bytes: Uint8Array;
       if (prefetched !== null) {
         bytes = new Uint8Array(prefetched);
-      } else if (typeof Deno !== "undefined" && !/^https?:/.test(url)) {
-        bytes = await Deno.readFile(url);
       } else {
-        const response = await this.#fetch(url);
-        if (!response.ok) throw new Error("HTTP " + response.status);
-        bytes = new Uint8Array(await response.arrayBuffer());
+        bytes = await this.#bytes.readWhole(url);
       }
 
       const problem = validatePack(bytes);
@@ -684,7 +694,7 @@ export class PakFileSystem {
         // ArrayBuffer from the caller's buffer.
         const pack = this.loadPackFile("engine.pak", bytes.slice().buffer);
         // Last: below everything, whatever was added before
-        this.#searchpaths.push({ pack, path: url, pathId: 0, gamedir: null });
+        this.#searchpaths.push({ kind: "pak", pack, path: url, pathId: 0 });
       } finally {
         this.#setModified(modified);
       }
@@ -708,7 +718,7 @@ export class PakFileSystem {
     pathId: number = ++this.#lastPathId,
     path: string | null = null,
   ): void {
-    this.#searchpaths.unshift({ pack, path, pathId, gamedir: null });
+    this.#searchpaths.unshift({ kind: "pak", pack, path, pathId });
   }
 
   /**
@@ -723,7 +733,7 @@ export class PakFileSystem {
     const search = filename.toLowerCase();
 
     const found = this.#locate(search, filename);
-    if (found !== null && "gamedir" in found) {
+    if (found !== null && found.kind === "gamedir") {
       return this.#readFoundLoose(found, search);
     }
 
@@ -745,7 +755,7 @@ export class PakFileSystem {
         this.#conPrintf(
           "Warning: %s is in %s but was not fetched\n",
           search,
-          pack.filename ?? "",
+          pack.filename,
         );
       }
 
@@ -769,7 +779,7 @@ export class PakFileSystem {
     const search = filename.toLowerCase();
     const found = this.#locate(search, filename);
     if (found !== null) {
-      return "gamedir" in found ? found.gamedir.pathId : found.pathId;
+      return found.kind === "gamedir" ? found.gamedir.pathId : found.pathId;
     }
     return this.#virtualFiles.has(search) ? 0 : -1;
   }
@@ -813,9 +823,9 @@ export class PakFileSystem {
   baseIsOwnData(): boolean {
     // pak0 is the last of the base's: later paks are unshifted before it
     for (let i = this.#searchpaths.length - 1; i >= 0; i--) {
-      const { pack, pathId } = this.#searchpaths[i];
-      if (pathId !== BASE_PATH_ID || pack === null) continue;
-      return this.#getPackIndex(pack).has(GAME_MODULE_FILE);
+      const search = this.#searchpaths[i];
+      if (search.pathId !== BASE_PATH_ID || search.kind !== "pak") continue;
+      return this.#getPackIndex(search.pack).has(GAME_MODULE_FILE);
     }
     return false;
   }
@@ -829,8 +839,9 @@ export class PakFileSystem {
     const dir = gamedir + "/";
     const search = name.toLowerCase();
 
-    for (const { pack, pathId } of this.#searchpaths) {
-      if (pack === null) continue;
+    for (const row of this.#searchpaths) {
+      if (row.kind !== "pak") continue;
+      const { pack, pathId } = row;
       if (!this.#gamedirs.some((g) => g.pathId === pathId && g.dir === dir)) {
         continue;
       }
@@ -839,16 +850,14 @@ export class PakFileSystem {
       if (file === undefined) continue;
 
       return async () => {
-        if (pack.data !== null && pack.data !== undefined) {
+        if (pack.data !== null) {
           return new Uint8Array(
             new Uint8Array(pack.data, file.filepos, file.filelen),
           );
         }
-        if (file.data !== null && file.data !== undefined) {
-          return new Uint8Array(file.data);
-        }
+        if (file.data !== null) return new Uint8Array(file.data);
         const reader = pack.reader;
-        if (reader === null || reader === undefined) {
+        if (reader === null) {
           throw new PakError("not_lazy", "not a lazily opened pak");
         }
         return new Uint8Array(await reader.read(file.filepos, file.filelen));
@@ -856,6 +865,16 @@ export class PakFileSystem {
     }
 
     return null;
+  }
+
+  /**
+   * Whether the web server listed the loose files of the mounted game
+   * directory `gamedir` (no trailing slash): one `gameDirHasLoose` doesn't know
+   * of there needn't be asked for.
+   */
+  gameDirListed(gamedir: string): boolean {
+    const dir = this.#gameDirAt(gamedir + "/");
+    return dir !== null && dir.listed;
   }
 
   /**
@@ -888,11 +907,12 @@ export class PakFileSystem {
     };
 
     for (let i = 0; i < this.#searchpaths.length; i++) {
-      const { pack, gamedir } = this.#searchpaths[i];
-      if (gamedir !== null) {
-        for (const [name, entry] of gamedir.files) add(name, entry.size);
+      const row = this.#searchpaths[i];
+      if (row.kind === "gamedir") {
+        for (const [name, entry] of row.gamedir.files) add(name, entry.size);
+        continue;
       }
-      if (pack === null) continue;
+      const pack = row.pack;
       for (let j = 0; j < pack.files.length; j++) {
         add(pack.files[j].name, pack.files[j].filelen);
       }
@@ -951,16 +971,16 @@ export class PakFileSystem {
       pack: string | null,
     ) => void,
   ): void {
-    for (const { pack, gamedir, pathId } of this.#searchpaths) {
-      const dirName = this.#gameDirNameOf(pathId);
-      if (gamedir !== null) {
-        for (const [name, entry] of gamedir.files) {
+    for (const row of this.#searchpaths) {
+      const dirName = this.#gameDirNameOf(row.pathId);
+      if (row.kind === "gamedir") {
+        for (const [name, entry] of row.gamedir.files) {
           visit(name, entry.size, dirName, null);
         }
+        continue;
       }
-      if (pack === null) continue;
-      const packName = comSkipPath(pack.filename ?? "");
-      for (const file of pack.files) {
+      const packName = comSkipPath(row.pack.filename);
+      for (const file of row.pack.files) {
         visit(file.name, file.filelen, dirName, packName);
       }
     }
@@ -983,12 +1003,12 @@ export class PakFileSystem {
         { gamedir: "", pack: null } :
         null;
     }
-    if ("gamedir" in found) {
+    if (found.kind === "gamedir") {
       return { gamedir: this.#gameDirNameOf(found.gamedir.pathId), pack: null };
     }
     return {
       gamedir: this.#gameDirNameOf(found.pathId),
-      pack: comSkipPath(found.pack.filename ?? ""),
+      pack: comSkipPath(found.pack.filename),
     };
   }
 
@@ -999,12 +1019,12 @@ export class PakFileSystem {
   searchPathLines(): string[] {
     const lines: string[] = [];
     for (const search of this.#searchpaths) {
-      const pack = search.pack;
-      if (pack === null) {
+      if (search.kind === "gamedir") {
         lines.push(search.path ?? "");
         continue;
       }
-      const label = search.path !== null ? search.path : (pack.filename ?? "");
+      const pack = search.pack;
+      const label = search.path !== null ? search.path : pack.filename;
       lines.push(label + " (" + pack.files.length + " files)");
     }
     for (const basePath of this.#looseFileBasePaths) {
@@ -1017,9 +1037,14 @@ export class PakFileSystem {
   mounts(): PakMountsSnapshot {
     const packs: PakMountInfo[] = [];
     const searchpath: PakSearchPathInfo[] = [];
-    for (const { pack, path, pathId } of this.#searchpaths) {
-      searchpath.push({ pack, path, pathId });
-      if (pack !== null) packs.push({ pack, path, pathId });
+    for (const row of this.#searchpaths) {
+      const { path, pathId } = row;
+      if (row.kind === "gamedir") {
+        searchpath.push({ pack: null, path, pathId });
+        continue;
+      }
+      searchpath.push({ pack: row.pack, path, pathId });
+      packs.push({ pack: row.pack, path, pathId });
     }
     return {
       packs,
@@ -1037,11 +1062,11 @@ export class PakFileSystem {
   fileSource(filename: string): string | null {
     const search = filename.toLowerCase();
     const found = this.#locate(search, filename);
-    if (found !== null && "gamedir" in found) return found.path;
+    if (found !== null && found.kind === "gamedir") return found.path;
     if (found !== null) {
       for (const entry of this.#searchpaths) {
-        if (entry.pack === found.pack) {
-          return entry.path ?? found.pack.filename ?? "";
+        if (entry.kind === "pak" && entry.pack === found.pack) {
+          return entry.path ?? found.pack.filename;
         }
       }
     }
@@ -1072,10 +1097,10 @@ export class PakFileSystem {
 
     const baseId = this.#gamedirs.length > 0 ? this.#gamedirs[0].pathId : -1;
     for (const search of this.#searchpaths) {
-      if (search.gamedir !== null) {
+      if (search.kind === "gamedir") {
         for (const name of search.gamedir.files.keys()) add(name, false);
+        continue;
       }
-      if (search.pack === null) continue;
       for (const file of search.pack.files) {
         if (file.filelen > minSize) {
           add(file.name, search.pathId === baseId);
@@ -1090,13 +1115,8 @@ export class PakFileSystem {
       for (const url of this.#userFiles.keys()) {
         if (url.startsWith(prefix)) add(url.substring(prefix.length), false);
       }
-      if (typeof Deno === "undefined") continue;
-      try {
-        for (const entry of Deno.readDirSync(basePath + "maps")) {
-          if (entry.isFile) add("maps/" + entry.name, false);
-        }
-      } catch {
-        // no such directory
+      for (const name of this.#bytes.list(basePath + "maps", "file")) {
+        add("maps/" + name, false);
       }
     }
 
@@ -1152,15 +1172,7 @@ export class PakFileSystem {
 
     // QuakeSpasm host_cmd.c Modlist_Init: any directory, "don't bother
     // testing for pak files / progs.dat"
-    if (isDiskPath(basedir)) {
-      try {
-        for (const entry of Deno.readDirSync(basedir)) {
-          if (entry.isDirectory) add(entry.name);
-        }
-      } catch {
-        // no such directory
-      }
-    }
+    for (const name of this.#bytes.list(basedir, "dir")) add(name);
 
     const keys = [...dirs.keys()].sort();
     const out: string[] = [];
@@ -1204,19 +1216,22 @@ export class PakFileSystem {
       }
     }
 
-    if (isDiskPath(dir)) return diskDirExists(path);
+    if (this.#bytes.isDisk(dir)) {
+      return this.#bytes.stat(path)?.isDirectory === true;
+    }
 
     const mounted = this.#gameDirAt(dir);
     if (mounted !== null && mounted.listed) return true;
 
+    // before the paks: a folder with a listing needs no pak asked for
+    if (await this.#fetchLooseListing(dir) !== null) return true;
     for (const name of ["pak0.pak", "PAK0.PAK"]) {
       const head = await this.#probeHead(dir + name);
       if (head !== null && isPack(head)) return true;
     }
-    if (await this.#fetchLooseListing(dir) !== null) return true;
     const progs = await this.#probeHead(dir + "progs.dat");
-    // A host returning an HTML fallback page (200 OK) has no such file
-    return progs !== null && progs.length > 0 && progs[0] !== 0x3c;
+    // A host returning a fallback page (200 OK) has no such file
+    return progs !== null && !isFallbackPage(null, progs);
   }
 
   /** The first bytes of `url` (a Range request), or `null` if it fails. */
@@ -1237,10 +1252,10 @@ export class PakFileSystem {
   }
 
   /**
-   * The web server's listing of `dir`'s loose files (`LOOSE_LISTING_FILE`),
+   * The web server's listing of `dir`'s files (`LOOSE_LISTING_FILE`),
    * or `null` when it has none.
    */
-  async #fetchLooseListing(dir: string): Promise<[string, number][] | null> {
+  async #fetchLooseListing(dir: string): Promise<LooseListing | null> {
     try {
       const response = await this.#fetch(dir + LOOSE_LISTING_FILE);
       if (!response.ok) return null;
@@ -1295,12 +1310,10 @@ export class PakFileSystem {
   /** Whether `filename` is in a pak whose bytes `ensureFile` has yet to read. */
   isUnfetched(filename: string): boolean {
     const found = this.#locate(filename.toLowerCase(), filename);
-    if (found === null || "gamedir" in found) return false;
+    if (found === null || found.kind === "gamedir") return false;
     const { pack, file } = found;
     const reader = pack.reader;
-    return reader !== null && reader !== undefined &&
-      (reader.readSync === null || reader.readSync === undefined) &&
-      (file.data === null || file.data === undefined);
+    return reader !== null && reader.readSync === null && file.data === null;
   }
 
   /**
@@ -1314,14 +1327,14 @@ export class PakFileSystem {
     const search = filename.toLowerCase();
     const found = this.#locate(search, filename);
     if (found === null) return null;
-    if (!("gamedir" in found)) {
+    if (found.kind === "pak") {
       // copied out: #locate's result is reused by the next lookup
       const pack = found.pack;
       const file = found.file;
       const data = this.#readPackEntry(pack, file);
       if (data !== null) return data.subarray(0, n);
       const reader = pack.reader;
-      if (reader === null || reader === undefined) return null;
+      if (reader === null) return null;
       // all of it, if that is all there is to read
       if (file.filelen <= n) {
         if (!await this.#ensureOneFile(filename)) return null;
@@ -1358,20 +1371,26 @@ export class PakFileSystem {
     }
   }
 
-  /** Drops the bytes of on-demand sounds, models and maps, and map sidecars. */
+  /**
+   * Drops the bytes of on-demand sounds, models and maps, and of the map
+   * sidecars `ensureFile` fetches again (`.lit`, `.ent`, `.nav`). A `.vis`
+   * isn't one of those: it is read when the pak is mounted, nothing fetches it
+   * again, and the next load of its map needs it.
+   */
   releaseDecoded(): void {
-    for (const { pack } of this.#searchpaths) {
-      if (pack === null) continue;
-      for (const file of pack.files) {
+    for (const row of this.#searchpaths) {
+      if (row.kind !== "pak") continue;
+      for (const file of row.pack.files) {
         if (file.data === null) continue;
         if (file.onDemand) {
           file.data = null;
           continue;
         }
+        if (!isPakEntryDeferred(file.name, file.filelen)) continue;
         const map = file.name.startsWith("maps/") ? mapOf(file.name) : null;
         if (map === null) continue;
         const found = this.#locate(map, map);
-        if (found !== null && !("gamedir" in found) && found.file.onDemand) {
+        if (found !== null && found.kind === "pak" && found.file.onDemand) {
           file.data = null;
         }
       }
@@ -1386,14 +1405,17 @@ export class PakFileSystem {
   keepModels(): Promise<void> | null {
     if (this.#keepingModels !== null) return this.#keepingModels;
     const wanted: [PakReader, Packfile[]][] = [];
-    for (const { pack } of this.#searchpaths) {
-      if (pack === null) continue;
+    for (const row of this.#searchpaths) {
+      if (row.kind !== "pak") continue;
+      const pack = row.pack;
+      const reader = pack.reader;
+      if (reader === null) continue;
       const models = pack.files.filter((f) => f.onDemand && isPakModel(f.name));
       if (models.length === 0) continue;
       // before the reads: a level's releaseDecoded leaves them alone, and a
       // pak that can't be read is not tried again
       for (const file of models) file.onDemand = false;
-      wanted.push([pack.reader!, models]);
+      wanted.push([reader, models]);
     }
     if (wanted.length === 0) return null;
     this.#keepingModels = this.#readKeptModels(wanted);
@@ -1443,14 +1465,14 @@ export class PakFileSystem {
     const search = filename.toLowerCase();
     const found = this.#locate(search, filename);
     if (found === null) return null;
-    if ("gamedir" in found) {
+    if (found.kind === "gamedir") {
       const entry = found.entry;
       return entry !== null && isLooseDeferred(search, entry.size) ?
         entry :
         null;
     }
     const { pack, file } = found;
-    return pack.reader !== null && pack.reader !== undefined &&
+    return pack.reader !== null &&
         (file.onDemand || isPakEntryDeferred(file.name, file.filelen)) ?
       file :
       null;
@@ -1472,10 +1494,10 @@ export class PakFileSystem {
         this.releaseFile(name);
       }
     };
-    for (const { pack } of this.#searchpaths) {
-      if (pack === null) continue;
-      const sync = pack.reader !== null && pack.reader !== undefined &&
-        pack.reader.readSync !== null && pack.reader.readSync !== undefined;
+    for (const row of this.#searchpaths) {
+      if (row.kind !== "pak") continue;
+      const pack = row.pack;
+      const sync = readsSync(pack);
       for (const file of pack.files) {
         if (sync) file.data = null;
         else release(file.name, file);
@@ -1518,35 +1540,70 @@ export class PakFileSystem {
   async #ensureNavFile(filename: string): Promise<void> {
     const navname = kexNavFileName(filename);
     if (navname === null) return;
-    const found = this.#locate(navname, navname);
-    if (found === null) return;
-    if ("gamedir" in found) {
-      if (found.entry === null) return;
-    } else if (
-      found.pack.reader !== null &&
-      found.pack.reader !== undefined &&
-      found.pack.reader.readSync !== null &&
-      found.pack.reader.readSync !== undefined
-    ) {
-      return; // Deno reads from disk when svLoadNav asks
-    }
-    await this.#ensureOneFile(navname);
+    await this.#ensureCompanion(navname, null);
   }
 
+  /**
+   * Fetches `name`, an optional file that goes with `beside` (a skybox's wind
+   * file and one of its faces), as a map's `.lit` goes with its map.
+   */
+  ensureCompanion(name: string, beside: string): Promise<void> {
+    return this.#ensureCompanion(name, beside.toLowerCase());
+  }
+
+  /**
+   * Fetches a map's companion `name` (`.lit`, `.nav`): a loose winner on disk
+   * and a pak winner read synchronously are read when asked for, and anything
+   * else is fetched. With no copy known, `probeBesideMap` (the map's name)
+   * has `name` asked for over HTTP unless the map is in a pak; `null` asks for
+   * nothing.
+   */
+  async #ensureCompanion(
+    name: string,
+    probeBesideMap: string | null,
+  ): Promise<void> {
+    const found = this.#locate(name.toLowerCase(), name);
+    if (found === null) {
+      if (probeBesideMap !== null && !this.#isInPak(probeBesideMap)) {
+        await this.#ensureOneFile(name);
+      }
+      return;
+    }
+    if (found.kind === "gamedir") {
+      if (found.entry === null) return; // read from disk when asked for
+    } else if (readsSync(found.pack)) {
+      return;
+    }
+    await this.#ensureOneFile(name);
+  }
+
+  /**
+   * Fetches a map's `.ent` overrides (`<name>.ent` and every `<name>@<crc>.ent`:
+   * the CRC of the map's entity lump isn't known before the map is read) that
+   * a pak holds or a game directory's listing or stored files name, each one's
+   * winning copy in search order. `.ent` is deferred, so nothing else reads
+   * them, and `loadExternalEntities` takes the `@<crc>` copy over the plain one
+   * wherever each is. Not in C.
+   * @see Quakespasm-Spiked Quake/gl_model.c Mod_LoadEntities
+   */
   async #ensureEntFiles(filename: string): Promise<void> {
     const search = filename.toLowerCase();
     if (!search.startsWith("maps/") || !search.endsWith(".bsp")) return;
 
     const base = search.slice(0, -4);
     const names = new Set<string>();
-    for (const { pack } of this.#searchpaths) {
-      if (pack === null) continue;
-      for (const { name } of pack.files) {
-        if (!name.endsWith(".ent")) continue;
-        if (name === base + ".ent" || name.startsWith(base + "@")) {
-          names.add(name);
-        }
+    const add = (name: string) => {
+      if (!name.endsWith(".ent")) return;
+      if (name === base + ".ent" || name.startsWith(base + "@")) {
+        names.add(name);
       }
+    };
+    for (const row of this.#searchpaths) {
+      if (row.kind !== "pak") continue;
+      for (const { name } of row.pack.files) add(name);
+    }
+    for (const gamedir of this.#gamedirs) {
+      for (const name of gamedir.files.keys()) add(name);
     }
 
     await Promise.all([...names].map((n) => this.#ensureOneFile(n)));
@@ -1555,7 +1612,7 @@ export class PakFileSystem {
   /** Whether the winning copy of `search` is a pak entry. */
   #isInPak(search: string): boolean {
     const found = this.#locate(search, search);
-    return found !== null && !("gamedir" in found);
+    return found !== null && found.kind === "pak";
   }
 
   async #ensureLooseMapFiles(filename: string): Promise<void> {
@@ -1589,7 +1646,9 @@ export class PakFileSystem {
       const gamedir = this.#gameDirAt(basePath);
       if (gamedir !== null && (gamedir.listed || gamedir.disk)) continue;
       const url = basePath + name;
-      if (!isDiskPath(url) && !this.#userFiles.has(url.toLowerCase())) {
+      if (
+        !this.#bytes.isDisk(url) && !this.#userFiles.has(url.toLowerCase())
+      ) {
         continue;
       }
       if (await this.#probeLoose(basePath, name)) return;
@@ -1608,27 +1667,7 @@ export class PakFileSystem {
       return;
     }
 
-    const litname = search.slice(0, -4) + ".lit";
-    const found = this.#locate(litname, litname);
-    if (found === null) {
-      if (this.#isInPak(search)) return;
-      await this.#ensureOneFile(litname);
-      return;
-    }
-
-    // Deno reads from disk when Mod_LoadLighting asks
-    if ("gamedir" in found) {
-      if (found.entry === null) return;
-    } else if (
-      found.pack.reader !== null &&
-      found.pack.reader !== undefined &&
-      found.pack.reader.readSync !== null &&
-      found.pack.reader.readSync !== undefined
-    ) {
-      return;
-    }
-
-    await this.#ensureOneFile(litname);
+    await this.#ensureCompanion(search.slice(0, -4) + ".lit", search);
   }
 
   /** Reads a game directory's listed or stored loose file, once. */
@@ -1656,12 +1695,13 @@ export class PakFileSystem {
    * base path as a virtual file (`pathId: 0`).
    */
   async #probeLoose(basePath: string, name: string): Promise<boolean> {
+    if (UNSAFE_LOOSE_NAME.test(name)) return false;
     const gamedir = this.#gameDirAt(basePath);
     if (gamedir === null) {
-      return await this.preloadLooseFile(name, basePath + name);
+      return await this.preloadLooseFile(name, basePath + name, true);
     }
     const url = basePath + name;
-    const data = await this.#readLooseFile(url);
+    const data = await this.#readLooseFile(url, true);
     if (data === null) return false;
     gamedir.files.set(name.toLowerCase(), {
       url,
@@ -1672,31 +1712,36 @@ export class PakFileSystem {
     return true;
   }
 
+  /**
+   * Reads `filename`'s winning copy in search order: a loose file, a pak entry
+   * (fetched if its pak is read lazily), or a virtual file; else asks the loose
+   * base paths for it. The search path is walked once.
+   */
   async #ensureOneFile(filename: string): Promise<boolean> {
+    // A name a map or QuakeC builds (`maps/<level>.bsp`) must not read beside
+    // the data directory: it is joined onto a base path to probe it
+    if (UNSAFE_LOOSE_NAME.test(filename)) return false;
     const search = filename.toLowerCase();
-    const loose = this.#locate(search, filename);
-    if (loose !== null && "gamedir" in loose) {
-      if (loose.entry === null) return true;
-      const entry = loose.entry;
-      const dir = loose.gamedir.dir;
+    const found = this.#locate(search, filename);
+    if (found !== null && found.kind === "gamedir") {
+      if (found.entry === null) return true;
+      const entry = found.entry;
+      const dir = found.gamedir.dir;
       if (await this.#fetchLooseEntry(entry) !== null) return true;
       this.#conPrintf("Failed to fetch %s from %s\n", filename, dir);
       return false;
     }
 
-    if (this.findFile(filename) !== null) {
-      return true;
-    }
-
-    const found = this.#findPackFile(search);
     if (found !== null) {
+      // copied out: #locate's result is reused by the next lookup
       const pack = found.pack;
       const file = found.file;
+      if (this.#readPackEntry(pack, file) !== null) return true;
       try {
         let pending = this.#pendingFetches.get(file);
         if (pending === undefined) {
           const reader = pack.reader;
-          if (reader === null || reader === undefined) {
+          if (reader === null) {
             throw new PakError("not_lazy", "not a lazily opened pak");
           }
           pending = reader.read(file.filepos, file.filelen);
@@ -1714,12 +1759,14 @@ export class PakFileSystem {
         this.#conPrintf(
           "Failed to fetch %s from %s: %s\n",
           file.name,
-          pack.filename ?? "",
+          pack.filename,
           comErrorMessage(e),
         );
         return false;
       }
     }
+
+    if (this.#virtualFiles.has(search)) return true;
 
     // In no pak and no listing: ask each loose base path whose files aren't
     // already known (a listed or on-disk game directory's are)
@@ -1740,29 +1787,29 @@ export class PakFileSystem {
     this.#virtualFiles.set(filename.toLowerCase(), data);
   }
 
-  /** Fetches a loose file from `url` and caches it under `filename` in virtual files. */
-  async preloadLooseFile(filename: string, url: string): Promise<boolean> {
-    const data = await this.#readLooseFile(url);
+  /**
+   * Fetches a loose file from `url` and caches it under `filename` in virtual
+   * files. `probe` says the name is a guess (no listing names it), so a web
+   * server's fallback page doesn't count (`isFallbackPage`).
+   */
+  async preloadLooseFile(
+    filename: string,
+    url: string,
+    probe = false,
+  ): Promise<boolean> {
+    const data = await this.#readLooseFile(url, probe);
     if (data === null) return false;
     this.#virtualFiles.set(filename.toLowerCase(), data);
     return true;
   }
 
-  async #readLooseFile(url: string): Promise<Uint8Array | null> {
-    try {
-      const user = this.#userFiles.get(url.toLowerCase());
-      if (user !== undefined) {
-        return new Uint8Array(await user.arrayBuffer());
-      }
-      if (isDiskPath(url)) {
-        return await Deno.readFile(url);
-      }
-      const response = await this.#fetch(url);
-      if (!response.ok) return null;
-      return new Uint8Array(await response.arrayBuffer());
-    } catch {
-      return null;
-    }
+  /**
+   * Reads a loose file: the player's stored copy, the disk's, or the web
+   * server's. With `probe`, a web server's fallback page is no file
+   * (`isFallbackPage`); a stored or disk file is real whatever it holds.
+   */
+  #readLooseFile(url: string, probe = false): Promise<Uint8Array | null> {
+    return this.#bytes.read(url, probe);
   }
 
   /**
@@ -1780,11 +1827,25 @@ export class PakFileSystem {
     base: boolean,
     listing: [string, number][] | null,
   ): Promise<void> {
-    const dir = gamedir.dir;
-    const prefix = dir.toLowerCase();
-    // Another game directory or base inside this one's URLs (static/ is
-    // id1's, static/<game>/ another game's) keeps its own files: one mounted,
-    // or one the player stored a pak, a progs.dat or a map in
+    await this.#collectLooseFiles(gamedir, base, listing);
+    await this.#fetchLooseEagerly(gamedir);
+    if (gamedir.files.size > 0) {
+      this.#sysPrintf(
+        "%d loose file(s) in %s\n",
+        gamedir.files.size,
+        gamedir.dir,
+      );
+    }
+  }
+
+  /**
+   * The first path segments under `gamedir`'s URL that belong to another game
+   * directory or base inside it (static/ is id1's, static/<game>/ another
+   * game's), which keeps its own files: one mounted, or one the player stored
+   * a pak, a progs.dat or a map in.
+   */
+  #innerLooseDirs(gamedir: GameDirEntry): Set<string> {
+    const prefix = gamedir.dir.toLowerCase();
     const inner = new Set<string>();
     for (const g of this.#gamedirs) {
       const other = g.dir.toLowerCase();
@@ -1799,6 +1860,21 @@ export class PakFileSystem {
       );
       if (match !== null) inner.add(match[1]);
     }
+    return inner;
+  }
+
+  /**
+   * Fills `gamedir.files` with the names of its loose files: the player's
+   * stored files, then the web server's listing or, without one, the probes.
+   */
+  async #collectLooseFiles(
+    gamedir: GameDirEntry,
+    base: boolean,
+    listing: [string, number][] | null,
+  ): Promise<void> {
+    const dir = gamedir.dir;
+    const prefix = dir.toLowerCase();
+    const inner = this.#innerLooseDirs(gamedir);
     const mine = (name: string) =>
       !inner.has(name.split("/")[0]) && name !== LOOSE_LISTING_FILE &&
       // mounted, or read, by addPakSequence
@@ -1827,13 +1903,18 @@ export class PakFileSystem {
       await Promise.all(UNLISTED_PROBES.map(async (name) => {
         if (gamedir.files.has(name)) return;
         const url = dir + name;
-        const data = await this.#readLooseFile(url);
-        // A host returning an HTML fallback page (200 OK) has no loose file
-        if (data === null || data[0] === 0x3c /* '<' */) return;
+        const data = await this.#readLooseFile(url, true);
+        if (data === null) return;
         gamedir.files.set(name, { url, size: data.length, blob: null, data });
       }));
     }
+  }
 
+  /**
+   * Reads the files of `gamedir` that a synchronous lookup may want now, up
+   * to `LOOSE_FETCHES` at once; one that fails is dropped.
+   */
+  async #fetchLooseEagerly(gamedir: GameDirEntry): Promise<void> {
     const eager = [...gamedir.files]
       .filter(([name, entry]) =>
         entry.data === null && !isLooseDeferred(name, entry.size) &&
@@ -1852,9 +1933,6 @@ export class PakFileSystem {
     await Promise.all(
       Array.from({ length: Math.min(LOOSE_FETCHES, eager.length) }, worker),
     );
-    if (gamedir.files.size > 0) {
-      this.#sysPrintf("%d loose file(s) in %s\n", gamedir.files.size, dir);
-    }
   }
 
   /**
@@ -1864,7 +1942,7 @@ export class PakFileSystem {
   async preloadLooseConfigs(): Promise<number> {
     let loaded = 0;
     for (const basePath of this.#looseFileBasePaths) {
-      for (const name of await this.#looseConfigNames(basePath)) {
+      for (const name of this.#looseConfigNames(basePath)) {
         if (this.#virtualFiles.has(name.toLowerCase())) continue;
         if (await this.preloadLooseFile(name, basePath + name)) loaded++;
       }
@@ -1872,7 +1950,7 @@ export class PakFileSystem {
     return loaded;
   }
 
-  async #looseConfigNames(basePath: string): Promise<string[]> {
+  #looseConfigNames(basePath: string): string[] {
     const names: string[] = [];
     const prefix = basePath.toLowerCase();
     for (const url of this.#userFiles.keys()) {
@@ -1881,16 +1959,8 @@ export class PakFileSystem {
       if (!name.includes("/")) names.push(name);
     }
 
-    if (typeof Deno !== "undefined") {
-      try {
-        for await (const entry of Deno.readDir(basePath)) {
-          if (entry.isFile && entry.name.toLowerCase().endsWith(".cfg")) {
-            names.push(entry.name);
-          }
-        }
-      } catch {
-        // no such directory
-      }
+    for (const name of this.#bytes.list(basePath, "file")) {
+      if (name.toLowerCase().endsWith(".cfg")) names.push(name);
     }
 
     return names;
@@ -1906,7 +1976,7 @@ export class PakFileSystem {
     for (const mapName of mapList) {
       const filename = "maps/" + mapName + ".bsp";
       const url = base + mapName + ".bsp";
-      if (await this.preloadLooseFile(filename, url)) {
+      if (await this.preloadLooseFile(filename, url, true)) {
         loaded++;
       }
     }
@@ -1957,12 +2027,10 @@ export class PakFileSystem {
   #droppable(filename: string, entry: Packfile | LooseEntry): boolean {
     const found = this.#locate(filename.toLowerCase(), filename);
     if (found === null) return false;
-    if ("gamedir" in found) {
+    if (found.kind === "gamedir") {
       return (entry as LooseEntry).blob !== null && canReadBlobSync();
     }
-    const readSync = found.pack.reader?.readSync;
-    return (entry as Packfile).onDemand === true ||
-      (readSync !== null && readSync !== undefined);
+    return (entry as Packfile).onDemand === true || readsSync(found.pack);
   }
 
   /**
@@ -2021,61 +2089,20 @@ export class PakFileSystem {
   ): Promise<FetchPakResult> {
     if (!optional) this.#sysPrintf("Fetching " + url + "...\n");
 
+    if (this.#bytes.isDisk(url)) {
+      return await this.#fetchPakDisk(url, filename, onProgress, optional);
+    }
+
     const displayName = filename.length > 0 ? filename : url;
 
-    if (typeof Deno !== "undefined" && !/^https?:/.test(url)) {
-      try {
-        const size = Deno.statSync(url).size;
-        if (size > this.#lazyPakSize) {
-          const reader = createFileReader(url);
-          const header = reader.readSync(0, 12);
-          if (!isPack(header)) {
-            if (optional) return { pack: null, missing: false };
-            this.#fatalError(url + " is not a packfile", "not_packfile");
-          }
+    const prefetched = await this.#fetchPakPrefetched(
+      url,
+      displayName,
+      onProgress,
+    );
+    if (prefetched !== null) return prefetched;
 
-          const pack = await openLazyPack(url, filename, reader, header, {
-            ...this.#packOptions,
-            onProgress,
-            sysPrintf: this.#sysPrintf,
-            paksize: size,
-          });
-          return { pack, missing: false };
-        }
-
-        const data = await Deno.readFile(url);
-        if (optional && !isPack(data)) return { pack: null, missing: false };
-        if (onProgress !== undefined) onProgress(1);
-        return {
-          pack: this.loadPackFile(filename, data.buffer),
-          missing: false,
-        };
-      } catch (e) {
-        const isNotFound = e instanceof Deno.errors.NotFound;
-        if (!(optional && isNotFound)) {
-          this.#conPrintf(
-            "Failed to load " + url + ": " + comErrorMessage(e) + "\n",
-          );
-        }
-        return { pack: null, missing: isNotFound };
-      }
-    }
-
-    const prefetched = this.#takePrefetched(url, onProgress);
-    if (prefetched !== null) {
-      const bytes = await prefetched;
-      if (bytes !== null) {
-        this.#sysPrintf(
-          "Loaded " + url + " (" + bytes.byteLength + " bytes)\n",
-        );
-        return {
-          pack: this.loadPackFile(displayName, bytes),
-          missing: false,
-        };
-      }
-    }
-
-    let response = await this.#fetch(
+    let response = await this.#fetchPak(
       url,
       this.#isBasePakUrl(url) ?
         undefined :
@@ -2083,66 +2110,164 @@ export class PakFileSystem {
     );
     if (!response.ok) {
       const missing = response.status === 404;
+      const reason = httpFailure(response);
       if (
         !(optional && (response.status === 404 || response.status === 416))
       ) {
-        this.#conPrintf(
-          "Failed to fetch " + url + ": " + response.statusText + "\n",
-        );
+        this.#conPrintf("Failed to fetch " + url + ": " + reason + "\n");
       }
-      return { pack: null, missing };
+      return { pack: null, missing, reason: missing ? undefined : reason };
     }
 
     if (response.status === 206) {
-      const header = new Uint8Array(await response.arrayBuffer());
-      if (!isPack(header)) {
-        if (optional) return { pack: null, missing: false };
-        this.#fatalError(url + " is not a packfile", "not_packfile");
-      }
-
-      const range = /\/(\d+)\s*$/.exec(
-        response.headers.get("content-range") ?? "",
+      const ranged = await this.#fetchPakRanged(
+        url,
+        displayName,
+        response,
+        onProgress,
+        optional,
       );
-      const size = range !== null ? parseInt(range[1], 10) : 0;
-      if (range === null) {
-        this.#conPrintf(
-          "No pak size in the Content-Range of %s (cross-origin servers must expose it); loading it whole\n",
-          url,
-        );
-      }
+      if (!(ranged instanceof Response)) return ranged;
+      response = ranged;
+    }
+
+    return await this.#fetchPakWhole(
+      url,
+      displayName,
+      response,
+      onProgress,
+      optional,
+    );
+  }
+
+  /** A pak on disk (Deno): lazily above `lazyPakSize`, else read whole. */
+  async #fetchPakDisk(
+    url: string,
+    filename: string,
+    onProgress: ComProgress | undefined,
+    optional: boolean,
+  ): Promise<FetchPakResult> {
+    try {
+      const size = this.#bytes.diskSize(url);
       if (size > this.#lazyPakSize) {
-        try {
-          const pack = await openLazyPack(
-            url,
-            displayName,
-            createRangeReader(url, this.#fetchFn),
-            header,
-            {
-              ...this.#packOptions,
-              deferSounds: this.#deferSounds,
-              onProgress,
-              sysPrintf: this.#sysPrintf,
-              paksize: size,
-            },
-          );
-          return { pack, missing: false };
-        } catch (e) {
-          this.#conPrintf(
-            "Failed to fetch " + url + ": " + comErrorMessage(e) + "\n",
-          );
-          return { pack: null, missing: false };
+        const reader = createFileReader(url);
+        const header = reader.readSync(0, 12);
+        if (!isPack(header)) {
+          if (optional) return { pack: null, missing: false };
+          this.#fatalError(url + " is not a packfile", "not_packfile");
         }
+
+        const pack = await openLazyPack(url, filename, reader, header, {
+          ...this.#packOptions,
+          onProgress,
+          sysPrintf: this.#sysPrintf,
+          paksize: size,
+        });
+        return { pack, missing: false };
       }
 
-      response = await this.#fetch(url);
-      if (!response.ok) {
-        this.#conPrintf(
-          "Failed to fetch " + url + ": " + response.statusText + "\n",
+      const data = await this.#bytes.readWhole(url);
+      if (optional && !isPack(data)) return { pack: null, missing: false };
+      if (onProgress !== undefined) onProgress(1);
+      return {
+        pack: this.loadPackFile(filename, data.buffer),
+        missing: false,
+      };
+    } catch (e) {
+      // As Sys_Error in C: a pak that is itself wrong ends the load, here
+      // as there, whatever its number
+      if (sysIsFatalError(e) || isPakFormatError(e)) throw e;
+      const isNotFound = isDiskNotFound(e);
+      const reason = String(comErrorMessage(e));
+      if (!(optional && isNotFound)) {
+        this.#conPrintf("Failed to load " + url + ": " + reason + "\n");
+      }
+      return { pack: null, missing: isNotFound, reason };
+    }
+  }
+
+  /** A pak the page fetched ahead of the load, or `null` if there is none. */
+  async #fetchPakPrefetched(
+    url: string,
+    displayName: string,
+    onProgress: ComProgress | undefined,
+  ): Promise<FetchPakResult | null> {
+    const prefetched = this.#takePrefetched(url, onProgress);
+    if (prefetched === null) return null;
+    const bytes = await prefetched;
+    if (bytes === null) return null;
+    this.#sysPrintf("Loaded " + url + " (" + bytes.byteLength + " bytes)\n");
+    return { pack: this.loadPackFile(displayName, bytes), missing: false };
+  }
+
+  /**
+   * A pak whose first 12 bytes came by HTTP Range (`response`, a 206): opened
+   * lazily above `lazyPakSize`, else the `Response` to read it whole from.
+   */
+  async #fetchPakRanged(
+    url: string,
+    displayName: string,
+    response: Response,
+    onProgress: ComProgress | undefined,
+    optional: boolean,
+  ): Promise<FetchPakResult | Response> {
+    const header = new Uint8Array(await response.arrayBuffer());
+    if (!isPack(header)) {
+      if (optional) return { pack: null, missing: false };
+      this.#fatalError(url + " is not a packfile", "not_packfile");
+    }
+
+    const range = /\/(\d+)\s*$/.exec(
+      response.headers.get("content-range") ?? "",
+    );
+    const size = range !== null ? parseInt(range[1], 10) : 0;
+    if (range === null) {
+      this.#conPrintf(
+        "No pak size in the Content-Range of %s (cross-origin servers must expose it); loading it whole\n",
+        url,
+      );
+    }
+    if (size > this.#lazyPakSize) {
+      try {
+        const pack = await openLazyPack(
+          url,
+          displayName,
+          createRangeReader(url, this.#fetchFn),
+          header,
+          {
+            ...this.#packOptions,
+            deferSounds: this.#deferSounds,
+            onProgress,
+            sysPrintf: this.#sysPrintf,
+            paksize: size,
+          },
         );
-        return { pack: null, missing: false };
+        return { pack, missing: false };
+      } catch (e) {
+        if (sysIsFatalError(e) || isPakFormatError(e)) throw e;
+        const reason = String(comErrorMessage(e));
+        this.#conPrintf("Failed to fetch " + url + ": " + reason + "\n");
+        return { pack: null, missing: false, reason };
       }
     }
 
+    const whole = await this.#fetchPak(url);
+    if (!whole.ok) {
+      const reason = httpFailure(whole);
+      this.#conPrintf("Failed to fetch " + url + ": " + reason + "\n");
+      return { pack: null, missing: false, reason };
+    }
+    return whole;
+  }
+
+  /** A pak read whole from the body of `response`. */
+  async #fetchPakWhole(
+    url: string,
+    displayName: string,
+    response: Response,
+    onProgress: ComProgress | undefined,
+    optional: boolean,
+  ): Promise<FetchPakResult> {
     const buffer = await this.#readBody(response, onProgress);
 
     if (optional && !isPack(new Uint8Array(buffer))) {
@@ -2165,7 +2290,9 @@ export class PakFileSystem {
    * `pathId`. A pak with no files is ignored and ends the `pakN` run, which
    * for Icaro's base is `pak0.pak` alone.
    * `pak.lst` and other names are seen only where the folder can be listed
-   * (disk, stored files, a host with an icaro-files.json). Returns the number
+   * (disk, stored files, a host with an icaro-files.json). A listing with
+   * `allPaks` rules out every other `pakN.pak`, which isn't asked for, but for
+   * Icaro's base pak. Returns the number
    * of paks; a directory with none is still mounted, as in C (callers check
    * that it exists, `gameDirPathExists`). A URL not named `pak0.pak` is
    * mounted alone, as a pak of its own.
@@ -2189,14 +2316,19 @@ export class PakFileSystem {
     const gamedir: GameDirEntry = {
       dir,
       pathId,
-      disk: isDiskPath(dir),
+      disk: this.#bytes.isDisk(dir),
       files: new Map(),
       listed: false,
     };
     this.#gamedirs.push(gamedir);
 
-    const listing = gamedir.disk ? null : await this.#fetchLooseListing(dir);
-    const names = await this.#topLevelNames(dir, listing);
+    const reply = gamedir.disk ? null : await this.#fetchLooseListing(dir);
+    const listing = reply?.files ?? null;
+    const names = this.#topLevelNames(dir, listing);
+    // the only paks the web server has, when its listing says it names them all
+    const listed = reply?.allPaks === true ?
+      new Set(reply.files.map(([name]) => name.toLowerCase())) :
+      null;
     const mounted = new Set<string>();
     let count = 0;
     const mount = (pak: Pack, name: string) => {
@@ -2238,6 +2370,14 @@ export class PakFileSystem {
         await this.openBlobPak(user, name, onProgress) :
         null;
       let missing = false;
+      let reason: string | undefined;
+      // the dev server builds the base pak in memory, so no listing names it
+      if (
+        pak === null && listed !== null && !listed.has(name) &&
+        !this.#isBasePakUrl(dir + name)
+      ) {
+        break;
+      }
       if (pak === null) {
         const res = await this.#fetchPakInternal(
           dir + name,
@@ -2247,6 +2387,7 @@ export class PakFileSystem {
         );
         pak = res.pack;
         missing = res.missing;
+        reason = res.reason;
       }
       // Upper case is how a Windows install of id's data may be named.
       // Icaro builds its own base pak, always lower case: a server that has
@@ -2260,6 +2401,17 @@ export class PakFileSystem {
         );
         pak = upperRes.pack;
       } else if (pak === null && !missing && i === 0) {
+        // Deviation: C's COM_LoadPackFile skips a pak it can't open, and
+        // Sys_Errors only for one that is not a pak. A server's 403 or 5xx or
+        // a read error is neither "missing" nor a pak, so it is fatal for
+        // pak0 as before (a transient error must not mount an empty game),
+        // but says what happened.
+        if (reason !== undefined) {
+          this.#fatalError(
+            "Couldn't load " + dir + name + ": " + reason,
+            "unreadable",
+          );
+        }
         this.#fatalError(dir + name + " is not a packfile", "not_packfile");
       }
       if (pak === null || pak.files.length === 0) break;
@@ -2278,26 +2430,20 @@ export class PakFileSystem {
     }
 
     // "spike -- moved this last": the directory goes above its own paks
-    this.#searchpaths.unshift({ pack: null, path: dir, pathId, gamedir });
+    this.#searchpaths.unshift({ kind: "gamedir", gamedir, path: dir, pathId });
     await this.#loadLooseFiles(gamedir, base, listing);
 
     return count;
   }
 
   /** The file names at the top of `dir` that can be listed. */
-  async #topLevelNames(
+  #topLevelNames(
     dir: string,
     listing: [string, number][] | null,
-  ): Promise<string[]> {
+  ): string[] {
     const names = new Set<string>();
-    if (isDiskPath(dir) && typeof Deno !== "undefined") {
-      try {
-        for await (const entry of Deno.readDir(dir === "" ? "." : dir)) {
-          if (!entry.isDirectory) names.add(entry.name);
-        }
-      } catch {
-        // no such directory
-      }
+    for (const name of this.#bytes.list(dir === "" ? "." : dir, "notdir")) {
+      names.add(name);
     }
     for (const [name] of listing ?? []) {
       if (!name.includes("/")) names.add(name);
@@ -2312,17 +2458,7 @@ export class PakFileSystem {
   }
 
   /** The text of a `pak.lst`, or `null` when it can't be read. */
-  async #readPakList(url: string): Promise<string | null> {
-    const stored = this.#userFiles.get(url.toLowerCase());
-    if (stored !== undefined) return await stored.text();
-    try {
-      if (isDiskPath(url) && typeof Deno !== "undefined") {
-        return await Deno.readTextFile(url);
-      }
-      const response = await this.#fetch(url);
-      return response.ok ? await response.text() : null;
-    } catch {
-      return null;
-    }
+  #readPakList(url: string): Promise<string | null> {
+    return this.#bytes.readText(url);
   }
 }

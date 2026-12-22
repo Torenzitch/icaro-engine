@@ -23,10 +23,12 @@ import {
   edAlloc,
   edFindFieldOffset,
   edFindFunction,
+} from "../../src/vm/edict.ts";
+import {
   prAllocClientEdicts,
   prLoadClientProgs,
   prLoadProgs,
-} from "../../src/vm/edict.ts";
+} from "../../src/vm/progs_init.ts";
 import { pfFixme } from "../../src/vm/builtins/core.ts";
 import { prExecuteProgram } from "../../src/vm/exec.ts";
 import { pfSleep, prThreadsRun } from "../../src/vm/thread.ts";
@@ -35,14 +37,15 @@ import {
   PROGHEADER_CRC_DP_CSQC,
   PROGHEADER_CRC_FTE_CSQC,
 } from "../../src/vm/layout.ts";
-import { prEdictToProg, prProfile } from "../../src/vm/progs.ts";
 import {
   clQcvm,
   prClearProgs,
+  prProfile,
   prSwitchQCVM,
   qcvm,
-} from "../../src/vm/progs_state.ts";
-import { ENTVARS_COUNT } from "../../src/vm/progdefs.ts";
+} from "../../src/vm/progs.ts";
+import { prEdictToProg } from "../../src/vm/edict_mem.ts";
+import { ENTVARS_COUNT } from "../../src/vm/entvars.ts";
 import { ProgsWriter } from "../support/synthetic_progs.ts";
 
 const printed = [];

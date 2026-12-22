@@ -1,5 +1,6 @@
 // @ts-nocheck: converted from JavaScript, not typed yet
 
+import "../../support/page_hooks.ts";
 import { assertEqual } from "../../support/assert.ts";
 import { pagedRows } from "../../support/menu_pages.ts";
 import { keyState } from "../../../src/console/keys/key_state.ts"; // The web multiplayer menus and the page's ?server= link: the lobby address
@@ -495,7 +496,7 @@ Deno.test("Start Game that fails after the map began opens the menu again and sa
 
 // The host's players screen
 
-const { msgState } = await import("../../../src/net/msg_state.ts");
+const { msgState } = await import("../../../src/net/msg_read.ts");
 const { SizeBuf, szClear } = await import("../../../src/net/sizebuf.ts");
 const { msgWriteByte, msgWriteString } = await import(
   "../../../src/net/msg_write.ts"

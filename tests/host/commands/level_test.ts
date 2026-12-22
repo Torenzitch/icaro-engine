@@ -3,6 +3,7 @@
 // tests/server/commands/level_test.ts.
 // @ts-nocheck: converted from JavaScript, not typed yet
 
+import "../../support/page_hooks.ts";
 import { assertEqual } from "../../support/assert.ts";
 import { TD_MountBase } from "../../support/test_data.ts";
 import "../../support/host_commands_client.ts";
@@ -15,7 +16,7 @@ const cvar = await import("../../../src/console/cvar.ts");
 const rules = await import("../../../src/sim/rules_cvars.ts");
 const { quakeGame } = await import("../../../src/games/quake/game.ts");
 const { gameClientState } = await import("../../../src/host/game_client.ts");
-const pr_edict = await import("../../../src/vm/edict.ts");
+const pr_edict = await import("../../../src/vm/progs_init.ts");
 const server_init = await import("../../../src/server/server_init.ts");
 const spawn = await import("../../../src/server/spawn.ts");
 const model_mod = await import("../../../src/sim/model/load.ts");

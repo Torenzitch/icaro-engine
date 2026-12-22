@@ -236,17 +236,20 @@ median and p95, not its worst frame or its mean.
 ### GPU time
 
 The engine's `r_gputime` cvar (`src/render/gpu_time.ts`; 0 by default) times
-the GPU with three r187's timer queries: WebGPU `timestamp-query` and WebGL2
+the GPU with three r188's `GPUTimer`: WebGPU `timestamp-query` and WebGL2
 `EXT_disjoint_timer_query_webgl2`. With it on, `scr_showfps`'s corner shows
 `N.NN ms gpu`, averaged over the same 3/4 second window as the fps, on the line
 above it. Without a timer query on the device it shows `gpu n/a` and prints a
 message once. With it off nothing is queried or resolved.
 
-What it measures: the GPU's time inside the frame's render passes, summed (the
-clear, world, blend, warp and gamma passes). It is not the whole frame's GPU
-cost: it leaves out copies outside passes and the compositor, and Chrome rounds
-timer queries (values come in about 0.01 ms steps). It is not the frame's
-latency, and it is not comparable between the two backends.
+What it measures: the frame's render passes (the clear, world, blend, warp and
+gamma passes). On WebGPU that is from the start of the first to the end of the
+last, so time the GPU waits between passes counts; on WebGL2 it is the passes'
+sum. Values from before three r188 summed the passes on both, so WebGPU's
+aren't comparable with them. It is not the whole frame's GPU cost: it leaves
+out copies outside passes and the compositor, and Chrome rounds timer queries
+(values come in about 0.01 ms steps). It is not the frame's latency, and it is
+not comparable between the two backends.
 
 Timing is on for one frame at a time: a value arrives a few frames after its
 frame, and frames drawn while a read-back is still out aren't timed (roughly one
@@ -312,7 +315,7 @@ working directory; the folder is created). A report has `startedAt`, `commit`,
 | `frames`, `medianMs`, `p95Ms`, `worstMs`, `meanMs`, `fps`               | Frame times of the timed pass.                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `p99Ms`, `slowFrames`                                                   | The 99th percentile, and the frames longer than 1.5 medians.                                                                                                                                                                                                                                                                                                                                                                      |
 | `engineFrames`                                                          | Frames three.js rendered in the timed pass: more than `frames` means the page drew frames the loop didn't see.                                                                                                                                                                                                                                                                                                                    |
-| `drawCalls`, `triangles`                                                | Average per frame from `renderer.info`. Draw calls are not comparable across backends: the world's `WorldBatch` meshes draw once each on both; the liquid `BatchedMesh`es draw once per merged range on WebGPU and once per batch (`multiDraw`) on WebGL2.                                                                                                                                                                                                                                                        |
+| `drawCalls`, `triangles`                                                | Average per frame from `renderer.info`. The world's and the liquids' batches (`WorldBatch`) draw once each on both backends.                                                                                                                                                                                                                                                        |
 | `gpu`                                                                   | The GPU's time per frame in the GPU pass; see "GPU time".                                                                                                                                                                                                                                                                                                                                                                         |
 | `main.taskMs`, `main.scriptMs`, `main.layoutMs`, `main.styleMs`         | Main-thread time per frame of the timed pass: `TaskDuration` (all tasks), `ScriptDuration`, `LayoutDuration`, `RecalcStyleDuration`. Under the CPU throttle, so scaled by it.                                                                                                                                                                                                                                                     |
 | `gc.frames`, `gc.minor`, `gc.major`, `gc.ms`, `gc.freedKBPerFrame`      | The census pass's V8 `MinorGC` (scavenge) and `MajorGC` events: counts, total time, and bytes freed per frame (a lower bound for what the page allocated, and the heap's own noise).                                                                                                                                                                                                                                              |
@@ -326,7 +329,7 @@ working directory; the folder is created). A report has `startedAt`, `commit`,
 | `problems`                                                              | Console errors, page errors, failed requests and WebGPU errors, as in the smoke test. Any makes the run exit 1.                                                                                                                                                                                                                                                                                                                   |
 
 Census fields: `objects` (every object in the scene graph), `visibleObjects`,
-`batchedMeshes` and `visibleBatchedMeshes` (the world's and the liquids' batches, `WorldBatch` or `BatchedMesh`, and
+`batchedMeshes` and `visibleBatchedMeshes` (the world's and the liquids' batches, `WorldBatch`es, and
 those `rSetWorldBatchVisibility` leaves visible), `meshes` and `visibleMeshes`
 (plain `Mesh`es: entities, water, sky), `sprites`, `lights`, `particles` (the
 live count of `points.ts`'s one `Sprite`), `entities` (`cl.numEntities`),

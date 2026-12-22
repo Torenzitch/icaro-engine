@@ -1,5 +1,5 @@
 // Origin: Icaro; WinQuake/gl_warp.c; WinQuake/gl_rsurf.c; QuakeSpasm Quake/gl_rmain.c; Ironwail Quake/gl_shaders.h
-// Unified Three.js r187 TSL NodeMaterial system for WebGPURenderer
+// Unified Three.js r188 TSL NodeMaterial system for WebGPURenderer
 // (WebGPU WGSL + automatic WebGL2 GLSL fallback).
 // Replaces all legacy onBeforeCompile / GL_PatchShader / raw GLSL ShaderMaterial
 // code with typed TSL node graphs.
@@ -25,19 +25,24 @@ import {
   bitAnd,
   bitOr,
   bitXor,
+  Break,
   cameraFar,
   cameraNear,
   cameraProjectionMatrix,
   clamp,
   color,
   convertColorSpace,
+  cross,
   cubeTexture,
   densityFogFactor,
+  dFdx,
+  dFdy,
   Discard,
   dot,
   float,
   floor,
   Fn,
+  fract,
   fwidth,
   greaterThan,
   If,
@@ -46,6 +51,7 @@ import {
   ivec2,
   ivec3,
   length,
+  log2,
   Loop,
   materialOpacity,
   max,
@@ -53,11 +59,13 @@ import {
   mix,
   modelViewMatrix,
   modelViewProjection,
+  normalize,
   normalLocal,
   output,
   PI,
   positionLocal,
   positionView,
+  positionWorld,
   pow,
   renderGroup,
   screenUV,
@@ -69,6 +77,7 @@ import {
   sRGBTransferEOTF,
   sRGBTransferOETF,
   texture,
+  texture3D,
   textureLoad,
   trunc,
   uint,
@@ -84,6 +93,13 @@ import {
   viewZToPerspectiveDepth,
 } from "three/tsl";
 import type { ParticleBlend } from "../fx/particle_type.ts";
+import { MAX_DLIGHTS } from "../sim/limits.ts";
+import {
+  CLUSTER_X,
+  CLUSTER_Y,
+  CLUSTER_Z,
+  DLIGHT_CLUSTERS,
+} from "./shared/dlight_clusters.ts";
 import { GL_NEAREST, glTexFilter } from "./shared/texture_filter.ts";
 import { viewColourCopy, viewDepthCopy } from "./view_copy.ts";
 
@@ -208,8 +224,8 @@ interface DrawFrame {
  * a scene's overrideMaterial (r_showtris, debug_view.ts) three draws the
  * override with the source's positionNode, so the frame's material is the
  * override: the source is the renderer's private `_currentSourceMaterial`
- * (three 0.187 Renderer.js, set at 3930 before the object is drawn, put back
- * at 4016; RenderObject.js:332 keeps it too). Else a stand-in
+ * (three 0.188 Renderer.js, set at 4110 before the object is drawn, put back
+ * at 4198; RenderObject.js:332 keeps it too). Else a stand-in
  * (view_buffers.ts) names its source in userData.
  */
 function _drawnMaterial(frame: DrawFrame): THREE.Material | null {
@@ -341,6 +357,16 @@ export function glGetTurbTime(): number {
   return _uTurbTime.value;
 }
 
+// r_oldwater 1's wave, in radians per texel, and whether it is on
+const _uOldWaterWave: FloatUniform = uniform(0).setGroup(renderGroup);
+const _uOldWater: FloatUniform = uniform(0).setGroup(renderGroup);
+
+/** `wave` is ViewRecord.oldWaterWave; 0 warps per pixel. */
+export function glSetOldWater(wave: number): void {
+  _uOldWaterWave.value = wave;
+  _uOldWater.value = wave > 0 ? 1 : 0;
+}
+
 export function glSetSkyOrigin(x: number, y: number, z: number): void {
   _uSkyOrigin.value.set(x, y, z);
 }
@@ -419,7 +445,10 @@ export function glSetParticleUnits(value: number): void {
 // shader combines them with the styles' current values, so an animated or
 // interpolated lightstyle rebuilds and uploads nothing (Ironwail gl_shaders.h
 // world shader at 3fa96fe; r_brush.c GL_FillSurfaceLightmap). Dynamic lights
-// are still added on the CPU, into a plane of their own (lightmap.ts).
+// are added on the CPU, into a plane of their own (lightmap.ts), or with
+// r_dlightpixel per pixel in the same shader, from the lights listed in
+// _pixelState and the clusters (dlight_clusters.ts), the plane then only
+// holding, as 32 bits a luxel, which lights may reach the surface.
 //
 // Planes are RGBA textures (or texture arrays) of the same layout:
 // - mono lighting: one plane, r g b a the samples of the surface's styles[0..3]
@@ -438,7 +467,11 @@ export interface LightmapTextures {
   mono: boolean;
   /** the style planes: 1 when mono, else 1 to 3 */
   styles: THREE.Texture[];
-  /** the dynamic lights' plane, already scaled to light; null without one */
+  /**
+   * the dynamic lights' plane: their light, already scaled (or with
+   * r_dlightpixel a mask of the lights that may reach each luxel's surface);
+   * null without one
+   */
   dlight: THREE.Texture | null;
 }
 
@@ -480,6 +513,213 @@ export function glSetDynamicLightmaps(active: boolean): void {
 
 export function glGetDynamicLightmaps(): boolean {
   return _uDynamicLightmaps.value > 0;
+}
+
+// r_dlightpixel: the dynamic lights are added per pixel in the world's shader,
+// as Ironwail's world fragment shader adds them (Quake/gl_shaders.h at
+// d5979e2; its lights are in a buffer, here a uniform array: two vec4 a light
+// slot, origin and radius, then colour and minlight). The frustum's clusters
+// say which slots may reach a pixel (an RG32UI 3D texture,
+// shared/dlight_clusters.ts); the surface's own bits in the dlight plane say
+// which may reach its surface (rMarkLights, with r_dlightpvs). Off, the
+// default, the dlight plane holds the light itself (the CPU adds it per
+// luxel) and none of this is made: the state below is made at its first use,
+// by a shader built for it or the first lights set.
+let _dlightPixel = false;
+
+/**
+ * Which way the world's materials made from now on add dynamic light: per
+ * pixel (r_dlightpixel; the dlight plane is a mask) or from the plane. The
+ * front-end builds the map again when it changes, so every material is made
+ * for one or the other.
+ */
+export function glSetDynamicLightMode(pixel: boolean): void {
+  _dlightPixel = pixel;
+}
+
+export function glGetDynamicLightMode(): boolean {
+  return _dlightPixel;
+}
+
+const _vec2Uniform = (x: number, y: number) =>
+  uniform(new THREE.Vector2(x, y)).setGroup(renderGroup);
+
+interface PixelLights {
+  values: THREE.Vector4[];
+  lights: UniformArrayNode<"vec4">;
+  clusters: THREE.Data3DTexture;
+  /** > 0: the clusters are for this view; else every light is tried at every pixel */
+  on: FloatUniform;
+  /** Quake units to a world position's own: XR_SCALE in XR, where the scene is in metres, else 1 */
+  scale: FloatUniform;
+  /** the view's projection x and y scales */
+  proj: ReturnType<typeof _vec2Uniform>;
+  /** the depth slices: log2(depth) * scale + bias */
+  z: ReturnType<typeof _vec2Uniform>;
+}
+
+let _pixelLights: PixelLights | null = null;
+
+function _pixelState(): PixelLights {
+  if (_pixelLights !== null) return _pixelLights;
+  const values: THREE.Vector4[] = [];
+  for (let i = 0; i < MAX_DLIGHTS * 2; i++) values.push(new THREE.Vector4());
+  const clusters = new THREE.Data3DTexture(
+    new Uint32Array(DLIGHT_CLUSTERS * 2),
+    CLUSTER_X,
+    CLUSTER_Y,
+    CLUSTER_Z,
+  );
+  clusters.format = THREE.RGIntegerFormat;
+  clusters.type = THREE.UnsignedIntType;
+  clusters.minFilter = THREE.NearestFilter;
+  clusters.magFilter = THREE.NearestFilter;
+  clusters.generateMipmaps = false;
+  clusters.unpackAlignment = 1;
+  clusters.needsUpdate = true;
+  _pixelLights = {
+    values,
+    lights: uniformArray<"vec4">(values, "vec4").setGroup(renderGroup),
+    clusters,
+    on: uniform(0).setGroup(renderGroup),
+    scale: uniform(1).setGroup(renderGroup),
+    proj: _vec2Uniform(1, 1),
+    z: _vec2Uniform(1, 0),
+  };
+  return _pixelLights;
+}
+
+/**
+ * Sets the lights the world's shaders add (`data`, shared/dlight_clusters.ts
+ * DlightList) before a view is drawn, with the clusters of its frustum when
+ * the view's projection is the plain perspective one `projX` and `projY`
+ * give, else `clusters` is null and every light is tried at every pixel.
+ * `units` is how many Quake units a unit of the scene is: 1, or XR_SCALE
+ * while the scene is in metres. Only with r_dlightpixel on.
+ */
+export function glSetDynamicLights(
+  data: Float32Array,
+  clusters: Uint32Array | null,
+  projX: number,
+  projY: number,
+  zScale: number,
+  zBias: number,
+  units = 1,
+): void {
+  const state = _pixelState();
+  state.scale.value = units;
+  for (let i = 0; i < MAX_DLIGHTS * 2; i++) {
+    state.values[i].fromArray(data, i * 4);
+  }
+  if (clusters === null) {
+    state.on.value = 0;
+    return;
+  }
+  (state.clusters.image.data as Uint32Array).set(clusters);
+  state.clusters.needsUpdate = true;
+  state.proj.value.set(projX, projY);
+  state.z.value.set(zScale, zBias);
+  state.on.value = 1;
+}
+
+/**
+ * Whether the next draw reads the clusters (glSetDynamicLights). A pass from
+ * another camera than the view's (a mirror's) turns them off while it draws.
+ */
+export function glDlightGrid(): boolean {
+  return _pixelLights !== null && _pixelLights.on.value > 0;
+}
+
+export function glSetDlightGrid(on: boolean): void {
+  if (_pixelLights !== null) _pixelLights.on.value = on ? 1 : 0;
+}
+
+/** The texel of the clusters texture at x, y, z: the two words of its mask. */
+function _clusterWords(
+  x: Node<"int">,
+  y: Node<"int">,
+  z: Node<"int">,
+): { x: Node<"uint">; y: Node<"uint"> } {
+  // an integer texture: the node's type is uvec4, whatever TSL's types say
+  return texture3D(_pixelState().clusters, ivec3(x, y, z)).setSampler(false)
+    .level(int(0)) as unknown as { x: Node<"uint">; y: Node<"uint"> };
+}
+
+/**
+ * The light the dynamic lights add at a pixel of the world: Ironwail's loop
+ * over the lights of the pixel's cluster. `pos` is the pixel's position in
+ * Quake units and `plane` the surface's plane from the derivatives of it,
+ * taken before any branch that isn't uniform (WGSL allows no derivatives in
+ * one). `surface` is the 32-bit mask of lights that may reach the surface; a
+ * surface none may reach skips the cluster fetch and the loops.
+ *
+ * The per-light term is R_AddDynamicLights' (radius cut by the plane
+ * distance, the impact point on the plane, minlight), but per pixel and by
+ * true distance, with Ironwail's 16-unit soft edge, which WinQuake has not.
+ * @see Ironwail Quake/gl_shaders.h world_fragment_shader (light clusters)
+ * @see WinQuake/gl_rsurf.c R_AddDynamicLights
+ */
+function _dynamicLightNode(
+  pos: Node<"vec3">,
+  plane: Node<"vec4">,
+  surface: Node<"uint">,
+): Node<"vec3"> {
+  const pixel = _pixelState();
+  const total = vec3(0.0).toVar();
+  const normal = plane.xyz;
+
+  const visit = (mask: Node<"uint">, first: number) => {
+    Loop(32, ({ i }) => {
+      If(mask.equal(uint(0)), () => {
+        Break();
+      });
+      If(bitAnd(mask, uint(1)).equal(uint(1)), () => {
+        const at = int(i).add(first).mul(2);
+        const a = pixel.lights.element(at), b = pixel.lights.element(at.add(1));
+        const dist = dot(a.xyz, normal).sub(plane.w);
+        const rad = a.w.sub(abs(dist)).toVar();
+        // a light the surface is too far from, or that is brighter than
+        // minlight everywhere, adds nothing
+        If(rad.greaterThanEqual(b.w), () => {
+          const local = a.xyz.sub(normal.mul(dist));
+          const fade = rad.sub(b.w);
+          const d = length(pos.sub(local));
+          total.addAssign(
+            clamp(fade.sub(d).div(16.0), 0.0, 1.0)
+              .mul(max(rad.sub(d), 0.0).div(256.0))
+              .mul(b.xyz),
+          );
+        });
+      });
+      mask.assign(shiftRight(mask, uint(1)));
+    });
+  };
+
+  If(surface.notEqual(uint(0)), () => {
+    // the cluster: x and y from the pixel's place on screen (the same
+    // projection the builder used), z from its depth
+    const depth = positionView.z.negate();
+    const ndc = vec2(
+      pixel.proj.x.mul(positionView.x),
+      pixel.proj.y.mul(positionView.y),
+    ).div(depth);
+    const tile = floor(ndc.mul(0.5).add(0.5).mul(vec2(CLUSTER_X, CLUSTER_Y)));
+    const slice = floor(log2(depth).mul(pixel.z.x).add(pixel.z.y));
+    const words = _clusterWords(
+      int(clamp(tile.x, 0.0, CLUSTER_X - 1)),
+      int(clamp(tile.y, 0.0, CLUSTER_Y - 1)),
+      int(clamp(slice, 0.0, CLUSTER_Z - 1)),
+    );
+    const every = uint(0xffffffff);
+    const word = (n: 0 | 1) =>
+      bitAnd(
+        select(pixel.on.greaterThan(0.0), n === 0 ? words.x : words.y, every),
+        surface,
+      ).toVar();
+    visit(word(0), 0);
+    visit(word(1), 32);
+  });
+  return total;
 }
 
 /**
@@ -552,9 +792,35 @@ function _quakeLightNode(
         });
       }
     }
-    if (dlight !== null) {
+    if (dlight !== null && !_dlightPixel) {
       If(_uDynamicLightmaps.greaterThan(0.0), () => {
         sum.addAssign(sample(dlight).rgb);
+      });
+    } else if (dlight !== null) {
+      // a uniform branch: with no light listed the pixel pays nothing, and
+      // the derivatives (which need every pixel of the quad) are allowed
+      If(_uDynamicLightmaps.greaterThan(0.0), () => {
+        // in Quake units: the scene is in metres in XR
+        const pos = positionWorld.mul(_pixelState().scale).toVar();
+        const dx = dFdx(pos).toVar(), dy = dFdy(pos).toVar();
+        const normal = normalize(cross(dx, dy)).toVar();
+        const plane = vec4(normal, dot(pos, normal)).toVar();
+        // the plane's four bytes are a 32-bit mask, little-endian
+        const bytes = sample(dlight).mul(255.0).add(0.5);
+        const byte = (c: FloatNode, shift: number) =>
+          shiftLeft(uint(floor(c)), uint(shift));
+        const surface = bitOr(
+          bitOr(byte(bytes.x, 0), byte(bytes.y, 8)),
+          bitOr(byte(bytes.z, 16), byte(bytes.w, 24)),
+        );
+        // the lights are in 1/256 units of the lightmap's 8.8 light, and
+        // gl_overbright 0 has no doubling after the clamp
+        const dynamic = _dynamicLightNode(pos, plane, surface).mul(
+          float(2.0).div(_uLightmapScale),
+        );
+        // as Ironwail adds it: up to full light, and (a negative colour, from
+        // QuakeC) never taking the lightmap's own light away
+        sum.addAssign(max(min(dynamic, vec3(1.0).sub(sum)), 0.0));
       });
     }
     return select(
@@ -647,6 +913,14 @@ function _lightmapPlaceholder(): THREE.DataTexture {
   return tex;
 }
 
+/** The same for the dlight plane with r_dlightpixel, whose bytes are read unfiltered. */
+function _dlightPlaceholder(): THREE.DataTexture {
+  const tex = _lightmapPlaceholder();
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  return tex;
+}
+
 /** The key of the shape of a material with this lightmap. */
 function _worldShapeKey(
   lightmap: LightmapTextures | null,
@@ -655,7 +929,7 @@ function _worldShapeKey(
   const lit = lightmap === null ?
     "unlit" :
     (lightmap.mono ? "mono" : "rgb") + lightmap.styles.length +
-    (lightmap.dlight !== null ? "d" : "");
+    (lightmap.dlight !== null ? (_dlightPixel ? "p" : "d") : "");
   return underwater ? lit + "_underwater" : lit;
 }
 
@@ -693,7 +967,11 @@ function _worldShape(
       {
         mono: lightmap.mono,
         styles: lightmap.styles.map(_lightmapPlaceholder),
-        dlight: lightmap.dlight !== null ? _lightmapPlaceholder() : null,
+        dlight: lightmap.dlight === null ?
+          null :
+          _dlightPixel ?
+          _dlightPlaceholder() :
+          _lightmapPlaceholder(),
       },
       null,
     );
@@ -1010,20 +1288,30 @@ export function glCreateTurbMaterial(
   });
   material.lights = false;
 
-  // Vertex-evaluated turbulence matching gl_warp.c EmitWaterPolys (256-step
-  // quantized sine table):
-  //   warped = (uv + 8 * sin(trunc((uv.yx * 0.125 + time) * (128 / PI)) * (PI / 128))) / 64
+  // Two warps of s and t (texels), mixed by r_oldwater.
+  // 1: at the vertices, matching gl_warp.c EmitWaterPolys (256-step quantized
+  // sine table):
+  //   warped = (uv + 8 * sin(trunc((uv.yx * wave + time) * (128 / PI)) * (PI / 128))) / 64
+  // 0: per pixel, the wave QuakeSpasm renders into its warp image (WARPCALC),
+  // as Ironwail's world shader writes it. QuakeSpasm's image is a grid of
+  // r_waterquality cells; there is none here.
   const baseUv = uv();
   const turbIdx = trunc(
     vec2(baseUv.y, baseUv.x)
-      .mul(0.125)
+      .mul(_uOldWaterWave)
       .add(_uTurbTime)
       .mul(float(128.0).div(PI)),
   );
-  const turbUv = varying(
+  const oldRipple = varying(sin(turbIdx.mul(PI.div(128.0))), "vRipple");
+  const oldUv = varying(
     baseUv.add(sin(turbIdx.mul(PI.div(128.0))).mul(8.0)).mul(1.0 / 64.0),
     "vTurbUv",
   );
+  const newRipple = sin(
+    vec2(baseUv.y, baseUv.x).mul(PI.div(64.0)).add(_uTurbTime),
+  );
+  const newUv = baseUv.add(newRipple.mul(8.0)).mul(1.0 / 64.0);
+  const turbUv = mix(newUv, oldUv, _uOldWater);
 
   const fallbackColorNode = color(fallbackHex);
   const baseColorNode: Vec3Node = diffuseMap !== null ?
@@ -1044,7 +1332,11 @@ export function glCreateTurbMaterial(
   }
 
   if (options.refract === true) {
-    _refractTurb(material, turbIdx, material.colorNode as Vec4Node);
+    _refractTurb(
+      material,
+      mix(newRipple, oldRipple, _uOldWater),
+      material.colorNode as Vec4Node,
+    );
   }
 
   material.userData = {
@@ -1084,10 +1376,9 @@ const _fragmentDepth = Fn(
  */
 function _refractTurb(
   material: MeshBasicNodeMaterial,
-  turbIdx: Node<"vec2">,
+  ripple: Node<"vec2">,
   water: Vec4Node,
 ): void {
-  const ripple = varying(sin(turbIdx.mul(PI.div(128.0))), "vRipple");
   const moved = screenUV.add(ripple.mul(_REFRACT_SCALE));
   const nearer = viewDepthCopy(moved).r.lessThan(_fragmentDepth());
   const behind = viewColourCopy(select(nearer, screenUV, moved)).rgb;
@@ -1113,6 +1404,32 @@ interface SkyMaterialOptions {
   fallbackColor?: number;
 }
 
+const _uSkyAlpha: FloatUniform = uniform(1).setGroup(renderGroup);
+
+/** r_skyalpha: the alpha layer's opacity (QuakeSpasm Sky_DrawFaceQuad). */
+export function glSetSkyAlpha(value: number): void {
+  _uSkyAlpha.value = Math.min(Math.max(value, 0), 1);
+}
+
+const _uFastSkyColor: Vec3Uniform = uniform(new THREE.Vector3(0, 0, 0))
+  .setGroup(renderGroup);
+
+/** r_fastsky's colour, sRGB [0, 1]. */
+export function glSetFastSkyColor(r: number, g: number, b: number): void {
+  _uFastSkyColor.value.set(r, g, b);
+}
+
+export function glCreateFastSkyMaterial(): MeshBasicNodeMaterial {
+  const material = new MeshBasicNodeMaterial({
+    side: THREE.DoubleSide,
+    fog: false,
+  });
+  material.lights = false;
+  material.colorNode = vec4(_fromSRGB(_uFastSkyColor), 1.0);
+  material.userData = { quakeKind: "sky-fast" };
+  return material;
+}
+
 /**
  * Creates a TSL MeshBasicNodeMaterial for Quake's dual-layer scrolling sky
  * (gl_warp.c EmitSkyPolys) with Ironwail's flat r_skyfog mix.
@@ -1134,6 +1451,9 @@ export function glCreateSkyMaterial(
     fog: false,
   });
   material.lights = false;
+  // The cut moves with r_skyalpha, so a faint layer keeps its shape: QuakeSpasm
+  // blends it with no alpha test (gl_sky.c Sky_DrawFaceQuad)
+  if (isAlpha) material.alphaTestNode = float(0.05).mul(_uSkyAlpha);
 
   if (map !== null) {
     // Only the (linear) view direction is a varying; the normalisation, scale
@@ -1151,7 +1471,10 @@ export function glCreateSkyMaterial(
     );
     const sample = texture(map, skyUv);
     const fogged = mix(_toSRGB(sample.rgb), _uSkyFog.xyz, _uSkyFog.w);
-    material.colorNode = vec4(_fromSRGB(fogged), sample.a);
+    material.colorNode = vec4(
+      _fromSRGB(fogged),
+      isAlpha ? sample.a.mul(_uSkyAlpha) : sample.a,
+    );
   } else {
     const fb = color(fallbackHex);
     const fogged = mix(
@@ -1169,19 +1492,34 @@ export function glCreateSkyMaterial(
   return material;
 }
 
+// The box's wind (frontend/sky.ts skySetupFrame)
+const _uSkyWindDir: Vec3Uniform = uniform(new THREE.Vector3(0, 0, 0))
+  .setGroup(renderGroup);
+const _uSkyWindPhase: FloatUniform = uniform(0).setGroup(renderGroup);
+
+/** view.skyWind. x is negated, as cubeTexture negates the direction's. */
+export function glSetSkyWind(wind: Float32Array): void {
+  _uSkyWindDir.value.set(-wind[0], wind[1], wind[2]);
+  _uSkyWindPhase.value = wind[3];
+}
+
 export type SkyBoxNodeMaterial = MeshBasicNodeMaterial & {
   userData: {
     quakeKind: "skybox";
-    cubeTexNode: CubeTexNode;
+    /** One sample of the box, or three with wind */
+    cubeTexNodes: CubeTexNode[];
   };
 };
 
 /**
  * Creates a TSL MeshBasicNodeMaterial for Ironwail's skybox cubemap surfaces
- * with flat r_skyfog blending.
+ * with flat r_skyfog blending. With `wind`, two samples scrolled along the
+ * wind cross-fade over the box by their alpha (Ironwail Quake/gl_shaders.h
+ * sky_cubemap_fragment_shader, ANIM).
  */
 export function glCreateSkyBoxMaterial(
   cubemap: THREE.CubeTexture,
+  wind = false,
 ): SkyBoxNodeMaterial {
   const material = new MeshBasicNodeMaterial({
     side: THREE.DoubleSide,
@@ -1198,16 +1536,28 @@ export function glCreateSkyBoxMaterial(
     "vSkyBoxDir",
   );
   const cubeTexNode = cubeTexture(cubemap, skyDir);
-  const fogged = mix(
-    _toSRGB(cubeTexNode.rgb),
-    _uSkyFog.xyz,
-    _uSkyFog.w,
-  );
+  const cubeTexNodes = [cubeTexNode];
+  let sky = _toSRGB(cubeTexNode.rgb);
+  if (wind) {
+    const dir = normalize(skyDir);
+    const t1 = _uSkyWindPhase;
+    const t2 = fract(t1).sub(0.5);
+    const blend = abs(t1.mul(2.0));
+    const layer1 = cubeTexture(cubemap, dir.add(_uSkyWindDir.mul(t1)));
+    const layer2 = cubeTexture(cubemap, dir.add(_uSkyWindDir.mul(t2)));
+    cubeTexNodes.push(layer1, layer2);
+    const alpha1 = layer1.a.mul(float(1.0).sub(blend));
+    const alpha2 = layer2.a.mul(blend);
+    sky = sky.mul(float(1.0).sub(alpha1.add(alpha2)))
+      .add(_toSRGB(layer1.rgb).mul(alpha1))
+      .add(_toSRGB(layer2.rgb).mul(alpha2));
+  }
+  const fogged = mix(sky, _uSkyFog.xyz, _uSkyFog.w);
   material.colorNode = vec4(_fromSRGB(fogged), 1.0);
 
   material.userData = {
     quakeKind: "skybox",
-    cubeTexNode,
+    cubeTexNodes,
   };
 
   return material;
@@ -1217,7 +1567,8 @@ export function glSetSkyBoxCubemap(
   material: SkyBoxNodeMaterial,
   cubemap: THREE.CubeTexture,
 ): void {
-  material.userData.cubeTexNode.value = cubemap;
+  const nodes = material.userData.cubeTexNodes;
+  for (let i = 0; i < nodes.length; i++) nodes[i].value = cubemap;
 }
 
 // 4. Alias & MD5 Models (GPU Pose Lerp + GPU Directional Vertex Lighting)
@@ -1231,7 +1582,27 @@ interface AliasMaterialOptions {
   lerpEnabled?: boolean;
   /** Skin on the GPU from a bone texture (MD5 and IQM models) */
   skinned?: boolean;
+  /**
+   * Draw a batch of an .mdl's entities, one instance each, with each
+   * entity's transform, light and blend in the instance attributes
+   * (ALIAS_INSTANCE_*; alias_batch.ts writes them)
+   */
+  instanced?: boolean;
 }
+
+/**
+ * The instance attributes of a batch of alias entities (alias_batch.ts), one
+ * interleaved buffer of ALIAS_INSTANCE_STRIDE floats an entity: the rows of
+ * its 3x4 transform, its shade colour and whether it is lit, its pose blend
+ * and shade vector, and its label (view_buffers.ts).
+ */
+export const ALIAS_INSTANCE_STRIDE = 21;
+export const ALIAS_INSTANCE_XF0 = 0;
+export const ALIAS_INSTANCE_XF1 = 4;
+export const ALIAS_INSTANCE_XF2 = 8;
+export const ALIAS_INSTANCE_SHADE = 12;
+export const ALIAS_INSTANCE_LERP = 16;
+export const ALIAS_INSTANCE_LABEL = 20;
 
 /** Texels per row of a bone texture (`skeleton_draw.ts` builds it that wide). */
 export const BONE_TEXTURE_WIDTH = 1024;
@@ -1275,7 +1646,7 @@ function _getViewmodelDepthNode(): FloatNode {
 //   return d < 0 ? 1 + d * (13 / 44) : 1 + d
 function _aliasShadeDot(
   normalNode: Vec3Node,
-  shadeVecNode: Vec3Uniform,
+  shadeVecNode: Vec3Node,
 ): FloatNode {
   const d = dot(normalNode, shadeVecNode);
   return select(
@@ -1375,7 +1746,18 @@ interface AliasShape {
   pose2: FloatUniform | null;
 }
 
-const _aliasShapes: [AliasShape | null, AliasShape | null] = [null, null];
+// The kinds of alias shape: an .mdl's, a skeletal model's, a batch of an
+// .mdl's entities
+const ALIAS_SHAPE_MDL = 0;
+const ALIAS_SHAPE_SKINNED = 1;
+const ALIAS_SHAPE_INSTANCED = 2;
+
+const _aliasShapes: (AliasShape | null)[] = [null, null, null];
+
+function _aliasShapeKind(skinned: boolean, instanced: boolean): number {
+  if (skinned) return ALIAS_SHAPE_SKINNED;
+  return instanced ? ALIAS_SHAPE_INSTANCED : ALIAS_SHAPE_MDL;
+}
 
 function _bindAliasShape(shape: AliasShape, state: AliasState): void {
   shape.diffuse.value = state.skin ?? _getNoDiffuseTexture();
@@ -1394,9 +1776,10 @@ function _bindAliasShape(shape: AliasShape, state: AliasState): void {
   }
 }
 
-function _aliasShape(skinned: boolean): AliasShape {
-  const cached = _aliasShapes[skinned ? 1 : 0];
+function _aliasShape(kind: number): AliasShape {
+  const cached = _aliasShapes[kind];
   if (cached !== null) return cached;
+  const skinned = kind === ALIAS_SHAPE_SKINNED;
 
   // Each texture node starts with a texture of its own: nodes holding the
   // same texture are one uniform to the builder.
@@ -1415,7 +1798,32 @@ function _aliasShape(skinned: boolean): AliasShape {
   let pose2: FloatUniform | null = null;
   let positionNode: Vec3Node;
   let shade: FloatNode;
-  if (skinned) {
+  // a batch's: the entity's shade colour and whether it's lit, from its
+  // instance; null takes them from the uniforms
+  let instanceShade: Vec4Node | null = null;
+  if (kind === ALIAS_SHAPE_INSTANCED) {
+    // the entity's pose blend and shade vector, and its transform: the
+    // batch's mesh draws at the scene's origin. (Not three's InstancedMesh:
+    // NodeMaterial.setupPosition applies instanceMatrix to positionLocal
+    // before positionNode replaces it, so the pose blend below would lose it.)
+    const instLerp = vec4(attribute("aliasLerp", "vec4"));
+    instanceShade = vec4(attribute("aliasShade", "vec4"));
+    const xf0 = vec4(attribute("aliasXf0", "vec4"));
+    const xf1 = vec4(attribute("aliasXf1", "vec4"));
+    const xf2 = vec4(attribute("aliasXf2", "vec4"));
+    const blend = instLerp.x;
+    const shadeVec = instLerp.yzw;
+    const pose1Pos = vec3(attribute("pose1", "vec3"));
+    const local = mix(pose1Pos, positionLocal, blend);
+    positionNode = vec3(
+      dot(xf0.xyz, local).add(xf0.w),
+      dot(xf1.xyz, local).add(xf1.w),
+      dot(xf2.xyz, local).add(xf2.w),
+    );
+    const dot1 = _aliasShadeDot(vec3(attribute("normal1", "vec3")), shadeVec);
+    const dot2 = _aliasShadeDot(normalLocal, shadeVec);
+    shade = mix(dot1, dot2, blend);
+  } else if (skinned) {
     bones = texture(_getBoneDummyTexture(), uv());
     pose1 = uniform(0);
     pose2 = uniform(0);
@@ -1435,10 +1843,14 @@ function _aliasShape(skinned: boolean): AliasShape {
     const dot2 = _aliasShadeDot(normalLocal, shadeVector);
     shade = mix(dot1, dot2, lerp);
   }
-  const litShade = clamp(shadeColor.mul(shade), 0.0, 1.0).mul(
+  const shadeRgb: Vec3Node = instanceShade !== null ?
+    instanceShade.xyz :
+    shadeColor;
+  const isLit: FloatNode = instanceShade !== null ? instanceShade.w : lit;
+  const litShade = clamp(shadeRgb.mul(shade), 0.0, 1.0).mul(
     _uOverbrightModels,
   );
-  const vertexShade = mix(vec3(1.0), litShade, lit);
+  const vertexShade = mix(vec3(1.0), litShade, isLit);
   const vAliasShade = varying(vertexShade, "vAliasShade");
 
   // Fragment: display-space GL_MODULATE + clamp to 1 + fullbright mask overlay
@@ -1468,11 +1880,15 @@ function _aliasShape(skinned: boolean): AliasShape {
   };
   // one update binds the shape's nodes: any node of the graph would do, and a
   // stand-in that borrows only the vertex nodes (view_buffers.ts) has `lerp`
-  lerp.onObjectUpdate((frame) => {
+  // On a node of positionNode's graph, which a stand-in keeps without the
+  // colour (view_buffers.ts). A batch's takes nothing for its positions from
+  // the material, so its hook is on the colour's.
+  const hook: FloatUniform = kind === ALIAS_SHAPE_INSTANCED ? hasMap : lerp;
+  hook.onObjectUpdate((frame) => {
     const source = _drawnMaterial(frame) as AliasMaterial | null;
     if (source?.isAliasMaterial === true) _bindAliasShape(shape, source._state);
   });
-  _aliasShapes[skinned ? 1 : 0] = shape;
+  _aliasShapes[kind] = shape;
   return shape;
 }
 
@@ -1552,6 +1968,7 @@ export class AliasMaterial extends MeshBasicNodeMaterial {
   _state: AliasState;
   private _viewmodelDepth = false;
   private _skinned = false;
+  private _instanced = false;
 
   // Accessors of the instance (_aliasAccessors)
   declare map: THREE.Texture | null;
@@ -1572,6 +1989,8 @@ export class AliasMaterial extends MeshBasicNodeMaterial {
     });
     this.lights = false;
     this._skinned = options.skinned === true;
+    // a skeletal model's batches aren't drawn yet (alias_batch.ts)
+    this._instanced = options.instanced === true && this._skinned === false;
     this._state = {
       skin: options.map ?? null,
       fullbright: options.fullbrightMap ?? null,
@@ -1586,7 +2005,7 @@ export class AliasMaterial extends MeshBasicNodeMaterial {
     };
     Object.defineProperties(this, _aliasAccessors);
 
-    const shape = _aliasShape(this._skinned);
+    const shape = _aliasShape(_aliasShapeKind(this._skinned, this._instanced));
     this.colorNode = shape.colorNode;
     this.positionNode = shape.positionNode;
 
@@ -1655,6 +2074,11 @@ export class AliasMaterial extends MeshBasicNodeMaterial {
     return this._skinned;
   }
 
+  /** Whether this material draws a batch, its entities' values per instance. */
+  get instanced(): boolean {
+    return this._instanced;
+  }
+
   /**
    * Points a skinned material at a bone texture and the two poses the
    * entity is between: pose indexes into the texture, `numjoints` bones a
@@ -1683,7 +2107,10 @@ export class AliasMaterial extends MeshBasicNodeMaterial {
   }
 
   override clone(): this {
-    return new AliasMaterial({ skinned: this._skinned }).copy(this) as this;
+    return new AliasMaterial({
+      skinned: this._skinned,
+      instanced: this._instanced,
+    }).copy(this) as this;
   }
 
   override copy(source: THREE.Material): this {
@@ -1695,6 +2122,7 @@ export class AliasMaterial extends MeshBasicNodeMaterial {
       this._state = source._state;
       this._viewmodelDepth = source._viewmodelDepth;
       this._skinned = source._skinned;
+      this._instanced = source._instanced;
       this.depthNode = source.depthNode;
       this.positionNode = source.positionNode;
       this.colorNode = source.colorNode;
@@ -1712,7 +2140,9 @@ export function glBindAliasMaterial(material: AliasMaterial): {
   hasMap: number;
   hasFullbright: number;
 } {
-  const shape = _aliasShape(material.skinned);
+  const shape = _aliasShape(
+    _aliasShapeKind(material.skinned, material.instanced),
+  );
   _bindAliasShape(shape, material._state);
   return {
     hasMap: shape.hasMap.value,
@@ -1739,12 +2169,40 @@ export function glCreateMD5Material(
 
 // 5. Sprites, Particles & Additive Dlight Coronas
 
+/** What a sprite material draws with: the texture its shared node samples. */
+interface SpriteState {
+  map: THREE.Texture | null;
+  toJSON: () => undefined;
+}
+
+let _spriteNode: TexNode | null = null;
+
+/**
+ * The node graph of every sprite material: one texture node, bound to the
+ * drawn material's texture before each draw (see WorldShape), so a sprite
+ * texture met mid-game builds no program. A decal differs by a polygon offset,
+ * which is not in the graph.
+ */
+function _getSpriteNode(): TexNode {
+  if (_spriteNode !== null) return _spriteNode;
+  const texNode: TexNode = _sharedTexNode(_getNoDiffuseTexture);
+  texNode.onObjectUpdate((frame) => {
+    const state = (_drawnMaterial(frame) as Partial<MeshBasicNodeMaterial>)
+      .userData?.quakeSprite as SpriteState | undefined;
+    if (state !== undefined) {
+      texNode.value = state.map ?? _getNoDiffuseTexture();
+    }
+  });
+  _spriteNode = texNode;
+  return texNode;
+}
+
 export function glCreateSpriteMaterial(
   map: THREE.Texture | null,
   decal = false,
 ): MeshBasicNodeMaterial {
+  // no `map` option: three would key the build by the texture's properties
   const material = new MeshBasicNodeMaterial({
-    map,
     transparent: true,
     alphaTest: 0.5,
     depthWrite: false,
@@ -1752,15 +2210,17 @@ export function glCreateSpriteMaterial(
     fog: true,
   });
   material.lights = false;
-  if (map !== null) {
-    material.colorNode = texture(map, uv());
-  }
+  material.colorNode = _getSpriteNode();
   if (decal) {
     material.polygonOffset = true;
     material.polygonOffsetFactor = -1;
     material.polygonOffsetUnits = -1;
   }
-  material.userData = { quakeKind: decal ? "sprite-decal" : "sprite" };
+  const state: SpriteState = { map, toJSON: () => undefined };
+  material.userData = {
+    quakeKind: decal ? "sprite-decal" : "sprite",
+    quakeSprite: state,
+  };
   return material;
 }
 

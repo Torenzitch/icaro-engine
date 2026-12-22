@@ -4,8 +4,11 @@
 // lq_e1m1 (a secret door) and lq_e1m2 (grunts).
 // A seeded start makes each run the same game.
 
-import { assert } from "../../../../tests/support/assert.ts";
-import { mcp_session } from "../../../../tests/support/agent_mcp_client.ts";
+import { assert, assertEqual } from "../../../../tests/support/assert.ts";
+import {
+  local_open,
+  mcp_session,
+} from "../../../../tests/support/agent_mcp_client.ts";
 import {
   agentEntities,
   agentGoto,
@@ -16,17 +19,28 @@ import {
   GOTO_MAX_TICS,
 } from "../../agent/api.ts";
 import { NAV_NODE_EXIT } from "../../agent/walk_grid.ts";
+import { cvarFindVar } from "../../../../src/console/cvar.ts";
+import {
+  agentGotoCourse,
+  agentSteer,
+  agentSteerFailed,
+  agentSteerJudge,
+  agentSteerLearn,
+  agentSteerReset,
+  agentSteerYaw,
+} from "../../agent/macros.ts";
 import { agentEdict } from "../../agent/server_link.ts";
 import { GD_MAPS } from "../../../../src/platform/deno/game_data.ts";
 
-// One host per process, kept across tests (see agent_mcp_test.js)
+// One host per process, kept across tests (local_open, in
+// tests/support/agent_mcp_client.ts)
 const ENGINE_TEST = { sanitizeResources: false, sanitizeOps: false };
 
 // One connection, opened on first use
 let session = null;
 async function raw(name, args) {
   if (session === null) {
-    session = await mcp_session();
+    session = await mcp_session({ open: local_open });
   }
   return await session.raw(name, args);
 }
@@ -308,7 +322,10 @@ Deno.test({
     await start(1, true, GRUNT_MAP);
     const NEW =
       /^goto -480,-96,-192: new enemy #(\d+) grunt \d+u .*hp\d+, stopped/;
-    const met = first(await call("goto", { pos: HEALTH, ents: 0 }));
+    // truth names its hp (off unless asked for)
+    const met = first(
+      await call("goto", { pos: HEALTH, ents: 0, truth: true }),
+    );
     const m = met.match(NEW);
     assert(m !== null, met);
     const id = Number(m[1]);
@@ -321,7 +338,9 @@ Deno.test({
 
     // A new game forgets it
     await start(1, true, GRUNT_MAP);
-    const again = first(await call("goto", { pos: HEALTH, ents: 0 }));
+    const again = first(
+      await call("goto", { pos: HEALTH, ents: 0, truth: true }),
+    );
     assert(again === met, again + " != " + met);
 
     // Opted out, the same walk doesn't stop for it
@@ -446,5 +465,173 @@ Deno.test({
       refused = e.message;
     }
     assert(refused === "use: #1 is not a button or door", refused);
+  },
+});
+
+Deno.test("agent goto: a tic is judged on course, off course or neither", () => {
+  // steering along +x
+  assertEqual(agentGotoCourse(1, 0, 0, 3), -1, "sideways");
+  assertEqual(agentGotoCourse(1, 0, -3, 0), -1, "backwards");
+  assertEqual(agentGotoCourse(1, 0, 1, 3), 1, "72 degrees: a wall slide");
+  assertEqual(agentGotoCourse(1, 0, 0, 1), 0, "barely moved: a wall");
+  assertEqual(agentGotoCourse(1, 0, 0, 200), 0, "a teleport");
+});
+
+// A player under Quake's ground movement, steered to +x as goto steers, in a
+// game that walks remap(yaw set, tic) instead. blocked(x, y, vx, vy) edits the
+// velocity, as a wall or a blow would.
+function walk(remap, { tics = 400, vx = 0, vy = 0, blocked = null } = {}) {
+  agentSteerReset();
+  const FULL = 320 / 72, KEEP = 1 - 4 / 72, ACCEL = 10 / 72 * FULL;
+  const v = [vx * FULL, vy * FULL];
+  let x = 0, y = 0, most = 0; // most: the largest offset it held
+  for (let t = 1; t <= tics; t++) {
+    const dx = 1000 - x, dy = -y, flat = Math.hypot(dx, dy);
+    if (flat < 20) return { arrived: t, offset: agentSteer.offset, most };
+    const yaw = agentSteerYaw(Math.atan2(dy, dx) * 180 / Math.PI);
+    const rad = remap(yaw, t) * Math.PI / 180;
+    const wx = Math.cos(rad), wy = Math.sin(rad);
+    const [px, py] = v;
+    v[0] *= KEEP;
+    v[1] *= KEEP;
+    const add = Math.max(0, Math.min(ACCEL, FULL - v[0] * wx - v[1] * wy));
+    v[0] += add * wx;
+    v[1] += add * wy;
+    if (blocked !== null) blocked(x, y, v, t);
+    x += v[0];
+    y += v[1];
+    agentSteerLearn(yaw, px, py, v[0], v[1], FULL, 4, 10);
+    most = Math.max(most, Math.abs(agentSteer.offset));
+    if (agentSteerJudge(dx / flat, dy / flat, v[0], v[1])) {
+      return { gaveUp: t, offset: agentSteer.offset, most };
+    }
+  }
+  return { timedOut: true, offset: agentSteer.offset, most };
+}
+
+const off = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180);
+
+Deno.test("agent goto: unremapped movement is steered straight", () => {
+  const r = walk((yaw) => yaw);
+  assert(r.arrived < 260, JSON.stringify(r));
+  assertEqual(r.offset, 0);
+});
+
+Deno.test("agent goto: a rotating remap is learned and aimed off", () => {
+  for (const by of [-10, 30, 90, 180]) {
+    const r = walk((yaw) => yaw + by);
+    assert(r.arrived < 300, by + ": " + JSON.stringify(r));
+    assert(off(r.offset, by) < 1, by + " learned as " + r.offset);
+  }
+  // already moving, as after an earlier goto
+  const r = walk((yaw) => yaw + 90, { vx: -1 });
+  assert(r.arrived < 340 && off(r.offset, 90) < 1, JSON.stringify(r));
+});
+
+Deno.test("agent goto: a camera turning while it walks is followed", () => {
+  // 45 degrees a second, the whole way round in 8
+  for (const rate of [-45 / 72, 45 / 72]) {
+    const r = walk((yaw, t) => yaw + 100 + rate * t);
+    assert(r.arrived < 300, rate + ": " + JSON.stringify(r));
+  }
+});
+
+Deno.test("agent goto: a wall slide or a blow teaches no offset", () => {
+  // from tic 60 to 120 a wall 45 degrees across the way takes the velocity
+  // into it, leaving a slide
+  const slide = walk((yaw) => yaw, {
+    blocked: (_x, _y, v, t) => {
+      const into = (v[0] - v[1]) * Math.SQRT1_2;
+      if (t < 60 || t > 120 || into <= 0) return;
+      v[0] -= into * Math.SQRT1_2;
+      v[1] += into * Math.SQRT1_2;
+    },
+  });
+  assert(slide.arrived < 400, JSON.stringify(slide));
+  assertEqual(slide.most, 0, "slide");
+  // a blow from the side, which friction then wears off
+  const blow = walk((yaw) => yaw, {
+    blocked: (_x, _y, v, t) => {
+      if (t === 40) v[1] += 3;
+    },
+  });
+  assert(blow.arrived < 300, JSON.stringify(blow));
+  assertEqual(blow.most, 0, "blow");
+});
+
+Deno.test("agent goto: a remap that isn't a rotation stops the walk", () => {
+  // relative to a fixed camera (the yaw is ignored), and mirrored
+  const remaps = [() => 120, () => 180, (yaw) => 90 - yaw, (yaw) => 270 - yaw];
+  for (const remap of remaps) {
+    const r = walk(remap);
+    assert(r.gaveUp < 400, remap + ": " + JSON.stringify(r));
+  }
+});
+
+Deno.test("agent goto: a walk stuck under an ignored yaw says why", () => {
+  // the camera looks 60 degrees off the path, and a wall stops the walk soon
+  const wall = (x, _y, v) => {
+    if (x + v[0] > 60) v[0] = v[1] = 0;
+  };
+  const r = walk(() => 60, { tics: 120, blocked: wall });
+  assert(r.timedOut && agentSteerFailed(), JSON.stringify(r));
+  // the same wall under a rotation is not a remap's doing
+  walk((yaw) => yaw + 90, { tics: 120, blocked: wall });
+  assert(agentSteerFailed() === false, JSON.stringify(agentSteer));
+});
+
+Deno.test({
+  name: "agent goto: a game that walks backwards is steered anyway",
+  ...ENGINE_TEST,
+  fn: async () => {
+    await start(1, true, GRUNT_MAP);
+    const speed = cvarFindVar("cl_forwardspeed").string;
+    try {
+      // +forward walks backwards, as a game with its own controls might
+      await call("cmd", { text: "cl_forwardspeed -200" });
+      const t = await call("goto", {
+        pos: [-64, -325, 24],
+        ents: 0,
+        stop_on_enemy: false,
+      });
+      assert(/^goto .*: arrived/.test(t), first(t));
+    } finally {
+      await call("cmd", { text: "cl_forwardspeed " + speed });
+    }
+  },
+});
+
+Deno.test({
+  name: "agent observe: setpos leaves noclip on, and the status line says so",
+  ...ENGINE_TEST,
+  fn: async () => {
+    await start(1, false);
+    assert(!/ noclip/.test(first(await call("observe"))), "walking");
+    const t = await call("cmd", { text: "setpos 0 0 0" });
+    assert(t.includes("noclip ON"), t);
+    assert(/ noclip/.test(first(await call("observe"))), "after setpos");
+  },
+});
+
+Deno.test({
+  name:
+    "agent observe: seen leaves out what a closed door hides, not only a wall",
+  ...ENGINE_TEST,
+  fn: async () => {
+    await start(7, true);
+    // lq_e1m1, beside door #300: the world trace alone sees a grunt past it
+    await call("cmd", { text: "setpos 780 1104 176" });
+    await call("step", { tics: 1 });
+    const traced = agentEntities(64, false).filter((e) => e.visible !== false);
+    const seen = agentEntities(64, false, true);
+    const ids = new Set(seen.map((e) => e.id));
+    const behind = traced.filter((e) => !ids.has(e.id)).map((e) => e.kind);
+    assert(behind.includes("grunt"), "the door hides nothing: " + behind);
+    assert(
+      seen.every((e) =>
+        e.visible === true && traced.some((t) => t.id === e.id)
+      ),
+      "seen lists one out of sight: " + JSON.stringify(seen),
+    );
   },
 });

@@ -4,21 +4,21 @@
 // the rest of the frame, so no message is sent; what the game sends a
 // player for certain is kept as text in `heard`, and the sounds it plays in `guestDatagrams`.
 
-import { prEdictToProg } from "../../src/vm/progs.ts";
-import { edNewString } from "../../src/vm/edict.ts";
+import { prEdictToProg } from "../../src/vm/edict_mem.ts";
+import { qcvm } from "../../src/vm/progs.ts";
+import { edNewString } from "../../src/vm/edict_text.ts";
 import { prExecuteProgram } from "../../src/vm/exec.ts";
-import { qcvm } from "../../src/vm/progs_state.ts";
 import { Client, sv, svs, svUser } from "../../src/server/state.ts";
 import { svLinkEdict } from "../../src/sim/world.ts";
 import { svPhysics } from "../../src/server/physics.ts";
-import { svRunCmd } from "../../src/server/player.ts";
+import { svRunCmd } from "../../src/server/client_move.ts";
 import { hostTiming } from "../../src/sim/frame_clock.ts";
 import { svc_sound } from "../../src/net/protocol/protocol_defs.ts";
 
 /** What each player's keyboard and mouse are doing, and what it was told */
 export const guests = Array.from(
   { length: 16 },
-  () => ({ forward: 0, yaw: 0, buttons: 0, heard: "" }),
+  () => ({ forward: 0, yaw: 0, pitch: 0, buttons: 0, heard: "" }),
 );
 
 /** The bytes of every datagram since a test emptied it */
@@ -65,8 +65,8 @@ export function guestJoin(i: number): void {
   client.message.data = client.msgbuf;
   client.message.maxsize = client.msgbuf.length;
   client.message.allowoverflow = true;
-  client.runsMoves = true;
-  client.cmdTime = -Infinity; // never ahead of the server's move clock
+  client.move.runs = true;
+  client.move.cmdTime = -Infinity; // never ahead of the server's move clock
   const ent = client.edict = sv.edicts![i + 1];
   ent.clearFields();
   ent.v.colormap = i + 1;
@@ -78,6 +78,7 @@ export function guestJoin(i: number): void {
   Object.assign(guests[i], {
     forward: 0,
     yaw: ent.v.angles[1],
+    pitch: 0,
     buttons: 0,
     heard: "",
   });
@@ -122,7 +123,7 @@ export function guestFrames(n: number): void {
       svRunCmd(client, {
         sequence: 0,
         msec: hostTiming.hostFrametime * 1000,
-        angles: Float32Array.of(0, guests[i].yaw, 0),
+        angles: Float32Array.of(guests[i].pitch, guests[i].yaw, 0),
         forwardmove: guests[i].forward,
         sidemove: 0,
         upmove: 0,
@@ -130,6 +131,7 @@ export function guestFrames(n: number): void {
         impulse: 0,
         viewtime: 0,
         teleports: 0,
+        predicted: 0,
       });
     }
     svPhysics();

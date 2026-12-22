@@ -16,7 +16,7 @@ import {
 } from "../net/protocol/protocol_defs.ts";
 import { sv, svUser } from "./state.ts";
 import { deathmatch } from "../sim/rules_cvars.ts";
-import { prSetDeathmatch } from "../vm/edict.ts";
+import { prSetDeathmatch } from "../vm/edict_text.ts";
 
 import type {
   DebugEdict,
@@ -25,6 +25,7 @@ import type {
 import type { GameModule } from "../game-api/game_module.ts";
 import { svFatPVS } from "./pvs.ts";
 import { registerServerCvars } from "../sim/server_cvars.ts";
+import { svServerinfoInit } from "./serverinfo.ts";
 
 /**
  * The game module the server runs, or null: svInit's argument. Tests that
@@ -110,10 +111,7 @@ export function svInit(game: GameModule | null) {
   pmoveInit();
   cmdAddCommand("sv_protocol", svProtocolF); //johnfitz (QuakeSpasm SV_Init)
   prSetDeathmatch(deathmatch);
-
-  for (let i = 0; i < MAX_MODELS; i++) {
-    localmodels[i] = "*" + i;
-  }
+  svServerinfoInit(); // Quakespasm-Spiked: its cvars are registered by now
 }
 
 /**

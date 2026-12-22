@@ -23,6 +23,7 @@ import {
   msgReadLong,
   msgReadShort,
   msgReadString,
+  msgState,
 } from "../../../net/msg_read.ts";
 import { cmdExecuteString } from "../../../console/cmd.ts";
 import { srcCommand } from "../../../console/cmd_state.ts";
@@ -30,7 +31,9 @@ import {
   ICARO_EXT_CSPROGS,
   PROTOCOL_ICARO,
   svcdp_pointparticles1,
+  TELEPORT_WRITE_MAX,
 } from "../../../net/protocol/protocol_defs.ts";
+import { TURN_PORTAL, TURN_SET } from "../../../sim/teleport_turn.ts";
 import {
   cl,
   clEnsureEntities,
@@ -46,10 +49,7 @@ import {
   comFileUnfetched,
   comReleaseFile,
 } from "../../../fs/game_files.ts";
-import {
-  clSetServerSequence,
-  clTeleportNote,
-} from "../../predict/prediction.ts";
+import { clTeleportNote } from "../../predict/prediction.ts";
 import { clientHostCalls } from "../../host_calls.ts";
 import { clientEffects } from "../../effect_calls.ts";
 import { clientScreen } from "../../screen_calls.ts";
@@ -65,18 +65,20 @@ import {
   cdAudioPlay,
   cdAudioResume,
 } from "../../../platform/ports/audio_port.ts";
-import { msgState } from "../../../net/msg_state.ts";
 import { clParseStuffText } from "./stufftext.ts";
 import {
   clParseBaseline,
   clParsePacketEntities,
   clParseUpdate,
-  clParseUpdateFitz,
   VERSION_FITZ,
   VERSION_ICARO,
   VERSION_NETQUAKE,
 } from "./entities.ts";
-import { clParseClientdata, clParsePlayerInfo } from "./clientdata.ts";
+import {
+  clParseClientdata,
+  clParseClientdataIcaro,
+  clParsePlayerInfo,
+} from "./clientdata.ts";
 import {
   clParseLocalSound,
   clParseParticleEffect,
@@ -107,12 +109,12 @@ export function clParseIllegible(_cmd: number) {
 
 /** A command byte with the high bit set is a fast update (protocol 15) */
 export function clParseFastUpdate(cmd: number) {
-  clParseUpdate(cmd & 127);
+  clParseUpdate(cmd & 127, false);
 }
 
 /** A fast update under PROTOCOL_FITZQUAKE and PROTOCOL_RMQ */
 export function clParseFastUpdateFitz(cmd: number) {
-  clParseUpdateFitz(cmd & 127);
+  clParseUpdate(cmd & 127, true);
 }
 
 export function clParseSvcNop(_cmd: number) {
@@ -126,16 +128,17 @@ export function clParseSvcTime(_cmd: number) {
 }
 
 export function clParseSvcClientdata(_cmd: number) {
-  clParseClientdata(msgReadShort(), VERSION_NETQUAKE);
+  clParseClientdata(msgReadShort());
 }
 
+/** The quake profile's svc_clientdata under PROTOCOL_ICARO (revision 21) */
 export function clParseSvcClientdataIcaro(_cmd: number) {
-  clParseClientdata(msgReadShort(), VERSION_ICARO);
+  clParseClientdataIcaro();
 }
 
 /**
  * svc_version under PROTOCOL_ICARO
- * (docs/design/protocol-design.md, "Versioning rules", rule 10): it must name 1015,
+ * (docs/wiki/net.md, "Versioning rules", rule 10): it must name 1015,
  * and doesn't change the game profile.
  */
 export function clParseSvcVersionIcaro(_cmd: number) {
@@ -163,8 +166,16 @@ export function clSetPrintHook(fn: ((str: string) => void) | null): void {
   clPrintHook = fn;
 }
 
+// Web-only: the agent's cmd reads the server's answer before the console and
+// the client program get it
+let clAgentPrintHook: ((str: string) => void) | null = null;
+export function clSetAgentPrintHook(fn: ((str: string) => void) | null): void {
+  clAgentPrintHook = fn;
+}
+
 export function clParseSvcPrint(_cmd: number) {
   const str = msgReadString();
+  if (clAgentPrintHook !== null) clAgentPrintHook(str);
   if (clPrintHook !== null) clPrintHook(str);
   // Quakespasm-Spiked CL_ParsePrint: the client program may take the text
   const csqc = clState.csqcParsePrint;
@@ -420,6 +431,15 @@ export function clParseSvcSpawnstatic2(_cmd: number) {
   clParseStatic(VERSION_FITZ);
 }
 
+export function clParseSvcIcaroBaseline(_cmd: number) {
+  const i = msgReadShort();
+  clParseBaseline(clEntityNum(i), VERSION_ICARO);
+}
+
+export function clParseSvcIcaroStatic(_cmd: number) {
+  clParseStatic(VERSION_ICARO);
+}
+
 export function clParseSvcSpawnstaticsound2(_cmd: number) {
   clParseStaticSound(VERSION_FITZ);
 }
@@ -468,10 +488,6 @@ export function clParseSvcPlayerinfo(_cmd: number) {
   clParsePlayerInfo();
 }
 
-export function clParseSvcServersequence(_cmd: number) {
-  clSetServerSequence(msgReadLong());
-}
-
 /**
  * QW/client/cl_parse.c svc_chokecount: snapshots the server held back before
  * this one, for r_netgraph, showdrop and ping
@@ -481,28 +497,61 @@ export function clParseSvcChokecount(_cmd: number) {
   if (cls.demoplayback === false) netDiagChoked(cls.netcon, count);
 }
 
-// Not in C (revision 9): a turn of the view, repeated until the moves say it
-// was seen (teleport.ts). The first time, the view takes its angles, as
-// svc_setangle sets them (and with its precision), in case that was lost, and
-// the moves made before it
-// are turned for prediction.
-const _teleportCum = new Float32Array(3);
+// Not in C (revision 9, laid out as revision 19 sends it): the turns of the
+// view the moves haven't said were seen, repeated until they do
+// (teleport.ts). The first time, in order, a turn svc_setangle set gives the
+// view its angles, as svc_setangle sets them (and with its precision), in
+// case that was lost; a portal crossing the prediction missed turns it
+// (prediction.ts clTeleportNote); and the moves made before them are turned
+// for prediction.
+const _turnKinds = new Uint8Array(TELEPORT_WRITE_MAX);
+const _turnSequences = new Uint16Array(TELEPORT_WRITE_MAX);
+const _turnRotations = new Float32Array(TELEPORT_WRITE_MAX * 4);
+const _turnAngles = new Float32Array(TELEPORT_WRITE_MAX * 3);
 const _teleportAngles = new Float32Array(3);
 export function clParseSvcIcaroTeleport(_cmd: number) {
+  const newest = msgReadByte();
   const count = msgReadByte();
-  for (let i = 0; i < 3; i++) _teleportCum[i] = msgReadFloat();
-  for (let i = 0; i < 3; i++) _teleportAngles[i] = msgReadAngle();
-  if (cls.demoplayback) return;
+  // the newest TELEPORT_WRITE_MAX, should a server send more
+  const skip = count > TELEPORT_WRITE_MAX ? count - TELEPORT_WRITE_MAX : 0;
+  for (let n = 0; n < count; n++) {
+    const e = n < skip ? 0 : n - skip;
+    // a kind this client doesn't know is read as a set
+    const kind = msgReadByte() === TURN_PORTAL ? TURN_PORTAL : TURN_SET;
+    _turnKinds[e] = kind;
+    if (kind === TURN_PORTAL) {
+      _turnSequences[e] = msgReadShort() & 0xffff;
+      for (let i = 0; i < 4; i++) _turnRotations[e * 4 + i] = msgReadFloat();
+    } else {
+      // a set's Euler delta, and the angles it set
+      for (let i = 0; i < 3; i++) _turnRotations[e * 4 + i] = msgReadFloat();
+      _turnRotations[e * 4 + 3] = 0;
+      for (let i = 0; i < 3; i++) _turnAngles[e * 3 + i] = msgReadAngle();
+    }
+  }
+  if (cls.demoplayback || msgState.msgBadRead) return;
   // The moves are turned whatever the program makes of the turn
   // (CSQC_Parse_SetAngles); the view is only set here if it did not set it
-  if (clTeleportNote(count, _teleportCum) && _setAnglesHandled === false) {
-    // the turn this stands in for (svc_setangle) was lost, so the program is
-    // told of it now
-    const hook = clState.csqcParseSetAngles;
-    if (hook !== null && hook(_teleportAngles, false)) return;
-    vectorCopy(_teleportAngles, cl.viewangles);
-    vectorCopy(cl.viewangles, cl.setangles); // as svc_setangle does
-  }
+  clTeleportNote(
+    newest,
+    count - skip,
+    _turnKinds,
+    _turnSequences,
+    _turnRotations,
+    clTeleportSet,
+  );
+}
+
+/** A new TURN_SET of clParseSvcIcaroTeleport's, at index e */
+function clTeleportSet(e: number): void {
+  if (_setAnglesHandled) return;
+  for (let i = 0; i < 3; i++) _teleportAngles[i] = _turnAngles[e * 3 + i];
+  // the turn this stands in for (svc_setangle) was lost, so the program is
+  // told of it now
+  const hook = clState.csqcParseSetAngles;
+  if (hook !== null && hook(_teleportAngles, false)) return;
+  vectorCopy(_teleportAngles, cl.viewangles);
+  vectorCopy(cl.viewangles, cl.setangles); // as svc_setangle does
 }
 
 export function clParseSvcPacketentities(_cmd: number) {

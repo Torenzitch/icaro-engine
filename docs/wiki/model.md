@@ -21,7 +21,9 @@ textures and meshes.
 
 - `src/sim/model/`: `cache.ts` (the cache, and which loader a file gets),
   `brush.ts` and the `bsp_*.ts` files, `alias.ts`, `sprite.ts`, `iqm.ts` and
-  `skeleton.ts`.
+  `skeleton.ts`. `types.ts` has the `Model` record and the constants of
+  `gl_model.h`; `types_brush.ts`, `types_alias.ts` and `types_sprite.ts` have
+  the structures and constants of each kind.
 - `src/render/frontend/model_upload.ts`: the uploader. `alias_mesh.ts` and
   `md5_mesh.ts` beside it make the meshes.
 - `src/render/model_upload.ts` and `skeleton_draw.ts`: the Three.js side.
@@ -46,15 +48,14 @@ textures and meshes.
 | The rerelease's MD5 models (`r_enhancedmodels`) | IW | done | moved by the graphics card; their shadows by the CPU |
 | IQM models, with skeletons | QSS, FTE | partial | several meshes are drawn as one, with the first one's skin; tangents, vertex colours and FTE's own blocks, except `FTE_EVENT`, are ignored |
 | Replacement models (`r_replacemodels`), MD16 | QSS | missing | a precache warns; only a model the engine must have is an error |
-| Half-Life's BSP30 maps | FTE | missing | |
-| MD3 models | IW | missing | a precache warns; waits for a mod that needs it |
+| Half-Life's BSP30 maps | FTE | not planned | they don't serve link-shared multiplayer web games (owner, 21 December 2026) |
+| MD3 models | IW | not planned | a precache warns; they don't serve link-shared multiplayer web games (owner, 21 December 2026) |
 
 ## Open issues
 
 - MD5 and IQM models have been drawn only in desktop Chromium, not on a phone or a
   headset. (unchecked)
-- BSP2 maps with more than 32,767 leafs haven't been loaded in a browser, and
-  2PSB and `RGBLIGHTING` have been tried only with made-up files. (unchecked)
+- `RGBLIGHTING` has been tried only with made-up files. (unchecked)
 - Replacement skins haven't been tried with a real one. (unchecked)
 - It isn't known which published maps need `LMSHIFT` and not `RGBLIGHTING`.
 - The size of an MD5 model's poses isn't limited, as an IQM's is, so a bad file

@@ -4,7 +4,8 @@
 // game's HUD sets as it starts.
 
 import { sysPrintf } from "../sys.ts";
-import type { CvarDesc } from "../vid_state.ts";
+import type { CvarDesc } from "../cvar_desc.ts";
+import type { GameTouchButton } from "../game_settings.ts";
 import type { Cvar } from "../../console/cvar_registry.ts";
 import type {
   InputClientLike,
@@ -74,10 +75,27 @@ export interface TouchPort {
   hasWeapons: () => boolean;
   /** Whether the DOWN button does anything now (or might, in a mod) */
   canDescend: () => boolean;
+  /** The game's own buttons (icaro.json "touch"); read on each layout */
+  gameButtons: () => readonly GameTouchButton[];
   /** Whether the weapon wheel holds all of the running game's weapons */
   wheelCovers: () => boolean;
   /** How far down the HUD along the top reaches, in CSS pixels; 0 if none */
   hudBottom: () => number;
+  /** Client QuakeC holds the cursor, so fingers are offered to it */
+  csqcCursor: () => boolean;
+  /**
+   * CSQC_InputEvent's CSIE_MOUSEABS for a finger: its device number (from 1)
+   * and its CSS pixels on the 2D surface of that size
+   */
+  csqcPointer: (
+    device: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ) => void;
+  /** Its K_MOUSE1, down or up. True when the program swallowed it */
+  csqcPress: (down: boolean, device: number) => boolean;
   inAttack: KButtonLike;
   inDown: KButtonLike;
   inJump: KButtonLike;
@@ -101,8 +119,12 @@ export const touchDefaults: Readonly<TouchPort> = Object.freeze({
   sbarGetFootprint: () => [],
   hasWeapons: () => true,
   canDescend: () => true,
+  gameButtons: () => [],
   wheelCovers: () => false,
   hudBottom: () => 0,
+  csqcCursor: () => false,
+  csqcPointer: () => {},
+  csqcPress: () => false,
   inAttack: { down: [0, 0], state: 0 },
   inDown: { down: [0, 0], state: 0 },
   inJump: { down: [0, 0], state: 0 },

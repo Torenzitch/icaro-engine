@@ -12,6 +12,8 @@
 // temp entities), so the dedicated server, which imports the GameModule, loads
 // no client module.
 
+import type { SizeBufLike } from "../net/framing.ts";
+import type { Edict } from "../vm/edict_mem.ts";
 import type { PhysicsSounds } from "../sim/server_cvars.ts";
 import type { AgentGame } from "./agent_game.ts";
 import type { JoinFailure } from "../net/framing.ts";
@@ -35,8 +37,8 @@ import type { Renderer } from "../platform/ports/view_port.ts";
 /**
  * The game's part of the QuakeC VM profile (prProfile in progs.ts, G3): the
  * header CRC, builtins and extensions. The rest is the engine's: the field
- * layout (entvars_t and globalvars_t in progdefs.ts, the QuakeC ABI every
- * Quake mod shares) and the server calls
+ * layout (globalvars_t in progdefs.ts and entvars_t in entvars.ts, the QuakeC
+ * ABI every Quake mod shares) and the server calls
  * edict.ts and monster_move.ts make through edictDeps and monsterMoveDeps.
  * Differs from the 2.7 sketch, as the Phase 4 decisions say.
  */
@@ -127,11 +129,11 @@ export interface GameManifest {
   readonly name: string;
   /**
    * Not in C: the game profile id the server sends in PROTOCOL_ICARO's hello
-   * (docs/design/protocol-design.md, "The hello"). It names the game's message set,
+   * (docs/wiki/net.md, "The hello"). It names the game's message set,
    * not its directory, so Quake's mods share Quake's.
    */
   readonly protocolId: string;
-  /** default.cfg text for a pak that has none (cmd_system.ts #exec) */
+  /** default.cfg text for a pak that has none (cmd_cmds.ts exec) */
   readonly defaultCfg: string | null;
   /**
    * The part of the QuakeC profile a realm with a client reads too: CSQC's
@@ -175,6 +177,25 @@ export interface GameModule {
    * command runs (Quake's Host_Give_f)
    */
   readonly commands: Readonly<Record<string, XCommand>>;
+  /**
+   * The length of the profile's client data state (writeClientdata's `to`),
+   * the fields its deltas are made of
+   */
+  readonly clientdataFields: number;
+  /**
+   * Writes a client's svc_clientdata in the layout of the game profile
+   * (manifest.protocolId), as a delta from `from`, the client data of the
+   * snapshot the client acknowledged (null: from the profile's defaults), and
+   * fills `to` with this message's values as the wire carries them, which the
+   * engine keeps as a later base (docs/wiki/net.md, "Snapshot deltas"). Runs
+   * for every client each frame: no allocations.
+   */
+  readonly writeClientdata: (
+    ent: Edict,
+    msg: SizeBufLike,
+    from: Int32Array | null,
+    to: Int32Array,
+  ) => void;
 }
 
 /** A 2D picture the draw functions take: draw2d_port.ts GLPic */
@@ -465,7 +486,7 @@ export interface TempEntityArgs {
   model: string | null;
 }
 
-/** Temp entities: the game's TE numbers (protocol-design.md) */
+/** Temp entities: the game's TE numbers (docs/wiki/net.md, "Game profiles") */
 export interface TempEntities {
   /** clInitTEnts: precache the beam models */
   init(): void;
@@ -507,6 +528,9 @@ export interface ClientAssets {
   readonly translatedPic: string | null;
 }
 
+/** An svc handler of the client's parser; it takes the command byte */
+export type SvcHandler = (cmd: number) => void;
+
 /**
  * The game's client half, which the browser and headless entry points pass
  * to clHostRegister. Not a GameModule member: apps/room-server/game_server.ts
@@ -522,6 +546,12 @@ export interface ClientGame {
      */
     readonly id: string;
     readonly tempEntities: TempEntities;
+    /**
+     * The profile's handlers in PROTOCOL_ICARO's table, by svc number: the
+     * messages whose layout is the game's, such as svc_clientdata. They go
+     * over the engine's own, and only for svc numbers below 96.
+     */
+    readonly svcs: readonly (readonly [number, SvcHandler])[];
   };
 }
 
@@ -558,7 +588,7 @@ export interface GameRegistry {
   findGame(name: string): RegisteredGame | null;
 }
 
-/** How a host with a client gets its game. */
+/** How a host gets its game, from whoever starts it. */
 export interface GameChoice {
   /** Null for content with no mission packs and no registered version */
   readonly content: GameContent | null;
