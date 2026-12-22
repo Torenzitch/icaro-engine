@@ -136,14 +136,25 @@ Deno.test("Sys_PageURL names the content the page runs, keeps a valid server=, a
       );
       assertEqual(
         sys.sysPageURL(null),
-        "https://example.test/play/?game=rogue" + server,
-        "cleared room keeps game and server",
+        "https://example.test/play/?base=id1&game=rogue" + server,
+        "cleared room keeps base, game and server",
+      );
+      sys.sysSetPageContent("icaro", ["mygame"]);
+      assertEqual(
+        sys.sysPageURL(null),
+        "https://example.test/play/?base=icaro&game=mygame" + server,
+        "a game over Icaro's base: a reload doesn't ask for id's data",
       );
       sys.sysSetPageContent("librequake");
       assertEqual(
         sys.sysPageURL("AB12"),
         "https://example.test/play/?room=AB12&base=librequake" + server,
         "LibreQuake played without the address's pack: the link has none",
+      );
+      assertEqual(
+        sys.sysPageURL(null),
+        "https://example.test/play/?" + server.slice(1),
+        "no game directory: the launcher's own pick stands",
       );
     } finally {
       sys.sysSetPageContent(null);
@@ -345,6 +356,64 @@ Deno.test("a host's invite shares the room's link, or copies it, and always show
         }
       },
     });
+  } finally {
+    shellInstall(shellDefaults);
+  }
+});
+
+Deno.test("an itch.io game's invite is its itch page, shown to type where it can't be copied", async () => {
+  hostReply = () => Promise.resolve({ id: "ABCD2345", public: false });
+  const copied = [];
+  const writeText = (text) => Promise.resolve(void copied.push(text));
+  const refuse = () =>
+    Promise.reject(new DOMException("no", "NotAllowedError"));
+  shellInstall(shellWebDriver);
+  try {
+    for (
+      const [url, typed] of [
+        // 40 characters fill the menu's line, and 41 don't fit
+        [
+          "https://maker.itch.io/swarm-party/",
+          "maker.itch.io/swarm-party/?room=ABCD2345",
+        ],
+        [
+          "https://maker.itch.io/swarm-partys/",
+          "Can't share here: use the code above",
+        ],
+      ]
+    ) {
+      const document = {
+        querySelector: (selector) =>
+          selector === 'meta[name="icaro-itch"]' ?
+            { getAttribute: () => url } :
+            null,
+      };
+      await withGlobals({ document }, () =>
+        beginGame({
+          link: {},
+          then: async () => {
+            const link = url + "?room=ABCD2345";
+            assertEqual(rowValue("invite.link"), link, "the link");
+            assertEqual(rowValue("invite.code"), "ABCD2345", "the code");
+            assertEqual(pageUrls.join(), ROOM_URL, "the page's own address");
+            const says = async (navigator) => {
+              await withGlobals({ navigator }, async () => {
+                menu_dispatch.mKeydown(keyCodes.K_ENTER);
+                await settle();
+              });
+              return menu_dispatch.mMenuRows()
+                .find((row) => row.id === "invite.status")?.label;
+            };
+            assertEqual(
+              await says({ clipboard: { writeText } }),
+              "Link copied",
+            );
+            assertEqual(copied.pop(), link, "what was copied");
+            const refused = { share: refuse, clipboard: { writeText: refuse } };
+            assertEqual(await says(refused), typed, "neither works");
+          },
+        }));
+    }
   } finally {
     shellInstall(shellDefaults);
   }

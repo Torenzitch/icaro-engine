@@ -103,6 +103,8 @@ const SHELL = [
   "./",
   "index.html",
   "privacy/",
+  // the launcher's link: a host with no directory index answers only this
+  "privacy/index.html",
   // every bundled library's licence (tools/client-build/licences.js)
   "static/licences.txt",
   "src/main.ts",
@@ -112,12 +114,13 @@ const SHELL = [
   "static/icon-192.png",
   "static/icon-maskable-512.png",
   "static/apple-touch-icon.png",
-  // the launcher's backdrops (content/base/gen/launcher_art.js)
+  // the launcher's backdrops and font (content/base/gen/launcher_art.js)
   "static/backdrop-wide.png",
   "static/backdrop-tall.png",
+  "static/icaro.woff",
 ];
 
-// The formats the game plays: the extensions of cd_audio.ts MUSIC_HANDLERS,
+// The formats the game plays: the extensions of music_formats.ts MUSIC_HANDLERS,
 // copied because this classic worker imports nothing (apps/web/tests/sw_test.js checks
 // that the two agree)
 const MUSIC_EXTENSIONS = [
@@ -230,7 +233,12 @@ async function putIfOk(cache, key, response) {
     return;
   }
   try {
-    await cache.put(key, response);
+    // a browser refuses a redirected response for a navigation, and the site's
+    // Worker redirects each index.html to its folder: store a copy without that
+    await cache.put(
+      key,
+      response.redirected ? new Response(response.body, response) : response,
+    );
   } catch {
     // over quota: the page still gets the response
   }

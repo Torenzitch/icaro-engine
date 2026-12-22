@@ -88,7 +88,7 @@ adds:
   neither `?base=` nor `?game=` (a bare visit, a `?map=` or `?room=` link)
   becomes `?base=icaro&game=<game>` before the page reads it
   (`urlCfgDefaultGameSearch`). `?base=` or `?game=` still pick other content. The launcher
-  (`?launcher=1`) then offers only the game's card; other content needs a
+  (`?launcher=1`) then offers only the game's Play; other content needs a
   link with its `?base=`.
 - **Offline play**: `sw.js`'s `GAME_PAKS` lists the game's paks, which the
   worker keeps with Icaro's own (see "Headers and caching"), and `_headers`
@@ -328,9 +328,10 @@ and answers ranges from that copy offline. On activate it drops a pak in that
 cache that the deploy no longer ships. The
 LibreQuake zips' download needs a host that honours `Range` (see above).
 
-With the default `html_handling`, `/index.html` redirects to `/`. `sw.js`
-precaches both, so the cached `index.html` is a redirected response; only a
-navigation to `/index.html` while offline would use it.
+With the default `html_handling`, `/index.html` redirects to `/`, and
+`/privacy/index.html`, which the launcher links, to `/privacy/`. `sw.js`
+precaches both spellings, and stores a redirected response as a plain one, so
+that either opens offline.
 
 ## Not set up
 

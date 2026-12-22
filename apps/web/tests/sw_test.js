@@ -3,7 +3,7 @@
 // Icaro's base pak kept for offline play, network-first code, music cached
 // whole and served by Range, and the page's cache-urls message.
 
-import { MUSIC_HANDLERS } from "../../../src/platform/browser/audio/cd_audio.ts";
+import { MUSIC_HANDLERS } from "../../../src/platform/browser/audio/music_formats.ts";
 import {
   PAK_BASE_URL,
   PAK_ENGINE_URL,
@@ -41,13 +41,16 @@ class FakeCache {
   match(key) {
     const e = this.entries.get(FakeCache.keyOf(key));
     if (e === undefined) return Promise.resolve(undefined);
-    return Promise.resolve(
-      new Response(e.body, {
-        status: e.status,
-        statusText: e.statusText,
-        headers: e.headers,
-      }),
-    );
+    const response = new Response(e.body, {
+      status: e.status,
+      statusText: e.statusText,
+      headers: e.headers,
+    });
+    // a browser's cache keeps the mark of a followed redirect
+    if (e.redirected) {
+      Object.defineProperty(response, "redirected", { value: true });
+    }
+    return Promise.resolve(response);
   }
 
   async put(key, response) {
@@ -58,6 +61,7 @@ class FakeCache {
       status: response.status,
       statusText: response.statusText,
       headers: [...response.headers],
+      redirected: response.redirected,
     });
   }
 }
@@ -354,6 +358,26 @@ Deno.test("sw: install precaches the shell but no pak, and an offline launch sti
   const unknown = await w.fetch(new Request(SCOPE + "src/never_loaded.js"));
   if (unknown.status !== 404) {
     fail("uncached module offline should 404, got " + unknown.status);
+  }
+});
+
+Deno.test("sw: a page the host redirects still opens offline", async () => {
+  const w = loadWorker({
+    ...FILES,
+    "/game/privacy/index.html": "privacy",
+  });
+  // as fetch() answers where the host sends index.html to its folder
+  const answer = w.net.answer;
+  w.net.answer = (request) =>
+    Object.defineProperty(answer(request), "redirected", { value: true });
+  await w.lifecycle("install");
+  w.net.online = false;
+  for (const path of ["privacy/index.html", "index.html"]) {
+    const page = await w.fetch(navigation(SCOPE + path));
+    // a browser fails a navigation answered with a redirected response
+    if (page.status !== 200 || page.redirected) {
+      fail(path + " offline: " + page.status + " " + page.redirected);
+    }
   }
 });
 

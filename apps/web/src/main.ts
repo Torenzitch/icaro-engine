@@ -26,6 +26,7 @@ import {
   urlCfgDefaultGameSearch,
 } from "../../../src/platform/browser/url_config.ts";
 import { introGate } from "./intro.ts";
+import { itchPageHooks, itchRoom } from "./itch_room.ts";
 import { pwaInitLaunchQueue } from "./pwa_launch.ts";
 import {
   PAK_BASE_URL,
@@ -37,33 +38,41 @@ import { productsSet } from "../../../src/platform/ports/products_port.ts";
 import { quakeProducts } from "../../../src/games/quake/products.ts";
 import {
   PAGE_GAME_META,
+  pageItchURL,
+  pageOnItch,
   pageSetting,
 } from "../../../src/platform/page_settings.ts";
 
 productsSet(quakeProducts);
-sysSetPage(browserPageHooks);
+sysSetPage(pageOnItch() ? itchPageHooks(browserPageHooks) : browserPageHooks);
 
-// what the page was opened with, before defaultGameApply rewrites it
+// what the page was opened with, before addressApply rewrites it
 const loadedURL = location.href;
 
 // Web-only: a page built for a fork's game directory (tools/client-build/build.js
 // client-build-game) names it in a <meta>; a URL that names no
 // content gets ?base=icaro&game=<game> before anything reads it
 // (urlCfgDefaultGameSearch), so the launcher, a reload and a shared link all
-// see the game
-function defaultGameApply() {
-  const search = urlCfgDefaultGameSearch(
-    location.search,
-    pageSetting(PAGE_GAME_META),
-  );
-  if (search === null) return;
+// see the game. On itch.io the room an invite names goes in first (itch_room.ts)
+function addressApply() {
+  const itch = pageItchURL();
+  const room = itch === null ? null : itchRoom(itch);
+  let search = location.search;
+  if (room !== null) {
+    const params = new URLSearchParams(search);
+    params.set("room", room);
+    search = "?" + params.toString();
+  }
+  search = urlCfgDefaultGameSearch(search, pageSetting(PAGE_GAME_META)) ??
+    search;
+  if (search === location.search) return;
   history.replaceState(
     history.state,
     "",
     location.pathname + search + location.hash,
   );
 }
-defaultGameApply();
+addressApply();
 
 // The engine starts downloading now, in parallel with the intro page. A
 // failure is reported where main() awaits it, not as an unhandled rejection
@@ -103,9 +112,11 @@ declare global {
 // launcher has fetched: those may arrive before the worker is in control, and
 // the engine then doesn't ask for them again. ?sw=off unregisters it. The
 // Vite dev server registers none: fetching sw.js again after a restart or a
-// port change fails, and logs an error that hides real ones.
+// port change fails, and logs an error that hides real ones. A page packaged
+// for itch.io has no sw.js.
 function swRegister() {
   if (
+    pageOnItch() ||
     typeof navigator === "undefined" ||
     !("serviceWorker" in navigator) ||
     !window.isSecureContext

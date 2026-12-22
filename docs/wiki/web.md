@@ -18,22 +18,29 @@ from a link, so this part has no Quake counterpart, and three rules shape it:
 
 ## In the code
 
-- `apps/web/`: the page. `src/main.ts` is the entry, `src/intro.ts` the launcher,
-  `src/engine_start.ts` starts the engine, `src/server_worker.ts` runs the
-  server, and `sw.js` is the service worker.
+- `apps/web/`: the page. `src/main.ts` is the entry, `src/intro.ts` decides
+  what a launch starts and whether to ask first, `src/launcher.ts` is the page
+  that asks, `src/engine_start.ts` starts the engine, `src/game_data_panel.ts` is
+  the Game data panel, `src/server_worker.ts` runs the server, and `sw.js` is the
+  service worker. `src/page_ui.ts` is what the launcher and Game data share: the
+  look, the file picker and the list of games. The launcher and what it imports
+  are one chunk; the engine is another, with the panel and all audio code in it,
+  which the launcher must not import.
 - `src/platform/browser/`: `librequake.ts` (download and install),
-  `userdata.ts` (the player's own files), `mod_install.ts` (unpacking and
+  `userdata.ts` (the player's own files: storing, importing and mounting them,
+  with no UI), `mod_install.ts` (unpacking and
   storing maps and mods), `url_config.ts` (URL parameters), `pad_nav.ts` (a gamepad
   on the launcher and in Game data),
   `a11y_mirror.ts` (screen readers), `error_display.ts` (the crash screen).
 - `src/platform/`: `librequake_release.ts` (the pinned release) and
   `pak_prefetch.ts`.
-- `tools/client-build/` (the client build), `apps/edge/client/` (the Worker that
+- `tools/client-build/` (the client build and the itch.io zip), `apps/edge/client/` (the Worker that
   serves the site) and `apps/edge/librequake/` (the one that serves LibreQuake).
 - Tests: `tests/platform/browser/`, `apps/web/tests/`.
 
 The launcher links a privacy page, `apps/web/privacy/index.html`, which the
-service worker keeps for offline use. It states what the code does, so a change
+service worker keeps for offline use. The link names `index.html`, since not
+every host has a directory index. It states what the code does, so a change
 to what the browser stores, what the lobby receives or keeps, or which other
 companies are involved changes that page too. A game's build puts the game's
 name wherever the page says "Icaro", and its contact in the Contact section
@@ -44,11 +51,21 @@ and the licence of every library the build bundles, with the address of the
 commit it was built from. `tools/client-build/licences.js` makes it from
 `LICENSE`, `vendor/` and `node_modules/`.
 
+All three open in a new tab: in another site's frame GitHub refuses to load,
+and any page there takes the game's place. A gamepad's A can't open a tab by
+itself, so there it asks for a key, click or tap.
+
 ## How a launch works
 
-The launcher is drawn before the engine loads. It offers Icaro's base in one
-press, LibreQuake (the full download of 116 MB or the lite one of 56 MB), the
-player's own data, and joining a room by its code. Someone who has played on the
+The launcher is drawn before the engine loads. Its one large button plays Icaro's
+base. Under it a row each opens for LibreQuake (the full download of 116 MB or
+the lite one of 56 MB), the player's own files and the games they start, and
+joining a room by its code. A link has a large button of its own: Play or Join,
+Download when it needs LibreQuake, or Add files when it needs the player's.
+The page of a game's build has the Join a room row too, under its Play. In a
+narrow frame no more than 440 px high, the game's name goes beside a small mark,
+so that all of the large button shows.
+Someone who has played on the
 device before skips it when nothing needs downloading; `?launcher=1` shows it
 anyway.
 
@@ -134,24 +151,76 @@ URL parameters:
   [official servers](netplay.md#official-servers).
 
 The dev servers are in `.claude/launch.json`: `static` (8137), `client-worker`
-(8788, the built site) and `lobby` (4433). The launcher's art is drawn by
+(8788, the built site) and `lobby` (4433). The launcher's art, and the font that
+it, Game data and the loading screen use, are made by
 `content/base/gen/launcher_art.js` and never committed; restart the dev server
-after changing its sources. The Vite dev server's page registers no service
+after changing their sources. The font (`content/base/gen/webfont.js`, 2.4 KB) is
+the menu's small lettering, 8 pixels tall: set text in multiples of 8 px. It has
+ASCII and "…"; anything else falls back to the system's monospace. The Vite dev server's page registers no service
 worker (offline play is tried on the built site); `?sw=off` removes one
 registered before.
+
+## itch.io
+
+`deno task client-build-itch <game>` makes `apps/web/dist-itch/<game>.zip`, an
+itch.io HTML5 game: the `client-build-game` build, zipped by
+`tools/client-build/itch.js`. The game needs an `icaro.json`, with the game's
+itch page as its `url`.
+
+itch serves the files from its own CDN, in a frame on the game's page, with no
+`_headers` and no directory index, and all its games share one origin. So
+the zip has no `_headers`, source maps, service worker or web app manifest,
+and the page names the game's itch page (`<meta name="icaro-itch">`, the `url`):
+
+- no service worker is registered;
+- there is no Game data, in Options or as `menu_gamedata`: a player's own paks
+  shouldn't sit where another game can read them;
+- without a `lobby` in `icaro.json` there is no Rooms row and no Join a room on
+  the launcher, as the default,
+  `/mp/lobby` on the page's host, would be itch's CDN.
+
+Rooms need [the game's own lobby](../../apps/lobby/worker/README.md#a-game-on-itchio).
+An invite there links to the itch page with `?room=<code>`, as itch doesn't support sharing the
+frame's own address (`src/ui/menu/invite.ts`). itch doesn't pass that query to the game:
+
+- In Chromium the game reads the code from `document.referrer`
+  (`apps/web/src/itch_room.ts`): only a valid room code, only from the itch page's
+  origin, and only when the frame's own address names no room. The rooms left in a
+  tab are kept in `sessionStorage`, so a reload doesn't go back to one. The link of a
+  room left in the same tab doesn't join it again either: type the code.
+- Firefox and Safari give the game the origin alone, so a player there types the
+  code in _Join a room_. The invite screen always shows it.
+- Where the browser refuses both sharing and copying, _Share link_ shows the link to
+  type, or points to the code when the link is over 40 characters.
+
+The build stops at itch's limits: 1,000 files, 500 MB in all, 200 MB a file,
+240 characters a path (and at the client build's own 25 MiB a file).
+
+On itch's Edit game page:
+
+- Kind of project: **HTML**, and tick "This file will be played in the browser"
+  on the uploaded zip.
+- Viewport: at least **960 x 540**.
+- Frame options: the **fullscreen button**, and **Mobile friendly**.
+- **SharedArrayBuffer support** off: the engine doesn't use it.
+
+A phone that hosts a room there can lock, and stop the game for everyone:
+itch's frame refuses the screen wake lock. Copying to the clipboard is refused
+too (Chromium).
 
 ## Features
 
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Launcher, and LibreQuake full or lite | done | |
-| Your own paks, mods, saves, configs and demos: add, import and export | done | on the launcher or in Options, Game data; paks, mods, saves and demos can be removed there |
+| Your own paks, mods, saves, configs and demos: add, import and export | done | on the launcher or in Options, Game data; Game data has a row for each game, and Remove there takes all of its files |
 | A gamepad on the launcher and in Game data | done | the D-pad or left stick moves, A or Start presses, B closes Game data and pauses the launcher's download. Browsers don't let a pad open a file picker, so A there asks for a key, click or tap |
 | Maps and mods as a `.zip` or loose files in those pickers | done | mods need the registered Quake, maps alone don't; folders can't be picked or dropped |
 | Offline play and fast repeat launches | done | |
 | Install as an app, with icons and splash screens | done | relaunching the open app from a link is Chromium only; the manifest has no screenshots |
 | Screen reader mirror of messages and menus | done | reads the menu port, so every menu a player can reach is read |
 | One bundle with vendored libraries, no CDN | done | |
+| A game as an itch.io HTML5 game | done | `deno task client-build-itch <game>`; not yet uploaded to itch.io |
 | Hosting on Cloudflare | done | `deno task client-build`, then each Worker's README |
 
 ## In flight and planned
