@@ -816,18 +816,22 @@ export function urlCfgLobbyServer(raw: unknown): string | null {
  * null when the link's server is refused: it must be one of official, the
  * addresses in apps/web/src/official_servers.ts. A page on this machine
  * (pageHostname, as location.hostname) may also join a server on this machine
- * or a private network, to try one out.
+ * or a private network, to try one out. devLan (the dev server only, never a
+ * built page): a page served to a private network, such as a phone's on the
+ * same Wi-Fi, may join a server there too.
  */
 export function urlCfgGameServer(
   raw: unknown,
   pageHostname: string,
   official: readonly string[],
+  devLan = false,
 ): string | null {
   const server = sysParseLobbyURL(raw);
   if (server === null) return null;
   if (official.includes(server)) return server;
-  return urlCfgHostIsLoopback(pageHostname) &&
-      urlCfgHostIsLocal(new URL(server).hostname) ?
+  const pageOk = urlCfgHostIsLoopback(pageHostname) ||
+    (devLan && urlCfgHostIsLocal(pageHostname));
+  return pageOk && urlCfgHostIsLocal(new URL(server).hostname) ?
     server :
     null;
 }

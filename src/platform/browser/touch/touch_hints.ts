@@ -7,7 +7,7 @@
 import { touchArea, touchPort } from "../../ports/touch_port.ts";
 import { ca_connected } from "../../key_codes.ts";
 import { touchButtonById } from "./touch_controls.ts";
-import { touch_hints, touchUpright } from "./touch_cvars.ts";
+import { touch_hint_fire, touch_hints, touchUpright } from "./touch_cvars.ts";
 import { makeDiv, touchEls } from "./touch_dom.ts";
 import { touchState } from "./touch_state.ts";
 
@@ -187,6 +187,8 @@ function place(): void {
   }
   label.textContent = step === HINT_WEAPONS && touchPort.wheelCovers() ?
     WHEEL_HINT :
+    step === HINT_FIRE && touch_hint_fire.string !== "" ?
+    touch_hint_fire.string :
     HINT_TEXT[step];
   placedStep = step;
   placedWidth = vw;

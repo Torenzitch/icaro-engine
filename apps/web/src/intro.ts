@@ -314,6 +314,17 @@ export function introIsDevHost(hostname: string): boolean {
   return INTRO_DEV_HOSTS.has(hostname);
 }
 
+// The dev server only (vite --host 0.0.0.0), never a built page: a device on
+// the same private network, such as a phone on the Wi-Fi, reads the local paks
+// as this machine does. 10/8, 172.16/12 and 192.168/16.
+const INTRO_PRIVATE_IP = /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+(\.\d+)?$/;
+const INTRO_DEV_SERVER =
+  (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true;
+
+function introIsDevLan(hostname: string): boolean {
+  return INTRO_DEV_SERVER && INTRO_PRIVATE_IP.test(hostname);
+}
+
 // Whether a local server answers a HEAD for path with a file: a 2xx that
 // isn't HTML (a server's fallback page for a missing file)
 async function introServed(
@@ -349,7 +360,10 @@ export async function introLocalPaks(
   doFetch: typeof fetch = globalThis.fetch,
   dir = INTRO_ID1_PAK,
 ): Promise<IntroPaks> {
-  if (introIsDevHost(hostname) === false || typeof doFetch !== "function") {
+  if (
+    (introIsDevHost(hostname) === false && introIsDevLan(hostname) === false) ||
+    typeof doFetch !== "function"
+  ) {
     return { pak0: false, pak1: false };
   }
   const pak0 = await introServed(udPakKey(dir), doFetch);

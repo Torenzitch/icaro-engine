@@ -545,6 +545,22 @@ Deno.test("a ?connect= link joins only an official server, or a local one from a
   }
 });
 
+Deno.test("URLCfg_GameServer: the dev server lets a private-network page join a private server", () => {
+  const cases: [string, string, string | null][] = [
+    ["ws://192.168.1.20:26000", "192.168.1.5", "ws://192.168.1.20:26000"],
+    ["ws://10.0.0.2:26000", "10.0.0.9", "ws://10.0.0.2:26000"],
+    ["wss://evil.example", "192.168.1.5", null],
+    ["ws://192.168.1.20:26000", "quake.anglezarke.games", null],
+    ["ws://8.8.8.8:26000", "192.168.1.5", null],
+  ];
+  for (const [raw, page, expected] of cases) {
+    const got = urlCfgGameServer(raw, page, [], true);
+    if (got !== expected) {
+      throw new Error(`${raw} on ${page}: expected ${expected}, got ${got}`);
+    }
+  }
+});
+
 Deno.test("URLCfg_LobbyPrompt shows the whole host on lines that fit", () => {
   const host = "official.example." + "a".repeat(60) + ".evil.example";
   const prompt = urlCfgLobbyPrompt("wss://" + host + "/mp");

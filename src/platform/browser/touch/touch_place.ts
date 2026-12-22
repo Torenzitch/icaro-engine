@@ -18,6 +18,7 @@ import {
   touch_lefthanded,
   touch_opacity,
   touch_size,
+  touch_down,
   touch_stick,
   touchLayoutScale,
   touchUpright,
@@ -74,6 +75,10 @@ const _hudRect = { x: 0, y: 0, w: 0, h: 0 }; // a footprint rectangle
 
 // Whether the last layout showed DOWN (touchPort.canDescend)
 let downShown = true;
+// DOWN while it does something, unless the game said it never does (touch_down 0)
+function touchDownWanted(): boolean {
+  return touch_down.value !== 0 && touchPort.canDescend();
+}
 // Whether the last layout showed the weapon buttons (touchPort.hasWeapons)
 let weaponsShown = true;
 
@@ -137,7 +142,7 @@ export function touchLayout() {
   let n = 0;
   let highest = 0; // the top of the highest default button
   weaponsShown = touchPort.hasWeapons();
-  downShown = touchPort.canDescend();
+  downShown = touchDownWanted();
   for (const d of TL_MOVABLE) {
     if (!weaponsShown && touchIsWeaponButton(d.id)) continue;
     if (d.stickSide) continue; // the HUD lift is the action side's
@@ -372,7 +377,7 @@ export function touchLayoutFrame(): void {
     touchMeasureHud() || touchLayoutKey() !== layoutKey ||
     tlState.tlVersion !== layoutVersion ||
     touchPort.hasWeapons() !== weaponsShown ||
-    touchPort.canDescend() !== downShown
+    touchDownWanted() !== downShown
   ) {
     touchLayout();
   }

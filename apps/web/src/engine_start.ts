@@ -607,6 +607,8 @@ export async function engineStart(
       raw,
       location.hostname,
       OFFICIAL_SERVERS.map((official) => official.address),
+      // the dev server only: a phone on the same Wi-Fi may join a room there
+      (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true,
     );
     if (server !== null) {
       cbufAddText('connect "' + server + '"\n');

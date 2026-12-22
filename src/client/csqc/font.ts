@@ -6,7 +6,10 @@
  * A font file (TrueType or OpenType) is read from the paks and handed to a
  * backend, in the browser the `FontFace` API: Icaro parses no font itself.
  * Each glyph is rasterised by the backend the first time it is drawn, at the
- * size the program loaded, and kept as a picture in the 2D atlas. Until the
+ * size it lands on the screen, in physical pixels, and kept as a picture in
+ * the 2D atlas, so text is drawn a texel to a pixel and stays sharp under the
+ * atlas's nearest filtering. The sizes the program loaded are only a fallback,
+ * once a font has made too many sizes. Until the
  * font has loaded, and for a font that fails to, the character set is drawn,
  * as DarkPlaces does for a font it can't load.
  *
@@ -225,6 +228,22 @@ function usable(slot: number): CsqcFont | null {
   return font !== undefined && font.face.state === "ready" ? font : null;
 }
 
+/** How many sizes one face makes before falling back to the loaded ones */
+const MAX_SCREEN_SIZES = 48;
+
+/**
+ * The size to draw a line h units high: the one it covers on the screen,
+ * rounded to a whole pixel, or the loaded size nearest h
+ */
+function sizeFor(font: CsqcFont, h: number): FontSize {
+  const px = Math.round(h * csqcDraw.drawGetCanvasScale(0));
+  if (
+    px >= 4 && px <= 256 &&
+    (font.face.sizes.has(px) || font.face.sizes.size < MAX_SCREEN_SIZES)
+  ) return faceSize(font.face, px);
+  return nearest(font, h);
+}
+
 /** The loaded size nearest the height asked for */
 function nearest(font: CsqcFont, height: number): FontSize {
   let best = font.sizes[0];
@@ -276,13 +295,17 @@ export function csqcFontDraw(
 ): boolean {
   const font = usable(slot);
   if (font === null) return false;
-  const size = nearest(font, h);
+  const size = sizeFor(font, h);
   if (size.ascent === 0) {
     size.ascent = backend!.ascent(font.face.family, size.px);
   }
   const sx = w / size.px;
   const sy = h / size.px;
   const color = csqcDraw.drawPackColor(rgb, alpha);
+  // on whole screen pixels, so each texel lands on one
+  const scale = csqcDraw.drawGetCanvasScale(0);
+  const snap = (v: number) => Math.round(v * scale) / scale;
+  y = snap(y);
   let pen = x;
   for (let i = skip; i < text.length; i++) {
     const g = glyphOf(font, size, text.charCodeAt(i));
@@ -293,8 +316,8 @@ export function csqcFontDraw(
         0,
         g.image.width,
         g.image.height,
-        pen + g.left * sx,
-        y + (size.ascent - g.top) * sy,
+        snap(pen + g.left * sx),
+        y + Math.round(size.ascent - g.top) * sy,
         g.image.width * sx,
         g.image.height * sy,
         color,
@@ -318,7 +341,7 @@ export function csqcFontWidth(
 ): number {
   const font = usable(slot);
   if (font === null) return -1;
-  const size = nearest(font, h);
+  const size = sizeFor(font, h);
   const sx = w / size.px;
   let width = 0;
   for (let i = skip; i < text.length; i++) {

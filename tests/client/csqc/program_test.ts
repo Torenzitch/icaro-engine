@@ -197,6 +197,7 @@ import {
 } from "../../../src/console/keys/tables.ts";
 import { keyEvent } from "../../../src/console/keys/keys.ts";
 import {
+  drawGetCanvasScale,
   drawGetVirtualHeight,
   drawGetVirtualWidth,
 } from "../../../src/ui/canvas.ts";
@@ -3942,7 +3943,14 @@ Deno.test("csqc fonts: loadfont makes a slot findfont finds, drawn from the file
       16,
       "prefix skipped",
     );
-    assertEqual(csqcFontWidth(slot, 16, 16, "i", 0), 6, "its own advance");
+    // rasterised at the size it covers on the screen, where the glyph's own
+    // 2 px narrowing is 2 screen pixels
+    const px = Math.round(16 * drawGetCanvasScale(0));
+    assertEqual(
+      csqcFontWidth(slot, 16, 16, "i", 0),
+      8 - 2 * 16 / px,
+      "its own advance",
+    );
     assert(csqcFontDraw(slot, 0, 0, 16, 16, "ab", [1, 1, 1], 1, 0), "drawn");
     assertEqual(
       csqcFontLoad("mono", "fonts/test", "8", -1),

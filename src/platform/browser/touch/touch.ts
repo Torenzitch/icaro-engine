@@ -16,6 +16,7 @@
 import type { InputDriver } from "../../ports/input_port.ts";
 import { wakeLockHold, wakeLockRelease } from "../wake_lock.ts";
 import { touchState } from "./touch_state.ts";
+import { touch_label_fire, touch_label_jump } from "./touch_cvars.ts";
 import { runLockCreate } from "./touch_runlock.ts";
 import { hintsCreate, hintsFrame } from "./touch_hints.ts";
 import { touchReleasePointers, touchRouterListen } from "./touch_router.ts";
@@ -273,6 +274,18 @@ export function touchFrame(): void {
   touchWheelFrame();
   hintsFrame();
   touchUpdatePortraitPrompt();
+  touchUpdateLabels();
+}
+
+// touch_label_fire and touch_label_jump: a game's own names for FIRE and JUMP
+function touchUpdateLabels(): void {
+  for (const b of holdButtons) {
+    let own = "";
+    if (b.id === "touch-fire" || b.id === "touch-fire2") own = touch_label_fire.string;
+    else if (b.id === "touch-jump") own = touch_label_jump.string;
+    const label = own !== "" ? own.slice(0, 8) : b.label;
+    if (b.el.textContent !== label) b.el.textContent = label;
+  }
 }
 
 // A hidden page may never hear that a finger lifted

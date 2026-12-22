@@ -59,7 +59,20 @@ export const touch_look_screen = makeCvarDesc("touch_look_screen", "1", true);
 // Drag look acceleration: fast flicks turn further than slow drags; 0 = off
 export const touch_look_accel = makeCvarDesc("touch_look_accel", "0", true);
 
+// A game's own names for FIRE and JUMP (its autoexec.cfg sets them, such as
+// "USE" for a game without weapons); empty keeps the built-in name. Not archived.
+export const touch_label_fire = makeCvarDesc("touch_label_fire", "");
+export const touch_label_jump = makeCvarDesc("touch_label_jump", "");
+// and the first-run hint for FIRE in such a game; empty keeps the built-in one
+export const touch_hint_fire = makeCvarDesc("touch_hint_fire", "");
+// 0: the game has no use for DOWN, so it never shows (the layout editor still has it)
+export const touch_down = makeCvarDesc("touch_down", "1");
+
 export function touchRegisterCvars(): void {
+  touchPort.cvarRegisterVariable(touch_label_fire);
+  touchPort.cvarRegisterVariable(touch_label_jump);
+  touchPort.cvarRegisterVariable(touch_hint_fire);
+  touchPort.cvarRegisterVariable(touch_down);
   touchPort.cvarRegisterVariable(touch_aimassist);
   touchPort.cvarRegisterVariable(touch_sensitivity);
   touchPort.cvarRegisterVariable(touch_gyro);
