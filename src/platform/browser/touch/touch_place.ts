@@ -16,10 +16,11 @@ import {
 } from "./touch_layout.ts";
 import { touchState } from "./touch_state.ts";
 import {
+  touch_down,
+  touch_fire,
   touch_lefthanded,
   touch_opacity,
   touch_size,
-  touch_down,
   touch_stick,
   touchLayoutScale,
   touchUpright,
@@ -96,7 +97,8 @@ let weaponsShown = true;
 // The cvars the layout is made from
 function touchLayoutKey(): string {
   return touch_size.string + "|" + touch_opacity.string + "|" +
-    touch_lefthanded.string + "|" + touch_stick.string;
+    touch_lefthanded.string + "|" + touch_stick.string + "|" +
+    touch_fire.string;
 }
 
 /**
@@ -255,6 +257,13 @@ export function touchLayout() {
     // Nor DOWN out of the water, though the editor always has it; held as it
     // goes, it lets go
     if (d.id === "touch-movedown" && !downShown && !touchState.editing) {
+      b.el.style.display = "none";
+      if (b.touches !== undefined && b.touches.size > 0) touchReleaseHold(b);
+    }
+    // Nor FIRE in a game that has no use for it (touch_fire 0)
+    if (
+      d.id === "touch-fire" && touch_fire.value === 0 && !touchState.editing
+    ) {
       b.el.style.display = "none";
       if (b.touches !== undefined && b.touches.size > 0) touchReleaseHold(b);
     }

@@ -28,6 +28,11 @@ import {
   LQError,
   type LQInstallOpts,
 } from "../../../src/platform/browser/librequake.ts";
+import {
+  autosaveAnswer,
+  autosaveWaiting,
+} from "../../../src/platform/browser/autosave.ts";
+import { saveDirOver } from "../../../src/platform/save_names.ts";
 import { modStoredItems } from "../../../src/platform/browser/mod_install.ts";
 import {
   padAct,
@@ -623,12 +628,27 @@ function linkMenu(page: Launcher, r: LauncherRequest): HTMLButtonElement {
     want.base === "icaro" && urlCfgGames(params).length === 0 ?
     BASE_NOTE :
     introWhy(params, want, site);
+  // a game's own page asks here whether to go on with the game that was closed
+  const dir = want.base === "icaro" && introJoins(params) === false &&
+      pageSetting(PAGE_GAME_META, page.doc) !== null ?
+    saveDirOver("icaro", urlCfgGames(params).at(-1)?.dir ?? "id1") :
+    null;
+  const waiting = dir !== null && autosaveWaiting(dir, Date.now());
   const play = addLead(
     page,
-    introJoins(params) ? "Join" : "Play",
+    introJoins(params) ? "Join" : waiting ? "Continue" : "Play",
     why,
-    () => page.finish(want.base),
+    () => {
+      if (dir !== null && waiting) autosaveAnswer(dir, true, Date.now());
+      page.finish(want.base);
+    },
   ).button;
+  if (dir !== null && waiting) {
+    uiButton(page.doc, page.menu, "Start again", () => {
+      autosaveAnswer(dir, false, Date.now());
+      page.finish(want.base);
+    }, "intro-again");
+  }
   // a game's own page is all its player sees, so a room's code goes in here.
   // Its content comes with the build: joining counts as having played
   const own = pageSetting(PAGE_GAME_META, page.doc);
@@ -1106,7 +1126,13 @@ function addFooter(page: Launcher): void {
   link("Privacy", "privacy/index.html");
   // written by tools/client-build/licences.js
   link("Licences", "static/licences.txt");
-  link("Source code", ICARO_SOURCE_URL);
+  // a page built for a game carries its own source, with its engine changes
+  link(
+    "Source code",
+    pageSetting(PAGE_GAME_META, doc) === null ?
+      ICARO_SOURCE_URL :
+      "static/source.zip",
+  );
   status = uiStatus(doc, foot, "intro-foot-status");
 }
 
@@ -1178,6 +1204,13 @@ function prefetch(page: Launcher, want: IntroWanted): void {
     env.prefetch(PAK_ENGINE_URL);
     if (want.named === false || want.base === "icaro") {
       env.prefetch(PAK_BASE_URL);
+    }
+    // and the paks of the game this page was built for
+    const own = pageSetting(PAGE_GAME_META, page.doc);
+    if (own !== null) {
+      for (let i = 0; i < 3; i++) {
+        env.prefetch(`static/icaro/${own}/pak${i}.pak`);
+      }
     }
   });
 }

@@ -6,6 +6,7 @@
 // (`+a`, for an entity frame that isn't 0), as texture handles, and a liquid's
 // opacity.
 
+import { isGlossTexture } from "../shared/cvars.ts";
 import {
   type MaterialFrames,
   type MaterialRows,
@@ -140,7 +141,7 @@ export function worldMaterialsAdd(
  */
 export function isMirrorTexture(t: Texture): boolean {
   return typeof t.name === "string" &&
-    t.name.substring(0, 10) === "window02_1";
+    (t.name.substring(0, 10) === "window02_1" || isGlossTexture(t.name));
 }
 
 /** The handles of the textures t's cycle shows, t's own first. */

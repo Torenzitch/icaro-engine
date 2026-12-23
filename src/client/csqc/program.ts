@@ -1293,6 +1293,9 @@ function csqcExecute(fnum: number): void {
   }
 }
 
+const CSQC_DEV_SERVER =
+  (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true;
+
 /**
  * Whether the `csprogs.dat` that wins comes from the game the page was built
  * for: the game directory of the page's `icaro-game` meta, with the file the
@@ -1300,12 +1303,15 @@ function csqcExecute(fnum: number): void {
  * directory (a link's `?game=`, an added pak) and a file the player stored
  * all answer no. The program can't change any of it, nor a server, nor a link.
  * Used with a program loaded from the files, never a downloaded one.
+ * The dev server's page has no meta and serves the developer's own files, so
+ * a program of theirs counts there as it will on the built page.
  */
 export function csqcIsPageGame(
   doc: Document | undefined = globalThis.document,
   dir: string | null = comCsprogsGameDir(),
 ): boolean {
   const page = pageSetting(PAGE_GAME_META, doc);
+  if (page === null && CSQC_DEV_SERVER) return dir !== null;
   return page !== null && dir !== null && dir === page.toLowerCase();
 }
 

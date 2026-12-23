@@ -33,6 +33,20 @@ export const scr_conspeed = {
   archive: true,
   flags: URL_SAFE,
 };
+// Icaro: 0 keeps the page's loading screen up until the first level has
+// started, for a game that would rather not show the console
+export const scr_loadconsole = {
+  name: "scr_loadconsole",
+  string: "1",
+  value: 1,
+};
+// Icaro: 0 leaves the HUD, menus and console as they were drawn, so gamma and
+// contrast change the 3D view alone, for a game whose 2D art was made that way
+export const scr_gamma2d = {
+  name: "scr_gamma2d",
+  string: "1",
+  value: 1,
+};
 export const scr_centertime = {
   name: "scr_centertime",
   string: "2",

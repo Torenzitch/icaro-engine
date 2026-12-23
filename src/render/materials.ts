@@ -28,6 +28,7 @@ import {
   Break,
   cameraFar,
   cameraNear,
+  cameraPosition,
   cameraProjectionMatrix,
   clamp,
   color,
@@ -2514,13 +2515,19 @@ export interface GammaUniforms {
   uDither: FloatUniform;
   uWarpTime: FloatUniform;
   uWarpAspect: FloatUniform;
+  // fine: the glow (bloom.ts), its strength, and one pixel of the view
+  bloomTexNode: TexNode;
+  uBloom: FloatUniform;
+  uFxaa: FloatUniform;
+  uTexel: ReturnType<typeof _vec2Uniform>;
+  uVignette: FloatUniform;
 }
 
 /**
  * view: opaque. warp: Ironwail's underwater warp of one. over: a view without
- * the world, blended over the canvas.
+ * the world, blended over the canvas. fine: with r_bloom and r_fxaa (bloom.ts).
  */
-export type GammaKind = "view" | "warp" | "over";
+export type GammaKind = "view" | "warp" | "over" | "fine";
 
 export function glCreateGammaUniforms(): GammaUniforms {
   return {
@@ -2534,6 +2541,11 @@ export function glCreateGammaUniforms(): GammaUniforms {
     uDither: uniform(0.0),
     uWarpTime: uniform(0.0),
     uWarpAspect: uniform(1.0),
+    bloomTexNode: texture(_getBlackTexture(), uv().flipY()),
+    uBloom: uniform(0.0),
+    uFxaa: uniform(0.0),
+    uTexel: _vec2Uniform(1, 1),
+    uVignette: uniform(0.0),
   };
 }
 
@@ -2590,6 +2602,50 @@ function _tslTriNoise(xIn: FloatNode): FloatNode {
 }
 
 /**
+ * The view with r_fxaa's smoothed edges and r_bloom's glow, linear. The edge
+ * filter is Timothy Lottes's short FXAA: where the brightness of a pixel's
+ * corners differs, it averages along the edge.
+ */
+function _tslFineView(uniforms: GammaUniforms) {
+  const at = uv().flipY();
+  const px = uniforms.uTexel;
+  const tap = (x: number, y: number) =>
+    uniforms.gammaTexNode.sample(at.add(px.mul(vec2(x, y)))).rgb;
+  // about as the eye sees it, from linear light
+  const luma = (c: Vec3Node) =>
+    sqrt(dot(clamp(c, 0.0, 1.0), vec3(0.299, 0.587, 0.114)));
+  const mid = uniforms.gammaTexNode.sample(at).rgb.toVar();
+  const nw = luma(tap(-1, -1)).toVar(), ne = luma(tap(1, -1)).toVar();
+  const sw = luma(tap(-1, 1)).toVar(), se = luma(tap(1, 1)).toVar();
+  const m = luma(mid).toVar();
+  const lo = min(m, min(min(nw, ne), min(sw, se))).toVar();
+  const hi = max(m, max(max(nw, ne), max(sw, se))).toVar();
+  const dir = vec2(
+    sw.add(se).sub(nw.add(ne)),
+    nw.add(sw).sub(ne.add(se)),
+  ).toVar();
+  const reduce = max(nw.add(ne).add(sw).add(se).mul(0.03125), 0.0078125);
+  const scale = float(1.0).div(min(abs(dir.x), abs(dir.y)).add(reduce));
+  const step = clamp(dir.mul(scale), -8.0, 8.0).mul(px).toVar();
+  const along = (k: number) =>
+    uniforms.gammaTexNode.sample(at.add(step.mul(k))).rgb;
+  const near = along(-1 / 6).add(along(1 / 6)).mul(0.5).toVar();
+  const far = near.mul(0.5).add(along(-0.5).add(along(0.5)).mul(0.25)).toVar();
+  const lf = luma(far);
+  const smooth = select(lf.lessThan(lo).or(lf.greaterThan(hi)), near, far);
+  const edge = hi.sub(lo).greaterThan(max(float(0.03), hi.mul(0.1)));
+  const base = select(edge.and(uniforms.uFxaa.greaterThan(0.5)), smooth, mid);
+  const lit = base.add(
+    uniforms.bloomTexNode.sample(at).rgb.mul(uniforms.uBloom),
+  ).toVar();
+  // light past white keeps its hue, and pales a little, where each channel
+  // clipping by itself would turn gold to lemon
+  const peak = max(lit.r, max(lit.g, lit.b)).toVar();
+  const over = clamp(peak.sub(1.0).mul(0.22), 0.0, 0.6);
+  return mix(lit.div(max(peak, 1.0)), vec3(1.0), over);
+}
+
+/**
  * Creates a TSL NodeMaterial for QuakeSpasm's gamma/contrast pass and
  * Ironwail's r_softemu palettization (palettize = 0 none, 1 dithered, 2 plain).
  */
@@ -2633,7 +2689,9 @@ export function glCreateGammaMaterial(
         1.0,
       ).toVar() :
       float(1.0);
-    const linear = texel.rgb.div(cover);
+    const linear = kind === "fine" ?
+      _tslFineView(uniforms) :
+      texel.rgb.div(cover);
     const rgb = _toSRGB(clamp(linear, 0.0, 1.0)).toVar();
 
     if (palettize === 1) {
@@ -2659,8 +2717,24 @@ export function glCreateGammaMaterial(
       rgb.assign(mix(rgb, uniforms.uBlendColor.xyz, uniforms.uBlendColor.w));
     }
 
+    if (kind === "fine") {
+      // darker towards the corners, as a lens is
+      const off = uv().sub(0.5);
+      const edge = clamp(dot(off, off).mul(2.0), 0.0, 1.0);
+      rgb.mulAssign(float(1.0).sub(edge.mul(edge).mul(uniforms.uVignette)));
+    }
+
     const contrasted = max(rgb.mul(uniforms.uContrastValue), vec3(0.0));
-    const corrected = pow(contrasted, vec3(uniforms.uGammaValue));
+    let corrected: Vec3Node = pow(contrasted, vec3(uniforms.uGammaValue));
+    if (kind === "fine") {
+      // a step of 1/255 is wide enough to see in a dark room: noise of about
+      // that size (Jimenez's gradient noise) hides the steps
+      const p = floor(viewportCoordinate.xy);
+      const noise = fract(
+        fract(dot(p, vec2(0.06711056, 0.00583715))).mul(52.9829189),
+      );
+      corrected = corrected.add(noise.sub(0.5).mul(1.6 / 255));
+    }
     return over ?
       vec4(corrected.mul(cover), clamp(texel.a, 0.0, 1.0)) :
       vec4(corrected, 1.0);
@@ -2825,8 +2899,98 @@ export type MirrorNodeMaterial = MeshBasicNodeMaterial & {
     reflectionTexNode: TexNode;
     uAlpha: FloatUniform;
     uTextureMatrix: Mat4Uniform;
+    uTexel?: ReturnType<typeof _vec2Uniform>;
   };
 };
+
+/**
+ * r_gloss: a polished floor's reflection, added to the floor already drawn.
+ * Blurred, a little broken up by the floor's own picture, and by Fresnel
+ * strongest where the floor is looked along.
+ */
+export function glCreateGlossMaterial(
+  textureMatrix: THREE.Matrix4,
+): MirrorNodeMaterial {
+  const material = new MeshBasicNodeMaterial({
+    fog: false,
+    toneMapped: false,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -2,
+  }) as MirrorNodeMaterial;
+  material.lights = false;
+  material.blending = THREE.CustomBlending;
+  material.blendEquation = THREE.AddEquation;
+  material.blendSrc = THREE.OneFactor;
+  material.blendDst = THREE.OneFactor;
+
+  const uTextureMatrix: Mat4Uniform = uniform(textureMatrix);
+  const uAlpha: FloatUniform = uniform(1.0);
+  const uTexel = _vec2Uniform(1, 1);
+  const reflectionTexNode: TexNode = texture(_getBlackTexture(), uv());
+  const diffuseTexNode: TexNode = texture(_getWhiteTexture(), uv());
+  const at = varying(
+    uTextureMatrix.mul(vec4(positionLocal, 1.0)),
+    "vGlossReflUv",
+  );
+
+  material.colorNode = Fn(() => {
+    const paint = dot(_toSRGB(diffuseTexNode.rgb), vec3(0.333)).toVar();
+    const where = at.xy.div(at.w).flipY()
+      .add(vec2(paint.sub(0.4).mul(0.006), paint.sub(0.4).mul(0.012))).toVar();
+    // a cross of taps, longer up the picture, as light smears on polish
+    const sum = vec3(0.0).toVar();
+    let total = 0;
+    for (const [x, y, w] of GLOSS_TAPS) {
+      sum.addAssign(
+        reflectionTexNode.sample(where.add(uTexel.mul(vec2(x, y)))).rgb.mul(w),
+      );
+      total += w;
+    }
+    // the angle to the floor, not to the middle of the view
+    const flat = clamp(
+      abs(dot(
+        normalize(positionWorld.sub(cameraPosition)),
+        normalize(cross(dFdx(positionWorld), dFdy(positionWorld))),
+      )),
+      0.0,
+      1.0,
+    );
+    const fresnel = float(0.07).add(pow(float(1.0).sub(flat), 4.0).mul(0.6));
+    const polish = clamp(paint.mul(0.6).add(0.55), 0.55, 1.0);
+    return vec4(
+      sum.div(total).mul(fresnel).mul(polish).mul(uAlpha),
+      1.0,
+    );
+  })();
+
+  material.userData = {
+    quakeKind: "mirror",
+    diffuseTexNode,
+    reflectionTexNode,
+    uAlpha,
+    uTextureMatrix,
+    uTexel,
+  };
+  return material;
+}
+
+/** Across, down (pixels of the reflection) and weight. */
+const GLOSS_TAPS: readonly (readonly [number, number, number])[] = [
+  [0, 0, 4],
+  [-1.5, 0, 2],
+  [1.5, 0, 2],
+  [0, -2, 3],
+  [0, 2, 3],
+  [-1.2, -4, 1.5],
+  [1.2, -4, 1.5],
+  [-1.2, 4, 1.5],
+  [1.2, 4, 1.5],
+  [0, -7, 1],
+  [0, 7, 1],
+];
 
 /**
  * Creates a TSL MeshBasicNodeMaterial for GLQuake's mirror overlay pass

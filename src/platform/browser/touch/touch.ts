@@ -13,6 +13,7 @@
 // This module starts and stops the controls and is what the rest of the engine
 // imports; the parts are the touch_*.ts files beside it.
 
+import { touchPort } from "../../ports/touch_port.ts";
 import type { InputDriver } from "../../ports/input_port.ts";
 import { wakeLockHold, wakeLockRelease } from "../wake_lock.ts";
 import { touchState } from "./touch_state.ts";
@@ -259,6 +260,26 @@ let turnedUpright = false; // the screen, as of the last frame
  * Called every frame: re-lays out the controls and starts or stops the gyro
  * when the touch cvars change (from the menu or the console)
  */
+let programHeld = false;
+
+/**
+ * While the client program holds the cursor, for a menu of its own, the
+ * buttons would lie over it: only the menu button stays
+ */
+function touchShowForProgram(): void {
+  const held = touchPort.csqcCursor() && !touchState.editing;
+  // (a screen that was turned has been laid out anew, and they show again)
+  const back = held && holdButtons[0].el.style.opacity !== "0";
+  if (held === programHeld && !back) return;
+  programHeld = held;
+  if (held) touchReleaseButtons();
+  for (const el of touchEls.overlay.children) {
+    if (el === touchEls.pauseButton || el === touchEls.insetProbe) continue;
+    (el as HTMLElement).style.opacity = held ? "0" : "";
+  }
+  if (!held) touchLayout();
+}
+
 export function touchFrame(): void {
   if (!touchState.initialized) return;
 
@@ -268,6 +289,7 @@ export function touchFrame(): void {
     touchReleaseButtons();
   }
   touchLayoutFrame();
+  touchShowForProgram();
   touchGyroFrame();
   stickFrame();
   touchUpdateBar();
@@ -281,8 +303,9 @@ export function touchFrame(): void {
 function touchUpdateLabels(): void {
   for (const b of holdButtons) {
     let own = "";
-    if (b.id === "touch-fire" || b.id === "touch-fire2") own = touch_label_fire.string;
-    else if (b.id === "touch-jump") own = touch_label_jump.string;
+    if (b.id === "touch-fire" || b.id === "touch-fire2") {
+      own = touch_label_fire.string;
+    } else if (b.id === "touch-jump") own = touch_label_jump.string;
     const label = own !== "" ? own.slice(0, 8) : b.label;
     if (b.el.textContent !== label) b.el.textContent = label;
   }

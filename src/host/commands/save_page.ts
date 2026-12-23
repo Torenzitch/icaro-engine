@@ -181,7 +181,7 @@ export function hostMaybeOfferContinue() {
 
   const client = gameClientState.client;
   if (client === null) return true;
-  client.modalMessage("Continue your last game?\n", function (yes) {
+  const answer = function (yes: boolean) {
     if (yes !== true) {
       autosave.autosaveConsume();
       return;
@@ -190,6 +190,8 @@ export function hostMaybeOfferContinue() {
     keyState.keyDest = key_game;
     scrBeginLoadingPlaque();
     cbufAddText('load "' + slot + '"\n');
-  });
+  };
+  if (autosave.autosaveAnswered(Date.now())) answer(true);
+  else client.modalMessage("Continue your last game?\n", answer);
   return true;
 }

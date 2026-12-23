@@ -85,6 +85,8 @@ import {
   scr_conspeed,
   scr_crosshairscale,
   scr_fov,
+  scr_gamma2d,
+  scr_loadconsole,
   scr_printspeed,
   scr_showfps,
   scr_showpause,
@@ -150,6 +152,8 @@ export function scrInit(): void {
   cvarRegisterVariable(scr_zoomspeed);
   cvarRegisterVariable(scr_viewsize);
   cvarRegisterVariable(scr_conspeed);
+  cvarRegisterVariable(scr_loadconsole);
+  cvarRegisterVariable(scr_gamma2d);
   cvarRegisterVariable(scr_showram);
   cvarRegisterVariable(scr_showturtle);
   cvarRegisterVariable(con_logcenterprint); //johnfitz
@@ -388,7 +392,11 @@ export function scrUpdateScreen(): void {
 
   // Clear 2D overlay
   drawBeginFrame();
-  d2dSetBrightness(v_gamma.value, v_contrast.value);
+  if (scr_gamma2d.value !== 0) {
+    d2dSetBrightness(v_gamma.value, v_contrast.value);
+  } else {
+    d2dSetBrightness(1, 1);
+  }
 
   // determine size of refresh window
   if (oldfov !== scr_fov.value) {

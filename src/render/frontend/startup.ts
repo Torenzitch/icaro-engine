@@ -31,6 +31,8 @@ import {
   gl_overbright,
   gl_overbright_models,
   r_fullbright,
+  r_gloss,
+  r_glosstextures,
   r_mirroralpha,
   r_pos,
 } from "../shared/cvars.ts";
@@ -152,6 +154,8 @@ export function frontInit(): void {
   cvarRegisterVariable(r_drawviewmodel);
   cvarRegisterVariable(r_shadows);
   cvarRegisterVariable(r_mirroralpha);
+  cvarRegisterVariable(r_gloss);
+  cvarRegisterVariable(r_glosstextures);
   cvarRegisterVariable(r_wateralpha);
   cvarRegisterVariable(r_lavaalpha);
   cvarRegisterVariable(r_slimealpha);

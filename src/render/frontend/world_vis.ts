@@ -225,6 +225,12 @@ let _walkFrame: RenderFrame | null = null;
 let _walkFramecount = 0;
 let _walkVisframe = 0;
 let _walkMirrorTexture: Texture | null = null;
+let _walkGloss: ReadonlySet<Texture> | null = null;
+
+/** The polished textures (r_gloss) the next walk adds to its mirror list. */
+export function worldWalkGloss(textures: ReadonlySet<Texture> | null): void {
+  _walkGloss = textures;
+}
 let _walkLitWater = false;
 let _walkSky: SurfaceList = { index: new Int32Array(0), count: 0 };
 let _walkMirror: SurfaceList = _walkSky;
@@ -413,6 +419,10 @@ function walkSurfaces(
     if (texture === _walkMirrorTexture) {
       _walkMirror.index[_walkMirror.count++] = surf;
       continue;
+    }
+    // a polished floor is drawn as any other, and again with its reflection
+    if (_walkGloss !== null && _walkGloss.has(texture)) {
+      _walkMirror.index[_walkMirror.count++] = surf;
     }
 
     _walkPolys++;

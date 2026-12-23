@@ -736,7 +736,13 @@ function writeBrush(
 ): boolean {
   const shown = brushEntityFill(e, frame, world, state, rOrigin);
   if (shown === BRUSH_CULLED) return false;
-  const row = beginRow(t, e, INSTANCE_BRUSH, 0);
+  // Icaro: a brush entity of skin 77 is seen in reflections only (r_gloss)
+  const row = beginRow(
+    t,
+    e,
+    INSTANCE_BRUSH,
+    e.skinnum === 77 ? INSTANCE_MIRROR_ONLY : 0,
+  );
   if (row < 0) return false;
   const model = e.model!;
   writeVec3(t.origin, row, e.origin);

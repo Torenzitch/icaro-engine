@@ -63,16 +63,20 @@ export const touch_look_accel = makeCvarDesc("touch_look_accel", "0", true);
 // "USE" for a game without weapons); empty keeps the built-in name. Not archived.
 export const touch_label_fire = makeCvarDesc("touch_label_fire", "");
 export const touch_label_jump = makeCvarDesc("touch_label_jump", "");
-// and the first-run hint for FIRE in such a game; empty keeps the built-in one
+// and the first-run hint for FIRE in such a game; empty keeps the built-in one,
+// "-" shows none
 export const touch_hint_fire = makeCvarDesc("touch_hint_fire", "");
 // 0: the game has no use for DOWN, so it never shows (the layout editor still has it)
 export const touch_down = makeCvarDesc("touch_down", "1");
+// 0: nor for FIRE
+export const touch_fire = makeCvarDesc("touch_fire", "1");
 
 export function touchRegisterCvars(): void {
   touchPort.cvarRegisterVariable(touch_label_fire);
   touchPort.cvarRegisterVariable(touch_label_jump);
   touchPort.cvarRegisterVariable(touch_hint_fire);
   touchPort.cvarRegisterVariable(touch_down);
+  touchPort.cvarRegisterVariable(touch_fire);
   touchPort.cvarRegisterVariable(touch_aimassist);
   touchPort.cvarRegisterVariable(touch_sensitivity);
   touchPort.cvarRegisterVariable(touch_gyro);

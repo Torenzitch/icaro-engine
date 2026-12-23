@@ -129,3 +129,25 @@ export const r_mirroralpha: CvarDesc = {
   value: 1,
   flags: URL_SAFE,
 };
+
+/**
+ * Icaro's own: above 0, floors of the textures r_glosstextures names (when the
+ * map loads) are polished: they show a soft reflection, stronger the flatter
+ * they are looked along. The number scales it. Costs a second drawing of the view.
+ */
+export const r_gloss: CvarDesc = {
+  name: "r_gloss",
+  string: "0",
+  value: 0,
+  archive: true,
+};
+export const r_glosstextures: CvarDesc = {
+  name: "r_glosstextures",
+  string: "",
+  value: 0,
+};
+
+/** Whether r_glosstextures names this texture. */
+export function isGlossTexture(name: string): boolean {
+  return name !== "" && r_glosstextures.string.split(" ").includes(name);
+}

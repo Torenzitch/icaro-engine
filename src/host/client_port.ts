@@ -82,6 +82,7 @@ export interface ClientAutosave {
   }): "wait" | "skip" | "offer";
   autosaveReadMeta(): string | null;
   autosaveReadSlot(now: number): string;
+  autosaveAnswered(now: number): boolean;
   autosaveWriteMeta(time: number, mapname: string, slot: string): void;
 }
 

@@ -35,7 +35,7 @@ import {
   storageRemoveSetting,
   storageSetSetting,
 } from "../ports/storage_port.ts";
-import { AUTOSAVE_SLOT, saveDir } from "../save_names.ts";
+import { AUTOSAVE_SLOT, saveDir, saveKey } from "../save_names.ts";
 
 export { AUTOSAVE_SLOT };
 export const AUTOSAVE_META_KEY = "quake_autosave_meta";
@@ -54,6 +54,8 @@ interface AutosaveMeta {
   map: string;
   /** the save slot it offers */
   slot: string;
+  /** the launcher has already asked, and the answer was yes */
+  yes: boolean;
 }
 
 /** What autosaveOfferDecision decides from (client_port.ts ClientAutosave) */
@@ -109,7 +111,7 @@ export function autosaveParseMeta(
   const slot = meta.slot ?? AUTOSAVE_SLOT;
   // deno-lint-ignore no-control-regex -- what would end the quoted argument
   if (typeof slot !== "string" || /["\x00-\x1f]/.test(slot)) return null;
-  return { t: meta.t, map: meta.map, slot };
+  return { t: meta.t, map: meta.map, slot, yes: meta.yes === true };
 }
 
 /**
@@ -155,6 +157,26 @@ export function autosaveConsume(): void {
   storageRemoveSetting(autosaveMetaKey());
 }
 
+/** Whether dir has a game to offer: for a launcher that asks by itself */
+export function autosaveWaiting(dir: string, now: number): boolean {
+  const meta = autosaveParseMeta(storageGetSetting(autosaveMetaKey(dir)), now);
+  return meta !== null && storageGetSetting(saveKey(meta.slot, dir)) !== null;
+}
+
+/** The launcher's answer for dir's record: yes loads it unasked, no drops it */
+export function autosaveAnswer(dir: string, yes: boolean, now: number): void {
+  const key = autosaveMetaKey(dir);
+  const meta = autosaveParseMeta(storageGetSetting(key), now);
+  if (yes && meta !== null) {
+    storageSetSetting(key, JSON.stringify({ ...meta, yes: true }));
+  } else storageRemoveSetting(key);
+}
+
+/** Has the launcher been told yes for the record there is */
+export function autosaveAnswered(now: number): boolean {
+  return autosaveParseMeta(autosaveReadMeta(), now)?.yes === true;
+}
+
 /** Drops dir's record if it offers slot, whose save is deleted */
 export function autosaveForget(dir: string, slot: string, now: number): void {
   const key = autosaveMetaKey(dir);
@@ -165,6 +187,7 @@ export function autosaveForget(dir: string, slot: string, now: number): void {
 
 /** What both hosts pass to clHostRegister. */
 export const clientAutosave = {
+  autosaveAnswered,
   autosaveConsume,
   autosaveOfferDecision,
   autosaveReadMeta,

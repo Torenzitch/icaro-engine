@@ -222,6 +222,7 @@ export function hintsFrame(): void {
   while (
     step <= HINT_WEAPONS &&
     ((done & (1 << step)) !== 0 ||
+      (step === HINT_FIRE && touch_hint_fire.string === "-") ||
       (step >= HINT_FIRE && anchor(step) === null &&
         (step !== HINT_WEAPONS || touchPort.hasWeapons())))
   ) {

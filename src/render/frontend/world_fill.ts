@@ -14,9 +14,16 @@ import { isXRActive } from "../../platform/vid_state.ts";
 import { vectorCopy } from "../../sim/mathlib.ts";
 import { rLitWaterActive } from "./lightmap.ts";
 import { gl_texsort, r_novis, rOrigin } from "./refdef.ts";
-import { r_mirroralpha } from "../shared/cvars.ts";
+import { isGlossTexture, r_gloss, r_mirroralpha } from "../shared/cvars.ts";
 import { modelorg } from "./view_frustum.ts";
-import { worldMarkLeaves, type WorldVisState, worldWalk } from "./world_vis.ts";
+import {
+  worldMarkLeaves,
+  type WorldVisState,
+  worldWalk,
+  worldWalkGloss,
+} from "./world_vis.ts";
+
+type Texture = NonNullable<NonNullable<Model["textures"]>[number]>;
 
 /** What the fill reads and writes of the renderer's state (rState). */
 export interface WorldFillState extends WorldVisState {
@@ -63,6 +70,52 @@ function mirrorPlaneFill(
 }
 
 /**
+ * r_gloss: keeps the polished surfaces of the nearest floor under the eye, and
+ * gives its plane.
+ */
+function glossPlaneFill(
+  mirror: SurfaceList,
+  worldmodel: Model,
+  eye: Float32Array,
+  out: Float32Array,
+): void {
+  const { index } = mirror;
+  const plane = worldmodel.surfaces!.plane;
+  const { normal, dist } = worldmodel.planes!;
+  let best = -Infinity;
+  for (let i = 0; i < mirror.count; i++) {
+    const p = plane[index[i]];
+    if (normal[p * 3 + 2] > 0.999 && dist[p] < eye[2] && dist[p] > best) {
+      best = dist[p];
+    }
+  }
+  let kept = 0;
+  for (let i = 0; i < mirror.count; i++) {
+    const p = plane[index[i]];
+    if (normal[p * 3 + 2] > 0.999 && dist[p] === best) index[kept++] = index[i];
+  }
+  mirror.count = kept;
+  out[0] = out[1] = 0;
+  out[2] = 1;
+  out[3] = best;
+}
+
+let _glossModel: Model | null = null;
+const _gloss = new Set<Texture>();
+
+/** The world's polished textures, found once a map. */
+function glossTextures(worldmodel: Model): ReadonlySet<Texture> | null {
+  if (_glossModel !== worldmodel) {
+    _glossModel = worldmodel;
+    _gloss.clear();
+    for (const t of worldmodel.textures ?? []) {
+      if (t && isGlossTexture(t.name)) _gloss.add(t);
+    }
+  }
+  return _gloss.size > 0 ? _gloss : null;
+}
+
+/**
  * Fills the world's visibility and lists for the pass viewSetup has set up,
  * updates the dynamic light of the surfaces it reaches, and adds the static
  * entities it reaches to frame's visedicts. A view that doesn't draw the world
@@ -105,6 +158,11 @@ export function worldFill(
   const reflects = gl_texsort.value !== 0 &&
     mirrorGate(r_mirroralpha.value, isXRActive());
   const textures = worldmodel.textures;
+  // (real mirrors and polish share the pass: with the first on, no polish)
+  const gloss = r_gloss.value > 0 && reflects === false && !isXRActive() ?
+    glossTextures(worldmodel) :
+    null;
+  worldWalkGloss(gloss);
   state.cBrushPolys += worldWalk(
     worldmodel,
     state,
@@ -113,7 +171,9 @@ export function worldFill(
     reflects && textures ? textures[state.mirrortexturenum] ?? null : null,
     rLitWaterActive(worldmodel),
   );
-  if (table.mirror.count > 0) {
+  if (gloss !== null && table.mirror.count > 0) {
+    glossPlaneFill(table.mirror, worldmodel, view.origin, view.mirrorPlane);
+  } else if (table.mirror.count > 0) {
     mirrorPlaneFill(table.mirror, worldmodel, view.mirrorPlane);
   }
 }

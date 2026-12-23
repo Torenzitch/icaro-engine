@@ -19,6 +19,13 @@ import {
   vidRenderToScreen,
   vidState,
 } from "../platform/vid_state.ts";
+import {
+  r_bloom,
+  r_fxaa,
+  r_vignette,
+  rBloom,
+  rBloomContextRestored,
+} from "./bloom.ts";
 import { gl_polyblend } from "./definitions.ts";
 import {
   type GammaKind,
@@ -83,6 +90,7 @@ function rGammaCreate(): GammaPass {
       view: [null, null, null],
       warp: [null, null, null],
       over: [null, null, null],
+      fine: [null, null, null],
     },
   };
   return gammaPass;
@@ -139,6 +147,7 @@ export function rGammaWarmup(): {
  */
 export function rGammaContextRestored(): void {
   rSoftEmuContextRestored();
+  rBloomContextRestored();
 }
 
 // The waiting view's blend: its record is filled for the next view before
@@ -204,9 +213,23 @@ export function rGammaCorrect(time: number): void {
 
   // Ironwail R_Postprocess: variant q_min (softemu, 2)
   const softemu = rSoftEmuActive();
+
+  // Icaro's own: glow and smooth edges, for a plain view of the world
+  const fine = (r_bloom.value > 0 || r_fxaa.value !== 0) && !_over &&
+    softemu === 0 && !rWarpWanted() && !isXRActive();
+  if (fine) {
+    const view = rPostprocessSource()!;
+    const image = view.image as { width: number; height: number };
+    const glow = rBloom(view);
+    if (glow !== null) gammaUniforms.bloomTexNode.value = glow;
+    gammaUniforms.uBloom.value = glow === null ? 0 : r_bloom.value;
+    gammaUniforms.uVignette.value = r_vignette.value;
+    gammaUniforms.uFxaa.value = r_fxaa.value !== 0 ? 1 : 0;
+    gammaUniforms.uTexel.value.set(1 / image.width, 1 / image.height);
+  }
   pass.mesh.material = rGammaMaterial(
     pass,
-    _over ? "over" : rWarpWanted() ? "warp" : "view",
+    _over ? "over" : rWarpWanted() ? "warp" : fine ? "fine" : "view",
     softemu === 0 ? 0 : softemu === 1 ? 1 : 2,
   );
   if (softemu !== 0) {

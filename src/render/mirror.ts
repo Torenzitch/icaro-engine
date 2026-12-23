@@ -21,6 +21,7 @@
 import * as THREE from "three";
 import { RenderTarget } from "three/webgpu";
 import {
+  glCreateGlossMaterial,
   glCreateMirrorMaterial,
   glDlightGrid,
   glSetDlightGrid,
@@ -204,6 +205,7 @@ export function rObliqueProjection(
 // any frame before it, which grows the pools below.
 let _target: RenderTarget | null = null;
 let _material: MirrorNodeMaterial | null = null;
+let _gloss: MirrorNodeMaterial | null = null;
 let _group: THREE.Group | null = null;
 let _virtualCamera: THREE.PerspectiveCamera | null = null;
 let _viewport: THREE.Vector4 | null = null; // for renderer.getViewport
@@ -251,6 +253,8 @@ function _ensureTarget(w: number, h: number): RenderTarget {
 // items: [ { geom, texture, batch, instanceId } ] for the visible mirror
 // surfaces on `plane` (normal, dist). hide: objects to hide in the
 // reflection (the view weapon). Call rMirrorCleanup after the main render.
+// gloss above 0 is a polished floor (r_gloss): the surface itself stays, and
+// the overlay adds a soft reflection to it, from a target of half the size.
 // Returns false when nothing was drawn.
 export function rMirrorPass(
   renderer: MirrorRenderer,
@@ -260,6 +264,7 @@ export function rMirrorPass(
   items: MirrorItem[],
   alpha: number,
   hide: (THREE.Object3D | null | undefined)[],
+  gloss = 0,
 ): boolean {
   if (items.length === 0) {
     return false;
@@ -345,12 +350,14 @@ export function rMirrorPass(
 
   const vp = renderer.getViewport(_viewport);
   const ratio = renderer.getPixelRatio();
-  const w = Math.max(1, Math.min(4096, Math.round(vp.width! * ratio)));
-  const h = Math.max(1, Math.min(4096, Math.round(vp.height! * ratio)));
+  const size = gloss > 0 ? 0.5 * ratio : ratio;
+  const w = Math.max(1, Math.min(4096, Math.round(vp.width! * size)));
+  const h = Math.max(1, Math.min(4096, Math.round(vp.height! * size)));
   const target = _ensureTarget(w, h);
 
   // hide the real mirror surfaces and the objects that don't belong in a reflection
-  for (let i = 0; i < items.length; i++) {
+  const swapped = gloss > 0 ? 0 : items.length;
+  for (let i = 0; i < swapped; i++) {
     const it = items[i];
     _restoreBatch[i] = it.batch;
     _restoreId[i] = it.instanceId;
@@ -358,7 +365,7 @@ export function rMirrorPass(
     it.batch.setVisibleAt(it.instanceId, false);
   }
 
-  _restoreCount = items.length;
+  _restoreCount = swapped;
 
   let numHidden = 0;
   for (let i = 0; i < hide.length; i++) {
@@ -394,9 +401,9 @@ export function rMirrorPass(
   // Both R_BlendLightmaps calls (gl_rsurf.c R_DrawBrushModel :1169 and
   // R_DrawWorld :1336) have already run for the frame, and the next
   // R_DrawWorld clears the chains, so the overlay is never lightmapped.
-  const material = _material === null ?
-    (_material = glCreateMirrorMaterial(_textureMatrix)) :
-    _material;
+  const material = gloss > 0 ?
+    (_gloss ??= glCreateGlossMaterial(_textureMatrix)) :
+    (_material ??= glCreateMirrorMaterial(_textureMatrix));
   const emptyGeometry = _emptyGeometry === null ?
     (_emptyGeometry = new THREE.BufferGeometry()) :
     _emptyGeometry;
@@ -410,7 +417,8 @@ export function rMirrorPass(
   // surface's texture, which the model uploader has set by then
   material.userData.diffuseTexNode.value = items[0].texture!;
   material.userData.reflectionTexNode.value = target.texture;
-  material.userData.uAlpha.value = alpha;
+  material.userData.uAlpha.value = gloss > 0 ? gloss : alpha;
+  material.userData.uTexel?.value.set(1 / w, 1 / h);
 
   for (let i = 0; i < items.length; i++) {
     let mesh = _meshes[i];
@@ -422,6 +430,7 @@ export function rMirrorPass(
     }
 
     mesh.geometry = items[i].geom;
+    mesh.material = material;
     mesh.visible = true;
   }
 

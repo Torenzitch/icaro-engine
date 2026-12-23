@@ -20,7 +20,7 @@ import {
   key_message,
 } from "../../platform/key_codes.ts";
 import { SIGNONS } from "../../host/client_port.ts";
-import { scr_conspeed } from "./cvars.ts";
+import { scr_conspeed, scr_loadconsole } from "./cvars.ts";
 import { _vid } from "./view_size.ts";
 
 /** @see WinQuake/gl_screen.c scr_conlines */
@@ -42,6 +42,11 @@ export function scrSetUpToDrawConsole(): void {
 
   // decide on the height of the console
   const forcedup = !cl.worldmodel || cls.signon !== SIGNONS;
+  if (
+    forcedup === false && conState.conForcedUp && scr_loadconsole.value === 0
+  ) {
+    scrState.scrConCurrent = 0; // gone at once, not sliding off the level
+  }
   conState.conForcedUp = forcedup;
 
   if (forcedup) {

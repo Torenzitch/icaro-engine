@@ -129,6 +129,7 @@ import {
 } from "../../../src/net/rooms.ts";
 import { netSetOfficialServers } from "../../../src/net/official_servers.ts";
 import { OFFICIAL_SERVERS } from "./official_servers.ts";
+import { scr_loadconsole } from "../../../src/ui/screen/cvars.ts";
 import { netFailConnect } from "../../../src/net/connect.ts";
 import { cl, cls } from "../../../src/client/session.ts";
 import {
@@ -396,6 +397,25 @@ export function engineParseURL(params: URLSearchParams): URLCfgConfig {
 }
 
 /**
+ * Takes the loading screen away: at once, or with scr_loadconsole 0 when the
+ * first level has started. The game's config sets that in the first frames, so
+ * it stays for those either way; and never for good, in case nothing starts.
+ */
+function engineRemoveLoading(overlay: HTMLElement): void {
+  const start = performance.now();
+  let frames = 0;
+  const check = (): void => {
+    const started = cls.signon === SIGNONS && cl.worldmodel !== null;
+    const waits = scr_loadconsole.value === 0 && started === false &&
+      keyModalActive() === false && // a question must be seen
+      performance.now() - start < 60000;
+    if (waits || ++frames < 4) requestAnimationFrame(check);
+    else overlay.remove();
+  };
+  check();
+}
+
+/**
  * Starts the engine. main.ts has parsed the URL and waited for the intro
  * page; this loads the paks, starts the host and the frame loop.
  */
@@ -609,10 +629,7 @@ export async function engineStart(
   });
   csqcFontSetBackend(fontCanvasBackend); // CSQC's loadfont
 
-  // Remove loading overlay
-  if (loadingOverlay) {
-    loadingOverlay.remove();
-  }
+  if (loadingOverlay) engineRemoveLoading(loadingOverlay);
 
   const gameClient = gameClientState.client;
   if (gameClient !== null) await gameClient.loadPics(engineLoadPNGPic);

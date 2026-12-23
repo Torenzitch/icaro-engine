@@ -1596,7 +1596,15 @@ function handleKeyDown(event: KeyboardEvent): void {
 
   if (qkey !== 0) {
     if (qkey === K_ESCAPE && !event.repeat) lastEscapeTime = inNow();
+    const programHeld = inWebPort.csqcCursor();
     inWebPort.keyEvent(qkey, true, typedChar(event, qkey));
+    // The key closed the program's own menu (Escape itself is no gesture)
+    if (
+      programHeld && !inWebPort.csqcCursor() && !touchMode &&
+      qkey !== K_ESCAPE && _keyDest() === key_game
+    ) {
+      requestPointerLock();
+    }
   }
 
   // Request pointer lock when transitioning into game (e.g. selecting "New Game")
@@ -1844,7 +1852,15 @@ function handleMouseDown(event: MouseEvent): void {
   }
 
   mouseButtonState |= 1 << event.button;
+  const programHeld = inWebPort.csqcCursor();
   keyEvent(qkey, true);
+  // The click closed the program's own menu: this gesture can lock again
+  if (
+    programHeld && !inWebPort.csqcCursor() && !touchMode &&
+    _keyDest() === key_game
+  ) {
+    requestPointerLock();
+  }
 }
 
 // Bound on window so a button released outside the canvas is still seen

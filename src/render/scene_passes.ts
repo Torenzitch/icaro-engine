@@ -35,6 +35,7 @@ import {
   rPostprocessEndView,
   rPostprocessPending,
 } from "./post_process.ts";
+import { r_bloom, r_bloom_threshold, r_fxaa, r_vignette } from "./bloom.ts";
 import { r_softemu, r_softemu_metric } from "./software_emulation.ts";
 import { rDrawDebugLines, rShowTris } from "./debug_view.ts";
 import { vidDynResFrame, vidDynResInit } from "./dynamic_resolution.ts";
@@ -155,7 +156,7 @@ import {
   r_lightmap,
   r_speeds,
 } from "./definitions.ts";
-import { r_mirroralpha, r_pos } from "./shared/cvars.ts";
+import { r_gloss, r_mirroralpha, r_pos } from "./shared/cvars.ts";
 import {
   PORTAL_BOX_INDEX,
   portalBoxCorners,
@@ -1484,12 +1485,22 @@ function rMirror() {
   // A model of several surfaces has a row each, the body's rows being the
   // last ones of the table.
   let body = t.count;
-  while (body > 0 && (t.flags[body - 1] & INSTANCE_MIRROR_ONLY) !== 0) body--;
+  while (
+    body > 0 && (t.flags[body - 1] & INSTANCE_MIRROR_ONLY) !== 0 &&
+    t.kind[body - 1] !== INSTANCE_BRUSH
+  ) body--;
   _mirrorBody.length = 0;
   for (let row = body; row < t.count; row++) {
     rDrawAliasModel(t, row);
     const cache = drawCache(t.key[row]);
     _mirrorBody.push(cache.aliasMesh, cache.aliasShadowMesh);
+  }
+
+  // brush entities that are only in reflections (instances.ts, skin 77)
+  for (let i = 0; i < t.count; i++) {
+    if (
+      t.kind[i] === INSTANCE_BRUSH && (t.flags[i] & INSTANCE_MIRROR_ONLY) !== 0
+    ) rDrawBrushModel(t, i);
   }
 
   rMirrorPass(
@@ -1500,9 +1511,15 @@ function rMirror() {
     rMirrorItems(mirror),
     alpha,
     _mirrorHide,
+    alpha < 1 ? 0 : r_gloss.value,
   );
 
   _mirrorHide.length = 0;
+  for (let i = 0; i < t.count; i++) {
+    if (
+      t.kind[i] === INSTANCE_BRUSH && (t.flags[i] & INSTANCE_MIRROR_ONLY) !== 0
+    ) drawCache(t.key[i]).brushGroup?.removeFromParent();
+  }
   for (let i = 0; i < _mirrorBody.length; i++) {
     _rMirrorRemovePlayerMesh(_mirrorBody[i]);
   }
@@ -1584,6 +1601,10 @@ export function rInit(): void {
   cvarRegisterVariable(r_particles); // QuakeSpasm registers it in R_InitParticles
   cvarRegisterVariable(r_softemu); // Ironwail registers these in TexMgr_Init
   cvarRegisterVariable(r_softemu_metric);
+  cvarRegisterVariable(r_bloom);
+  cvarRegisterVariable(r_bloom_threshold);
+  cvarRegisterVariable(r_fxaa);
+  cvarRegisterVariable(r_vignette);
   vidDynResInit(); // web-only: vid_dynres; Ironwail's r_scale
   rGPUTimeInit(); // web-only: r_gputime
 
