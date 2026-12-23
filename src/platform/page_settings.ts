@@ -26,6 +26,35 @@ export const PAGE_SOLO_META = "icaro-solo";
  */
 export const PAGE_ITCH_META = "icaro-itch";
 
+/**
+ * The <meta name> of a page whose start screen asks one thing before the game
+ * starts, such as how hard it is to be. It holds JSON, a PageChoice.
+ */
+export const PAGE_CHOICE_META = "icaro-choice";
+
+/** What a page's start screen asks (PAGE_CHOICE_META) */
+export interface PageChoice {
+  /** The settings key the answer is kept under: a program's saved cvar */
+  readonly key: string;
+  /** What is being asked, for a screen reader */
+  readonly label: string;
+  /** The value that stands until the player picks */
+  readonly first: string;
+  readonly options: readonly {
+    readonly value: string;
+    readonly name: string;
+    readonly note: string;
+  }[];
+}
+
+/** What the page asks before the game starts, or null when it asks nothing. */
+export function pageChoice(
+  doc: Document | undefined = globalThis.document,
+): PageChoice | null {
+  const text = pageSetting(PAGE_CHOICE_META, doc);
+  return text === null ? null : JSON.parse(text);
+}
+
 /** The content of the page's <meta name="name">, or null without one. */
 export function pageSetting(
   name: string,

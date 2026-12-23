@@ -70,6 +70,9 @@ export const touch_hint_fire = makeCvarDesc("touch_hint_fire", "");
 export const touch_down = makeCvarDesc("touch_down", "1");
 // 0: nor for FIRE
 export const touch_fire = makeCvarDesc("touch_fire", "1");
+// 1: client QuakeC is offered every finger, as in FTEQW, not only while it holds
+// the cursor: for a game that draws buttons of its own (touch_program.ts)
+export const touch_program = makeCvarDesc("touch_program", "0");
 
 export function touchRegisterCvars(): void {
   touchPort.cvarRegisterVariable(touch_label_fire);
@@ -77,6 +80,7 @@ export function touchRegisterCvars(): void {
   touchPort.cvarRegisterVariable(touch_hint_fire);
   touchPort.cvarRegisterVariable(touch_down);
   touchPort.cvarRegisterVariable(touch_fire);
+  touchPort.cvarRegisterVariable(touch_program);
   touchPort.cvarRegisterVariable(touch_aimassist);
   touchPort.cvarRegisterVariable(touch_sensitivity);
   touchPort.cvarRegisterVariable(touch_gyro);

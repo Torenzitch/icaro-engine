@@ -9,13 +9,15 @@
 // - the press is K_MOUSE1, not K_TOUCH and its gestures (K_TOUCHTAP,
 //   K_TOUCHSLIDE, K_TOUCHLONG), so what a program does with a click it does
 //   with a tap;
-// - only a program that holds the cursor gets fingers. FTEQW always sends them,
-//   but then a program that takes K_MOUSE1 would stop the player looking;
+// - only a program that holds the cursor gets fingers, or one whose game sets
+//   touch_program 1. FTEQW always sends them, but then a program that takes
+//   K_MOUSE1 would stop the player looking;
 // - a finger the program refused sends its release and no moves: they are the
 //   touch control's.
 
 import { touchPort } from "../../ports/touch_port.ts";
 import type { TouchControl } from "./touch_state.ts";
+import { touch_program } from "./touch_cvars.ts";
 import { touchSurfaceRect } from "./touch_menu.ts";
 
 /**
@@ -38,7 +40,7 @@ function sendPosition(device: number, e: PointerEvent): void {
 
 /** Offers a new finger to the program: true when it took it */
 export function touchProgramOffer(e: PointerEvent): boolean {
-  if (!touchPort.csqcCursor()) return false;
+  if (!touchPort.csqcCursor() && touch_program.value === 0) return false;
   let i = devices.indexOf(null);
   if (i < 0) i = devices.length;
   devices[i] = e.pointerId;

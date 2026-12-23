@@ -16,6 +16,10 @@ import {
 } from "../../../src/platform/pak_prefetch.ts";
 import { productsGet } from "../../../src/platform/ports/products_port.ts";
 import { ICARO_SOURCE_URL } from "../../../src/platform/source_url.ts";
+import {
+  storageGetSetting,
+  storageSetSetting,
+} from "../../../src/platform/ports/storage_port.ts";
 import type {
   StorageStore,
   StorageStoreItem,
@@ -48,6 +52,7 @@ import { urlCfgGames } from "../../../src/platform/browser/url_config.ts";
 import {
   PAGE_GAME_META,
   PAGE_NAME_META,
+  pageChoice,
   pageHasRooms,
   pageSetting,
 } from "../../../src/platform/page_settings.ts";
@@ -593,6 +598,41 @@ function linkRoom(params: URLSearchParams): string | null {
   return params.get("room") === room ? room : null;
 }
 
+// What the page asks before the game starts (PAGE_CHOICE_META), as a row of
+// buttons with a line under them on the one picked. The game reads the answer
+// as its program's saved cvar
+function addChoice(page: Launcher): void {
+  const { doc } = page;
+  const choice = pageChoice(doc);
+  if (choice === null) return;
+  const row = uiEl(doc, "div", null, page.menu, "intro-choice");
+  row.setAttribute("role", "radiogroup");
+  row.setAttribute("aria-label", choice.label);
+  const note = uiEl(doc, "p", null, page.menu, "intro-choice-note");
+  note.setAttribute("aria-live", "polite");
+  const buttons = choice.options.map((option) => {
+    const b = uiButton(doc, row, option.name, () => {
+      storageSetSetting(choice.key, option.value);
+      show(option.value);
+    });
+    b.setAttribute("role", "radio");
+    return b;
+  });
+  const show = (value: string): void => {
+    choice.options.forEach((option, i) => {
+      const on = option.value === value;
+      buttons[i].setAttribute("aria-checked", String(on));
+      if (on) note.textContent = option.note;
+    });
+  };
+  const kept = storageGetSetting(choice.key);
+  show(
+    choice.options.some((o) => o.value === kept) && kept !== null ?
+      kept :
+      choice.first,
+  );
+}
+
 // A link's page, with its content here or free to download
 function linkMenu(page: Launcher, r: LauncherRequest): HTMLButtonElement {
   const { params, want } = r;
@@ -648,6 +688,8 @@ function linkMenu(page: Launcher, r: LauncherRequest): HTMLButtonElement {
       autosaveAnswer(dir, false, Date.now());
       page.finish(want.base);
     }, "intro-again");
+  } else if (dir !== null) {
+    addChoice(page);
   }
   // a game's own page is all its player sees, so a room's code goes in here.
   // Its content comes with the build: joining counts as having played

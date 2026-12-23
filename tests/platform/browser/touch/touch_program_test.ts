@@ -113,3 +113,24 @@ Deno.test("without the cursor the program gets no fingers, and keeps the one it 
     touched.up(1);
     assertEqual(take(told), "at 1 420,100; up 1");
   }));
+
+Deno.test("with touch_program 1 it gets them without the cursor, and may refuse", async () => {
+  const { touch_program } = await import(
+    "../../../../src/platform/browser/touch/touch_cvars.ts"
+  );
+  withCursor(({ touch, touched }, told, program) => {
+    program.cursor = false;
+    touch_program.value = 1;
+    try {
+      touched.down(1, 420, 100);
+      touched.up(1);
+      assertEqual(take(told), "at 1 420,100; down 1; at 1 420,100; up 1");
+      program.takes = false;
+      touched.down(2, 150, 300);
+      touched.move(2, 150, 200);
+      assertEqual(touch.touchGetMoveInput().run, true, "the stick is its own");
+    } finally {
+      touch_program.value = 0;
+    }
+  });
+});
