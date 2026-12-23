@@ -46,6 +46,8 @@ import {
   clShutdownCSProgs,
   clUpdateCSQCView,
   csqcIsDownloaded,
+  csqcIsPageGame,
+  csqcPauseWish,
 } from "../../../src/client/csqc/program.ts";
 import {
   csqcView,
@@ -88,6 +90,7 @@ import {
   PROTOCOL_VERSION,
   svc_icaro_teleport,
   svc_setangle,
+  svc_stufftext,
   svc_temp_entity,
   svc_updatecolors,
   svc_updatename,
@@ -118,6 +121,7 @@ import {
   clResetPrediction,
   clStoreCommand,
 } from "../../../src/client/predict/prediction.ts";
+import { storageRegisterSettings } from "../../../src/platform/ports/storage_port.ts";
 import { shellPort } from "../../../src/platform/ports/shell_port.ts";
 import {
   csqcFontClear,
@@ -167,6 +171,7 @@ import { hostEnableCsqcF } from "../../../src/server/commands/cheats.ts";
 import { prInitBuiltins } from "../../../src/server/builtins/server_builtins.ts";
 import {
   clQcvm,
+  prGlobalStruct,
   prProfile,
   prSwitchQCVM,
   qcvm,
@@ -186,7 +191,9 @@ import {
 import { PROGHEADER_CRC } from "../../../src/vm/progdefs.ts";
 import { netMessage } from "../../../src/net/framing.ts";
 import { clParseServerMessage } from "../../../src/client/net/parse/message.ts";
-import { edFree } from "../../../src/vm/edict.ts";
+import { edAlloc, edFindFunctionIndex, edFree } from "../../../src/vm/edict.ts";
+import { prExecuteProgram } from "../../../src/vm/exec.ts";
+import { prEdictToProg } from "../../../src/vm/edict_mem.ts";
 import {
   K_ALT,
   K_ESCAPE,
@@ -194,6 +201,7 @@ import {
   K_F11,
   K_F12,
   K_MOUSE1,
+  K_SHIFT,
   key_console,
   key_game,
   key_menu,
@@ -299,6 +307,7 @@ const BUILTINS = {
   break: 6,
   cvar: 45,
   localcmd: 46,
+  setpause: 531,
   cvar_set: 72,
   registercommand: 352,
   spawn: 14,
@@ -717,6 +726,206 @@ Deno.test("csqc trust: localcmd on the player's own server runs as typed", () =>
     assertEqual(keyState.keybindings[K_F12], "impulse 9", "local bind");
   } finally {
     cmdExecuteString("unbind F12", srcCommand);
+  }
+});
+
+/** Loads a program as clLoadCSProgsFrom does, with its provenance given */
+function loadFrom(functions, downloaded, own, file = "csprogs.dat") {
+  const p = program(functions);
+  assert(
+    clLoadCSProgsFrom((f) => f === file ? p.data : null, downloaded, own),
+    "the program didn't load",
+  );
+  return (name) => clQcvm.prGlobalsFloat[p.ofs[name]];
+}
+
+Deno.test("csqc Escape: the page's own game's program is offered every one, any other program's the first of a row", () => {
+  const savedDest = keyState.keyDest;
+  const esc = () => {
+    keyEvent(K_ESCAPE, true);
+    keyEvent(K_ESCAPE, false);
+  };
+  const offered = (functions, downloaded, own, file, presses = 2) => {
+    // another key, so that no Escape is "in a row" with an earlier test's
+    keyState.keyDest = key_game;
+    keyEvent(97, true);
+    keyEvent(97, false);
+    const g = loadFrom(functions, downloaded, own, file);
+    try {
+      const dests = [];
+      for (let i = 0; i < presses; i++) {
+        esc();
+        dests.push(keyState.keyDest === key_game ? "game" : "menu");
+        keyState.keyDest = key_game;
+      }
+      return g("n_input") + " " + dests.join();
+    } finally {
+      clShutdownCSProgs();
+      keyState.keyDest = savedDest;
+    }
+  };
+  const takes = {
+    CSQC_DrawHud: [],
+    CSQC_InputEvent: { calls: [], returns: 1 },
+  };
+  const declines = {
+    CSQC_DrawHud: [],
+    CSQC_InputEvent: { calls: [], returns: 0 },
+  };
+  // each press is a down and a release the program hears: 2 per press it took
+  assertEqual(
+    offered(takes, false, true),
+    "4 game,game",
+    "own: both, and the game stays",
+  );
+  // not own: the first only; the second is the engine's menu
+  assertEqual(offered(takes, false, false), "2 game,menu", "the usual rule");
+  // the proofs of origin: a downloaded program, or one from progs.dat, is never own
+  assertEqual(offered(takes, true, true), "2 game,menu", "downloaded");
+  assertEqual(
+    offered(takes, false, true, "progs.dat"),
+    "2 game,menu",
+    "progs.dat",
+  );
+  // a program that declines still gets the engine's menu
+  assertEqual(
+    offered(declines, false, true, "csprogs.dat", 1),
+    "1 menu",
+    "declined",
+  );
+  // the key's flag goes with the program
+  loadFrom(takes, false, true);
+  assertEqual(keyState.csqcKeyOwn, true, "set while it runs");
+  clShutdownCSProgs();
+  assertEqual(keyState.csqcKeyOwn, false, "and gone with it");
+  // Shift+Escape is the console's, for any program, and never offered
+  const g = loadFrom(takes, false, true);
+  try {
+    keyState.keyDest = key_game;
+    keyEvent(K_SHIFT, true);
+    keyEvent(K_ESCAPE, true);
+    keyEvent(K_ESCAPE, false);
+    keyEvent(K_SHIFT, false);
+    assertEqual(
+      keyState.keyDest,
+      key_console,
+      "Shift+Escape opens the console",
+    );
+    assertEqual(g("n_input"), 2, "only Shift's press and release were offered");
+  } finally {
+    clShutdownCSProgs();
+    keyState.keyDest = savedDest;
+  }
+});
+
+Deno.test("csqc Escape: only the page's game directory, with the site's file, is the page's own game", () => {
+  const doc = (content) => ({
+    querySelector: () =>
+      content === null ? null : { getAttribute: () => content },
+  });
+  assertEqual(csqcIsPageGame(doc("Mine"), "mine"), true, "named by the page");
+  assertEqual(
+    csqcIsPageGame(doc("mine"), "other"),
+    false,
+    "a link's or added game",
+  );
+  assertEqual(
+    csqcIsPageGame(doc(null), "mine"),
+    false,
+    "a page built for no game",
+  );
+  assertEqual(
+    csqcIsPageGame(doc("mine"), null),
+    false,
+    "a file nobody can vouch for",
+  );
+  assertEqual(csqcIsPageGame(undefined, "mine"), false, "no page");
+});
+
+Deno.test("csqc setpause compares with the request in flight, then the client's state", () => {
+  const was = cl.paused;
+  const before = cls.message.cursize;
+  const g = load({ CSQC_DrawHud: [] });
+  /** the program's setpause(v): what the server is sent, or "" */
+  const ask = (v) => {
+    const start = cls.message.cursize;
+    prSwitchQCVM(clQcvm);
+    try {
+      clQcvm.prGlobalsFloat[OFS_PARM0] = v;
+      clQcvm.prBuiltins[531]();
+    } finally {
+      prSwitchQCVM(null);
+    }
+    cbufExecute();
+    let sent = "";
+    for (let i = start; i < cls.message.cursize; i++) {
+      sent += String.fromCharCode(cls.message.data[i]);
+    }
+    cls.message.cursize = start;
+    const at = sent.indexOf("setpause ");
+    return at === -1 ? "" : sent[at + 9];
+  };
+  /** the server's svc_setpause */
+  const answer = (v) => {
+    cl.paused = v;
+    clState.csqcSetpause?.(v);
+  };
+  const asks = (...vs) =>
+    vs.map(ask).join(",").replace(/,+/g, ",").replace(/^,|,$/g, "");
+  try {
+    assert(g !== null, "loaded");
+    cl.paused = 0;
+    answer(0);
+    assertEqual(asks(1, 1), "1", "twice");
+    assertEqual(asks(0), "0", "closed before the answer: a 0 follows the 1");
+    assertEqual(asks(0), "", "and once");
+    answer(0);
+    assertEqual(asks(1, 0, 1), "1,0,1", "open, close, open before any answer");
+    answer(1);
+    assertEqual(asks(1), "", "paused already");
+    assertEqual(asks(7), "", "any non-zero is 1");
+    assertEqual(csqcPauseWish(), 1, "the wish, though nothing was sent");
+    assertEqual(asks(0), "0", "unpause once");
+    assertEqual(csqcPauseWish(), 0, "the wish follows the program");
+    assertEqual(asks(0), "");
+    answer(0);
+    // an answer to what it asked keeps the wish; one nothing explains (the
+    // player's pause key) ends a stale one
+    assertEqual(asks(1), "1");
+    answer(1);
+    assertEqual(csqcPauseWish(), 1, "answered as asked");
+    answer(0);
+    assertEqual(csqcPauseWish(), -1, "the player's own unpause");
+    answer(0);
+    // the player's own PAUSE key paused, then unpaused, between
+    assertEqual(asks(1), "1");
+    answer(1);
+    answer(0); // the key
+    assertEqual(asks(1), "1", "asked again after the player's unpause");
+    answer(1);
+    // a refusal is no answer, and isn't repeated each frame
+    answer(0);
+    assertEqual(asks(1, 1, 1, 1), "1", "a refused request is sent once");
+    assertEqual(csqcPauseWish(), 1, "the wish of a refused request");
+    // the program going clears the request in flight and the wish
+    clShutdownCSProgs();
+    assertEqual(csqcPauseWish(), -1, "gone with the program");
+    cl.paused = 0;
+    load({ CSQC_DrawHud: [] });
+    assertEqual(asks(1), "1", "a new program asks afresh");
+    // a demo's pause is the player's
+    const demo = cls.demoplayback;
+    cls.demoplayback = true;
+    try {
+      answer(0);
+      assertEqual(asks(1), "", "demo");
+    } finally {
+      cls.demoplayback = demo;
+    }
+  } finally {
+    clShutdownCSProgs();
+    cl.paused = was;
+    cls.message.cursize = before;
   }
 });
 
@@ -1758,6 +1967,46 @@ Deno.test("csqc builtins: objerror prints and the program carries on, error is a
   assert(out.includes("csqctest boom"), out);
   assert(clQcvm.progs === null && clHasCSQCHud() === false, "still loaded");
   assert(qcvm === svQcvm && svQcvm.prDepth === 0, "VM state left");
+});
+
+Deno.test("csqc builtins: objerror and error print self, objerror frees it and keeps the world", () => {
+  load({ CSQC_DrawHud: [["objerror", "csqctest oops"]], CSQC_Init: [] });
+  try {
+    const run = (ed) => {
+      prSwitchQCVM(clQcvm);
+      try {
+        prGlobalStruct().self = prEdictToProg(ed);
+        prExecuteProgram(edFindFunctionIndex("CSQC_DrawHud"));
+      } finally {
+        prSwitchQCVM(null);
+      }
+    };
+    prSwitchQCVM(clQcvm);
+    const ent = edAlloc();
+    const world = clQcvm.edictTable.edicts[0];
+    prSwitchQCVM(null);
+    const out = captured(() => run(ent));
+    assert(out.includes("OBJECT ERROR") && out.includes("csqctest oops"), out);
+    assert(out.includes("EDICT 1"), "self: " + out);
+    assertEqual(ent.free, true, "self was freed");
+    captured(() => run(world));
+    assertEqual(world.free, false, "the world stays");
+    assert(clHasCSQCHud(), "objerror unloaded the program");
+  } finally {
+    clShutdownCSProgs();
+  }
+
+  let thrown = null;
+  const out = captured(() => {
+    try {
+      load({ CSQC_DrawHud: [], CSQC_Init: [["error", "csqctest boom"]] });
+    } catch (e) {
+      thrown = e;
+    }
+  });
+  assert(/Program error/.test(String(thrown)), "not a program error");
+  assert(out.includes("csqctest boom"), out);
+  assert(out.includes("EDICT 0"), "self dumped: " + out);
 });
 
 // audio: queueaudio, getqueuedaudiotime and setup_reverb (audio.ts)
@@ -2960,6 +3209,19 @@ Deno.test("csqc info: a program learns of the renderer and the world after CSQC_
 
     clCSQCSignonBegun();
     assertEqual(g.g("n_sinfo"), 1, "server info");
+
+    // a later rule change is told once the client has joined, not before
+    const signon = cls.signon;
+    try {
+      cls.signon = SIGNONS - 1;
+      parseMessage([svc_stufftext, ...text("//svi rule 1\n")], PROTOCOL_ICARO);
+      assertEqual(g.g("n_sinfo"), 1, "not before joining");
+      cls.signon = SIGNONS;
+      parseMessage([svc_stufftext, ...text("//svi rule 2\n")], PROTOCOL_ICARO);
+      assertEqual(g.g("n_sinfo"), 2, "a rule changed");
+    } finally {
+      cls.signon = signon;
+    }
   } finally {
     clShutdownCSProgs();
   }
@@ -3210,7 +3472,7 @@ Deno.test("csqc info: a teleport turns the moves once, even for a program that s
       f.setFloat32(0, q, true);
       m.push(...new Uint8Array(f.buffer));
     }
-    m.push(0, 64, 0); // the view's angles as sent
+    m.push(0, 0, 0, 64, 0, 0); // the view's angles as sent: 16 bits
     return m;
   };
   const framesAfter = (functions, count) => {
@@ -3966,6 +4228,46 @@ Deno.test("csqc common builtins: registercvar makes a cvar once, and not past th
   }
 });
 
+Deno.test("csqc registercvar's saved flag: the player's own program keeps a setting; a downloaded one neither writes nor reads one", () => {
+  const map = new Map();
+  storageRegisterSettings({
+    get: (key) => map.get(key) ?? null,
+    set: (key, value) => void map.set(key, value),
+    remove: (key) => void map.delete(key),
+    keys: () => [...map.keys()],
+  });
+  const calls = (name) => [["registercvar", name, "1", { f: 32 }]];
+  try {
+    map.set("quake_progcvar_csqcsave_own", "5");
+    loadWith({ CSQC_Init: calls("csqcsave_own"), CSQC_DrawHud: [] }, false);
+    try {
+      assertEqual(cvarVariableString("csqcsave_own"), "5", "read back");
+      cvarSet("csqcsave_own", "6");
+      assertEqual(map.get("quake_progcvar_csqcsave_own"), "6", "saved");
+    } finally {
+      clShutdownCSProgs();
+    }
+
+    // another mod's saved value, and the server's program
+    map.set("quake_progcvar_csqcsave_down", "5");
+    loadWith({ CSQC_Init: calls("csqcsave_down"), CSQC_DrawHud: [] }, true);
+    try {
+      assertEqual(cvarVariableString("csqcsave_down"), "1", "not read");
+      cvarSet("csqcsave_down", "6");
+      assertEqual(map.get("quake_progcvar_csqcsave_down"), "5", "not written");
+      assertEqual(map.size, 2, "no other key");
+    } finally {
+      clShutdownCSProgs();
+    }
+
+    // the flag doesn't outlive the program
+    loadWith({ CSQC_Init: [], CSQC_DrawHud: [] }, false);
+    clShutdownCSProgs();
+  } finally {
+    storageRegisterSettings(null);
+  }
+});
+
 Deno.test("csqc file builtins: a program writes, reads and loses open files at unload, and its path can't leave data/", () => {
   const stored = () => {
     const keys = [];
@@ -4197,6 +4499,9 @@ Deno.test("csqc skins: an entity wears what setcustomskin and applycustomskin gi
     assertEqual(own.upper, -1, "no top colour");
     const named = csqcSkinOf(eds[1]);
     assertEqual(named.image, "fallback.tga", 'the "" surface is the fallback');
+    assertEqual(named.surfaces.get("wing"), "w.tga", "a named surface's image");
+    assertEqual(named.surfaces.has(""), false, "the fallback is not a surface");
+    assertEqual(named.fallback, "fallback.tga", 'the "" line');
     assertEqual(csqcSkinOf(eds[2]), null, "a missing file leaves the model's");
     assertEqual(csqcSkinCount(), 2);
     edFree(eds[0]);
@@ -4354,6 +4659,7 @@ Deno.test("csqc checkextension answers from the client's list, and offers a name
     "EXT_CSQC",
     "EXT_CSQC_1",
     "DP_GFX_FONTS",
+    "DP_CSQC_SETPAUSE",
     "FTE_QC_CUSTOMSKINS",
     "FTE_CSQC_SERVERBROWSER",
     "FTE_CSQC_ALTCONSOLES",

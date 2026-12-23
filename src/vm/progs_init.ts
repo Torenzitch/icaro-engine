@@ -144,8 +144,9 @@ const saved4 = new Cvar("saved4", "0", true);
 // server/pmove_driver.ts svPmoveMovable; #347 keeps jump held and the ladder in
 // .pmove_flags, Quakespasm-Spiked PF_both_pmove) and .camera_transform, a
 // SOLID_PORTAL's transform, which pmove calls to move a player through.
-const SERVER_EXTFIELDS = `alpha scale traileffectnum emiteffectnum gravity
-  items2 button3 button4 button5 button6 button7 button8 movement
+const SERVER_EXTFIELDS =
+  `alpha scale colormod traileffectnum emiteffectnum gravity
+  tag_entity tag_index items2 button3 button4 button5 button6 button7 button8 movement
   customphysics pmove_flags camera_transform nodrawtoclient drawonlytoclient
   viewmodelforclient exteriormodeltoclient customizeentityforclient
   SendEntity SendFlags pvsflags`.split(/\s+/) as (keyof ExtFields)[];
@@ -264,6 +265,7 @@ export function prLoadProgs(fileData: ArrayBuffer | null): void {
 
   // Quakespasm-Spiked PR_ClearProgs clears the whole qcvm_t: a new progs
   // rotates pushers only once it asks for DP_SV_ROTATINGBMODEL
+  qcvm.precacheAnyTime = false;
   qcvm.rotatingBmodel = false;
   qcvm.warnedRotatingBmodel = false;
   // Quakespasm-Spiked PR_EnableExtensions: the rerelease's progs declares
@@ -556,7 +558,15 @@ export function prFindSupportedEffects(): number {
     prHasGlobal("EF_QUADLIGHT", EF_QEX_QUADLIGHT) &&
       (prHasGlobal("EF_PENTLIGHT", EF_QEX_PENTALIGHT) ||
         prHasGlobal("EF_PENTALIGHT", EF_QEX_PENTALIGHT));
-  return isqex ? -1 : -1 & ~(EF_QEX_QUADLIGHT | EF_QEX_PENTALIGHT);
+  if (isqex) return -1;
+  // Not in Ironwail: bit 32 is Quakespasm-Spiked's EF_ADDITIVE for a progs
+  // that defines it so, which the rerelease's progs don't (they have
+  // EF_PENTLIGHT there, isqex above). Arcane Dimensions defines EF_ADDITIVE as 32
+  // (its explosion sprites use it), so the bit is kept for it.
+  const additive = prHasGlobal("EF_ADDITIVE", EF_QEX_PENTALIGHT) ?
+    EF_QEX_PENTALIGHT :
+    0;
+  return -1 & ~(EF_QEX_QUADLIGHT | EF_QEX_PENTALIGHT) | additive;
 }
 
 /** @see WinQuake/pr_exec.c PR_Profile_f */

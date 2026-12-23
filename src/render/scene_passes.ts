@@ -26,6 +26,7 @@ import {
   glSetOldWater,
   glSetSceneFog,
   glSetSkyFog,
+  glTintedSpriteMaterial,
 } from "./materials.ts";
 import { rGammaBeginView, rGammaCorrect } from "./gamma.ts";
 import {
@@ -38,6 +39,12 @@ import { r_softemu, r_softemu_metric } from "./software_emulation.ts";
 import { rDrawDebugLines, rShowTris } from "./debug_view.ts";
 import { vidDynResFrame, vidDynResInit } from "./dynamic_resolution.ts";
 import { cvarRegisterVariable } from "../console/cvar.ts";
+import {
+  colormodChannel,
+  ENTALPHA_DEFAULT,
+  ENTALPHA_ONE,
+  ENTALPHA_ZERO,
+} from "../sim/limits.ts";
 import { angleVectors, scaleFov } from "../sim/mathlib.ts";
 import {
   rCleanupSkyMeshes as rCleanupSkyMeshesRsurf,
@@ -86,6 +93,7 @@ import {
   r_particles,
   rAddLast,
   rDrawParticles as rDrawParticlesImpl,
+  rHideParticles,
   rInitParticles,
   rSetParticleScene,
   rShowParticles,
@@ -93,6 +101,8 @@ import {
 import {
   entityMeshesInScene,
   entityMeshesThisFrame,
+  spriteAdditiveDecalMaterials,
+  spriteAdditiveMaterials,
   spriteDecalMaterials,
   spriteMaterials,
 } from "./entity_meshes.ts";
@@ -106,6 +116,7 @@ import {
 } from "./portal_pass.ts";
 import { rBlendLightmaps } from "./lightmap.ts";
 import {
+  INSTANCE_ADDITIVE,
   INSTANCE_ALIAS,
   INSTANCE_BRUSH,
   INSTANCE_DECAL,
@@ -122,7 +133,10 @@ import {
 } from "../platform/ports/scene_port.ts";
 import { rReadFrameClock } from "./surface_anim.ts";
 import { type DrawCache, drawCache } from "./draw_cache.ts";
-import { rShowScriptParticles } from "./particles/script_draw.ts";
+import {
+  rHideScriptParticles,
+  rShowScriptParticles,
+} from "./particles/script_draw.ts";
 import {
   gl_affinemodels,
   gl_clear,
@@ -152,6 +166,18 @@ import { rTexture } from "./texture_handles.ts";
 import { viewCopyEndFrame } from "./view_copy.ts";
 
 // glquake.h constants
+
+/**
+ * Draws see-through entities back to front (Ironwail gl_rmain.c r_alphasort).
+ * Deviation: Ironwail's 0 orders them by the leaf they were first seen in;
+ * here 0 leaves them in the order their meshes joined the scene.
+ */
+export const r_alphasort: CvarDesc = {
+  name: "r_alphasort",
+  string: "1",
+  value: 1,
+  archive: true,
+};
 
 /**
  * gl_farclip, from QuakeSpasm and Ironwail (gl_rmain.c): the far clip
@@ -476,6 +502,73 @@ export function rDrawEntitiesOnList(): void {
   }
 }
 
+// rSortEntities' scratch: the see-through entities' objects and their
+// distances from the eye (grown, never shrunk)
+let _sortObjects: THREE.Object3D[] = [];
+let _sortDist = new Float64Array(0);
+const _sortBox = new THREE.Box3();
+
+/**
+ * Puts the scene's see-through alias and brush entities last, back to front,
+ * so they blend in that order whatever order their meshes joined the scene
+ * in. The distance is the eye's to the entity's bounding box, as Ironwail's
+ * R_SortEntities takes it. Particles, coronas and polys are put after them
+ * (rAddLast), and sprites ignore alpha, so neither is touched here.
+ * @see Ironwail Quake/gl_rmain.c R_SortEntities
+ */
+export function rSortEntities(): void {
+  const scene = rState.scene;
+  if (scene === null || r_alphasort.value === 0) return;
+  const t = threeScene.tables.instances;
+  const eye = threeScene.tables.view.origin;
+  const scale = scene.scale.x;
+  if (_sortDist.length < t.count) {
+    _sortDist = new Float64Array(t.count);
+    _sortObjects = new Array(t.count);
+  }
+  let n = 0;
+  for (let row = 0; row < t.count; row++) {
+    const alpha = t.alpha[row];
+    if (
+      alpha === ENTALPHA_DEFAULT || alpha === ENTALPHA_ONE ||
+      alpha === ENTALPHA_ZERO ||
+      (t.flags[row] & (INSTANCE_VIEWMODEL | INSTANCE_MIRROR_ONLY)) !== 0
+    ) {
+      continue;
+    }
+    const kind = t.kind[row];
+    let object: THREE.Object3D | null = null;
+    if (kind === INSTANCE_ALIAS || kind === INSTANCE_SKELETAL) {
+      object = drawCache(t.key[row]).aliasMesh;
+    } else if (kind === INSTANCE_BRUSH) {
+      object = drawCache(t.key[row]).brushGroup;
+    }
+    if (object === null || object.parent !== scene) continue;
+    _sortBox.setFromObject(object);
+    let d = 0;
+    for (let a = 0; a < 3; a++) {
+      const e = eye[a] * scale;
+      const lo = _sortBox.min.getComponent(a);
+      const hi = _sortBox.max.getComponent(a);
+      const delta = Math.min(Math.max(e, lo), hi) - e;
+      d += delta * delta;
+    }
+    // insertion sort, farthest first: few entities are see-through
+    let at = n++;
+    while (at > 0 && _sortDist[at - 1] < d) {
+      _sortDist[at] = _sortDist[at - 1];
+      _sortObjects[at] = _sortObjects[at - 1];
+      at--;
+    }
+    _sortDist[at] = d;
+    _sortObjects[at] = object;
+  }
+  for (let i = 0; i < n; i++) {
+    rAddLast(scene, _sortObjects[i]);
+    _sortObjects[i] = null as unknown as THREE.Object3D;
+  }
+}
+
 // The rows rDrawEntitiesOnList's batches draw (1), by row
 let _batched = new Uint8Array(0);
 
@@ -689,7 +782,12 @@ export function rVrectToViewport(
 function rDrawAliasModel(t: InstanceTable, row: number): void {
   const mesh = rDrawAliasModelMesh(t, row);
   if (mesh != null) {
-    rEntAlphaApplyMesh(t.alpha[row], mesh, drawCache(t.key[row])); //johnfitz -- entity alpha (gl_entalpha.ts)
+    rEntAlphaApplyMesh(
+      t.alpha[row],
+      mesh,
+      drawCache(t.key[row]),
+      (t.flags[row] & INSTANCE_ADDITIVE) !== 0,
+    ); //johnfitz -- entity alpha (gl_entalpha.ts)
     mesh._quakeLabel = (t.flags[row] & INSTANCE_VIEWMODEL) !== 0 ?
       QUAKE_LABEL_GUN :
       t.label[row];
@@ -731,7 +829,12 @@ function rDrawBrushModel(t: InstanceTable, row: number): void {
   const cache = drawCache(t.key[row]);
   rDrawBrushModelRsurf(t, row, cache);
   if (cache.brushGroup !== null) cache.brushGroup._quakeLabel = t.label[row];
-  rEntAlphaApply(t.alpha[row], cache); //johnfitz -- entity alpha (gl_entalpha.ts)
+  rEntAlphaApply(
+    t.alpha[row],
+    cache,
+    (t.flags[row] & INSTANCE_ADDITIVE) !== 0,
+    t.colormod[row],
+  ); //johnfitz -- entity alpha (gl_entalpha.ts); colormod
 }
 
 // rDrawSpriteModel
@@ -740,11 +843,14 @@ function rDrawBrushModel(t: InstanceTable, row: number): void {
 export function rSpriteMaterial(
   texture: QuakeTexture,
   decal: boolean,
+  additive = false,
 ): MeshBasicNodeMaterial {
-  const cache = decal ? spriteDecalMaterials : spriteMaterials;
+  const cache = additive ?
+    (decal ? spriteAdditiveDecalMaterials : spriteAdditiveMaterials) :
+    (decal ? spriteDecalMaterials : spriteMaterials);
   let material = cache.get(texture);
   if (material === undefined) {
-    material = glCreateSpriteMaterial(texture, decal === true);
+    material = glCreateSpriteMaterial(texture, decal === true, additive);
     cache.set(texture, material);
   }
 
@@ -769,10 +875,17 @@ function rDrawSpriteModel(t: InstanceTable, row: number): void {
       threeScene.tables.view.portalTarget >= 0,
     ) :
     null;
-  const material = portal ?? rSpriteMaterial(
+  // Quakespasm-Spiked r_sprite.c glColor3f: the entity's colormod. Deviation:
+  // QSS scales all three channels by the red one (a typo); each has its own here.
+  const colormod = portal === null ? t.colormod[row] : 0;
+  let material = portal ?? rSpriteMaterial(
     texture,
     (t.flags[row] & INSTANCE_DECAL) !== 0,
+    (t.flags[row] & INSTANCE_ADDITIVE) !== 0,
   );
+  if (colormod !== 0) {
+    material = glTintedSpriteMaterial(material as MeshBasicNodeMaterial);
+  }
 
   // Get or create cached geometry for this entity
   const cache = drawCache(t.key[row]);
@@ -801,6 +914,16 @@ function rDrawSpriteModel(t: InstanceTable, row: number): void {
   }
 
   mesh._quakeLabel = t.label[row];
+  if (colormod !== 0) {
+    let tint = mesh.userData.quakeTint as Float32Array | undefined;
+    if (tint === undefined) {
+      tint = new Float32Array(3);
+      mesh.userData.quakeTint = tint;
+    }
+    tint[0] = colormodChannel(colormod, 0);
+    tint[1] = colormodChannel(colormod, 1);
+    tint[2] = colormodChannel(colormod, 2);
+  }
 
   // Update billboard vertex positions every frame
   const posAttr = mesh.geometry.attributes.position;
@@ -931,16 +1054,12 @@ function rDrawPortalBox(
 /**
  * @see WinQuake/gl_rmain.c R_PolyBlend
  *
- * Only WebXR's: the screen's blend is gamma.ts's. Deviations from GLQuake
- * there: the blend is made in linear light, as this quad's was before it moved
- * into the gamma pass, where GLQuake and QuakeSpasm blend display values; and
- * (Quake Info Pool bug list #150) in GLQuake, QuakeSpasm and Ironwail
- * gl_polyblend 0 drops every v_cshift tint (damage, bonus, powerups, liquids),
- * where WinQuake's software renderer shifted the palette. Here gl_polyblend 0
- * applies the blend as the palette shift did, to display values in the gamma
- * pass. Tints are turned off with gl_cshiftpercent and its per-kind cvars, as
- * in QuakeSpasm. WebXR has no such pass, so there gl_polyblend 0 still drops
- * the tint.
+ * Only WebXR's: the screen's blend is gamma.ts's, which blends display values
+ * as GLQuake does.
+ * Deviation: the quad blends in linear light. In a session three.js draws the
+ * scene into a linear target and encodes it to sRGB afterwards, whatever
+ * toneMapped says, so a tint shows stronger than on the screen (white at
+ * alpha 0.5 over black is about 0.735 shown, not 0.5).
  */
 export function rPolyBlend(): void {
   if (isXRActive() === false || gl_polyblend.value === 0) {
@@ -962,13 +1081,10 @@ export function rPolyBlend(): void {
 //
 // Ironwail's shaders compute exp2( -Fog.w * dist * dist ) with
 // Fog.w = ( density * DensityScale )^2, DensityScale = sqrt( log2( e ) ) * 0.85 / 64,
-// which is exp( -( density * 0.85 / 64 )^2 * dist^2 ) over the radial distance.
-// The 0.85 compensates for that distance being radial. Three.js's FogExp2 is
-// exp( -( fog.density * depth )^2 ) over the planar view depth. Deliberate
-// deviation from Ironwail: the fog density here is density / 64, FitzQuake's
-// GL_EXP2 fog (GL_FOG_DENSITY = density / 64) over the planar depth, so the
-// centre of the view is about 1 / 0.85 denser than Ironwail's and the edges
-// of a wide view a little thinner. In WebXR the scene is scaled to metres
+// which is exp( -( density * 0.85 / 64 )^2 * dist^2 ) over the radial distance
+// from the eye. The fog node (materials.ts) does the same, with the density
+// set here as density * 0.85 / 64 (QuakeSpasm uses the older depth fog without
+// the 0.85). In WebXR the scene is scaled to metres
 // (scene.scale is 1 / XR_SCALE), so the density is divided by that scale.
 // scene.fog holds the colour and density; three draws scene.fogNode instead
 // (GL_GetSceneFogNode), which blends in display space as Ironwail does.
@@ -1001,7 +1117,7 @@ export function rSetupFog(scene: FogScene | null, view: ViewRecord): void {
     _threeFog = new THREE.FogExp2(0x000000, 0);
   }
   _threeFog.color.setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace);
-  _threeFog.density = density > 0 ? density / 64 / scene.scale.x : 0;
+  _threeFog.density = density > 0 ? density * 0.85 / 64 / scene.scale.x : 0;
   glSetSceneFog(c[0], c[1], c[2], _threeFog.density);
   if (scene.fog !== _threeFog) {
     scene.fog = _threeFog;
@@ -1036,6 +1152,7 @@ function rRenderScene(inSkyRoom = false): void {
   }
 
   rDrawEntitiesOnList();
+  rSortEntities();
   // after the entities: a brush one drawn for the first time samples its page
   rBlendLightmaps();
   if (rState.camera !== null) {
@@ -1064,15 +1181,22 @@ function rRenderScene(inSkyRoom = false): void {
     rRenderDlights(threeScene.tables.coronas, rState.scene);
   }
 
-  // Deviation: Quakespasm-Spiked skips these with drawworld 0; the scene keeps
-  // the last frame's particle meshes, so they are drawn and move on. A CSQC
-  // program's later view (viewsdrawn) lays them out for its camera and moves
-  // none: the frame's first view did, once (QSS moves them in each view). So
-  // does a view into a render target, which may come before the screen's.
+  // Deviation: Quakespasm-Spiked moves the particles in each view; here the
+  // frame's first view on the screen does, once. A CSQC program's later view
+  // (viewsdrawn) lays them out for its camera and moves none, and so does a
+  // view into a render target, which may come before the screen's. A view
+  // without the world (drawworld 0) shows none, as QSS's: the first view
+  // still uploads them, for the next view that has the world.
   const view = threeScene.tables.view;
-  if (view.viewsdrawn > 0 || view.viewtarget !== -1) rShowParticles();
-  else rDrawParticlesImpl(threeScene.tables.particles);
-  if (rState.scene !== null) rShowScriptParticles(rState.scene);
+  const first = view.viewsdrawn === 0 && view.viewtarget === -1;
+  if (first) rDrawParticlesImpl(threeScene.tables.particles);
+  if (rDrawsWorld()) {
+    if (first === false) rShowParticles();
+    if (rState.scene !== null) rShowScriptParticles(rState.scene);
+  } else {
+    rHideParticles();
+    if (rState.scene !== null) rHideScriptParticles(rState.scene);
+  }
 
   if (rState.scene !== null) {
     rDrawScenePolys(threeScene.tables.polys, rState.scene);
@@ -1347,7 +1471,7 @@ function rMirror() {
 
   const alpha = Math.max(0, r_mirroralpha.value);
   const t = threeScene.tables.instances;
-  _mirrorHide[0] = rGunMesh(t);
+  rGunMeshes(t, _mirrorHide);
 
   // gl_rmain.c: the player is added to the entity list for the reflected
   // view (clVisedicts[clNumvisedicts++] = &clEntities[cl.viewentity]).
@@ -1355,19 +1479,17 @@ function rMirror() {
   // chase camera has already drawn it this frame. It is drawn at the view
   // entity's origin, the server's (clLinkPlayers): with client prediction
   // the reflection trails the predicted camera by about one round trip.
-  // The front-end adds its row last (instancesAddMirrorBody), unless the view
-  // already has one.
-  const last = t.count - 1;
-  const row = last >= 0 && (t.flags[last] & INSTANCE_MIRROR_ONLY) !== 0 ?
-    last :
-    -1;
-  let playerMesh = null;
-  let shadowMesh = null;
-  if (row >= 0) {
+  // The front-end adds its rows last (instancesAddMirrorBody), unless the
+  // view already has them.
+  // A model of several surfaces has a row each, the body's rows being the
+  // last ones of the table.
+  let body = t.count;
+  while (body > 0 && (t.flags[body - 1] & INSTANCE_MIRROR_ONLY) !== 0) body--;
+  _mirrorBody.length = 0;
+  for (let row = body; row < t.count; row++) {
     rDrawAliasModel(t, row);
     const cache = drawCache(t.key[row]);
-    playerMesh = cache.aliasMesh;
-    shadowMesh = cache.aliasShadowMesh;
+    _mirrorBody.push(cache.aliasMesh, cache.aliasShadowMesh);
   }
 
   rMirrorPass(
@@ -1380,23 +1502,37 @@ function rMirror() {
     _mirrorHide,
   );
 
-  _mirrorHide[0] = null;
-  _rMirrorRemovePlayerMesh(playerMesh);
-  _rMirrorRemovePlayerMesh(shadowMesh);
+  _mirrorHide.length = 0;
+  for (let i = 0; i < _mirrorBody.length; i++) {
+    _rMirrorRemovePlayerMesh(_mirrorBody[i]);
+  }
+  _mirrorBody.length = 0;
 }
+
+// The meshes and shadows of the player's body rows, for rMirror
+const _mirrorBody: (THREE.Mesh | null | undefined)[] = [];
 
 /**
- * The player's gun, which its mirror image doesn't show (a CSQC program's
- * weapon models are shown), or null when this view has none.
+ * Fills `out` with the meshes of the player's gun, every row of it (a model of
+ * several surfaces has one each), which its mirror image doesn't show (a CSQC
+ * program's weapon models are shown), and returns `out`: empty when this
+ * view has none.
  */
-export function rGunMesh(t: InstanceTable): THREE.Mesh | null {
+export function rGunMeshes(
+  t: InstanceTable,
+  out: (THREE.Object3D | null | undefined)[],
+): (THREE.Object3D | null | undefined)[] {
+  let n = 0;
   for (let i = 0; i < t.count; i++) {
-    if ((t.flags[i] & INSTANCE_GUN) !== 0) return drawCache(t.key[i]).aliasMesh;
+    if ((t.flags[i] & INSTANCE_GUN) !== 0) {
+      out[n++] = drawCache(t.key[i]).aliasMesh;
+    }
   }
-  return null;
+  out.length = n;
+  return out;
 }
 
-const _mirrorHide: (THREE.Object3D | null | undefined)[] = [null];
+const _mirrorHide: (THREE.Object3D | null | undefined)[] = [];
 
 // Take a mesh rMirror drew for the reflection out of the main view.
 function _rMirrorRemovePlayerMesh(mesh: THREE.Mesh | null | undefined): void {
@@ -1444,6 +1580,7 @@ export function rInit(): void {
   cvarRegisterVariable(gl_ztrick);
   // QuakeSpasm and Ironwail register this in gl_rmisc.c R_Init
   cvarRegisterVariable(gl_farclip);
+  cvarRegisterVariable(r_alphasort); // Ironwail registers it in gl_rmisc.c R_Init
   cvarRegisterVariable(r_particles); // QuakeSpasm registers it in R_InitParticles
   cvarRegisterVariable(r_softemu); // Ironwail registers these in TexMgr_Init
   cvarRegisterVariable(r_softemu_metric);

@@ -694,20 +694,35 @@ Deno.test("alias model vertex, triangle and frame counts are bounds checked", ()
   const singles = new Array(types_mod.MAXALIASFRAMES + 1).fill(POSE);
   assertThrows(
     () => loadMdl(buildMdl([TRI], singles)),
-    /^Mod_LoadAliasModel: Invalid # of frames: 1025/,
+    /^Host_Error: Mod_LoadAliasModel: Invalid # of frames: 1025/,
     "single frames",
   );
   const huge = buildMdl([TRI], [POSE]);
   new DataView(huge.buffer, huge.byteOffset).setInt32(68, 0x7fffffff, true);
   assertThrows(
     () => loadMdl(huge),
-    /^Mod_LoadAliasModel: Invalid # of frames: 2147483647/,
+    /^Host_Error: Mod_LoadAliasModel: Invalid # of frames: 2147483647/,
     "numframes 2^31 - 1",
   );
 
   // exactly MAXALIASFRAMES poses still load
   const hdr = loadMdl(buildMdl([TRI], [{ group: poses.slice(1) }]));
   assertEqual(hdr.numposes, types_mod.MAXALIASFRAMES, "numposes at the limit");
+});
+
+Deno.test("rDrawAliasModel measures the geometry's bounding box again when it swaps attributes", () => {
+  const entity = buildEntity();
+  const a = buildHeader();
+  const b = withMdlMesh({ ...buildHeader(), scale: [2, 2, 2], mesh: -1 });
+  const geo = gl_mesh.rDrawAliasModel(aliasTable, aliasRow(entity, a, 0, false))
+    .geometry;
+  geo.computeBoundingBox(); // what Box3.setFromObject does in rSortEntities
+  const box = geo.boundingBox!;
+  const width = box.max.x - box.min.x;
+  assertEqual(width > 0, true, "computed");
+  gl_mesh.rDrawAliasModel(aliasTable, aliasRow(entity, b, 0, false));
+  assertEqual(geo.boundingBox === box, true, "the same box");
+  assertEqual(box.max.x - box.min.x, width * 2, "of the new model's vertices");
 });
 
 Deno.test("alias cull sphere holds every pose, not just the first", () => {

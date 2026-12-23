@@ -37,6 +37,7 @@ import {
   STAT_HEALTH,
 } from "./constants.ts";
 import { sbarState } from "./status_bar_state.ts";
+import { MAX_SERVER_CLIENTS } from "../../sim/limits.ts";
 import { cl } from "../../client/session.ts";
 import { quakeArgsState } from "./content.ts";
 import type { ClientPic } from "../../game-api/game_module.ts";
@@ -193,7 +194,7 @@ export const _vid = {
 export function sbarSortFrags(): void {
   // sort by frags
   scoreboardlines = 0;
-  const maxclients = cl.maxclients || 16;
+  const maxclients = cl.maxclients || MAX_SERVER_CLIENTS;
 
   for (let i = 0; i < maxclients; i++) {
     if (
@@ -314,9 +315,9 @@ export function sbarDrawNumWith(
   digits: number,
   color: number,
 ): void {
-  // Deviation (QuakeSpasm/Ironwail): cap high values at 999 instead of
-  // truncating to the rightmost digits as id does. Negatives are not
-  // clamped there either, so -1250 still shows its rightmost digits.
+  // Deviation (QuakeSpasm/Ironwail, not id): cap high values at 999 instead of
+  // truncating to the rightmost digits. Negatives are not clamped there
+  // either, so -1250 still shows its rightmost digits.
   // Sbar_itoa: integer to decimal, with a leading '-' for negatives
   const str = String(Math.min(999, Math.trunc(num)));
   const l = str.length;

@@ -38,6 +38,11 @@ import {
   PUSHSTOP_UNCAPPED,
 } from "../../../src/games/shared/protocol.ts";
 import { PacketEntities } from "../../../src/net/protocol/packet_entities.ts";
+import {
+  PS_FIELDS,
+  PS_MAXS,
+  PS_MINS,
+} from "../../../src/net/protocol/snapshot_state.ts";
 
 import {
   cl_nopred,
@@ -654,7 +659,7 @@ Deno.test("PF_NOPREDICT, from the extension byte, gives the view player the serv
   });
 });
 
-Deno.test("a program's #347 runs pmove's own arm for walk and fly, NetQuake's for noclip", () => {
+Deno.test("a program's #347 runs pmove's own arm for walk and fly, and QW's spectator move for noclip", () => {
   init();
   withClient(() => {
     const from = new PlayerState();
@@ -662,9 +667,10 @@ Deno.test("a program's #347 runs pmove's own arm for walk and fly, NetQuake's fo
     const to = new PlayerState();
     const cmd = idleCmd();
     cmd.msec = 20;
-    for (const [movetype, nq] of [[3, false], [5, false], [8, true]]) {
+    for (const [movetype, spectator] of [[3, false], [5, false], [8, true]]) {
       clRunPlayerPhysics(from, to, cmd, movetype, false, null);
-      assertEqual(clientMove.nqphysics, nq, "movetype " + movetype);
+      assertEqual(clientMove.nqphysics, false, "movetype " + movetype);
+      assertEqual(clientMove.spectator, spectator, "movetype " + movetype);
     }
   });
 });
@@ -1359,22 +1365,22 @@ function predictChain(lengths, spectator) {
   return Array.from(from.origin);
 }
 
-Deno.test("both modes cut a 60 ms and a 120 ms move into the server's steps", () => {
+Deno.test("both modes cut a 40 ms and a 100 ms move into the server's steps", () => {
   withClient(() => {
-    // false: NetQuake's prediction; true: QW's, which halved over 50 ms
+    // false: NetQuake's prediction; true: QW's
     for (const spectator of [false, true]) {
       const mode = spectator ? "QW" : "NQ";
-      // 60 ms is one step: not the two 30 ms steps QW's rule ran
-      const sixty = predictChain([60], spectator);
+      // 40 ms is one step
+      const sixty = predictChain([40], spectator);
       assert(
-        sixty[0] !== predictChain([30, 30], spectator)[0],
-        `${mode}: 60 ms ran as halves`,
+        sixty[0] !== predictChain([20, 20], spectator)[0],
+        `${mode}: 40 ms ran as halves`,
       );
-      // 120 ms is two of 60 ms, as svRunCmd runs it
+      // 100 ms is two of 50 ms, as svRunCmd runs it
       assertJson(
-        predictChain([120], spectator),
-        predictChain([60, 60], spectator),
-        `${mode}: 120 ms`,
+        predictChain([100], spectator),
+        predictChain([50, 50], spectator),
+        `${mode}: 100 ms`,
       );
     }
   });
@@ -1439,14 +1445,9 @@ Deno.test("each move replays for its own length", () => {
     runMove(150);
     clPredictMove();
     const t = 1000 / 72;
-    // the replay starts 1/32 off the floor, as the server's origin was before
-    // the wire rounded it (pmUnroundOrigin); moved() starts on it. Neither is
-    // stuck, so neither snaps (nudgePosition)
-    const expected = (...lengths) => {
-      const origin = Array.from(moved(...lengths).origin);
-      origin[2] = START[2] + 1 / 32;
-      return origin;
-    };
+    // the replay starts from the server's origin as it came, exact (nothing
+    // unrounds it), as moved() does
+    const expected = (...lengths) => Array.from(moved(...lengths).origin);
     assertJson(originOf(1), expected(t));
     assertJson(originOf(4), expected(t, t, t, t));
     assertJson(originOf(5), expected(t, t, t, t, 150));
@@ -1538,7 +1539,7 @@ function brushModel(axis, reach) {
  * One server message in parse/message.ts's order: its time, the view player's
  * state, then the packet entities holding brush entity 2 at brush
  */
-function brushMessage(seq, time, player, brush) {
+function brushMessage(seq, time, player, brush, box = null) {
   cl.mtime[1] = cl.mtime[0];
   cl.mtime[0] = time;
   clSetServerState(player, [0, 0, 0], true);
@@ -1551,6 +1552,28 @@ function brushMessage(seq, time, player, brush) {
   state.solid = PS_BSP;
   state.origin.set(brush);
   pak.store(0, state);
+  if (box !== null) {
+    const fields = new Float32Array(64);
+    fields.set(box[0], PS_MINS);
+    fields.set(box[1], PS_MAXS);
+    clSetPlayerInfo(
+      cl.playerentity - 1,
+      player,
+      [0, 0, 0],
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      1,
+      0,
+      0,
+      fields,
+      0,
+    );
+  }
   // the client frame that reads the message predicts from it
   clPredictMove();
 }
@@ -1762,6 +1785,37 @@ Deno.test("a closing door is predicted to push the player", () => {
     assertNear(idleThree()[0], player[0] + 8.4, 0.1);
     assertNear(idleThree()[2], player[2], 0.1);
   });
+});
+
+// a door face whose hulls are the three the compiler makes: the box of a player
+// 16, 32 or 64 wide reaches that far either side of the face
+function doorModel() {
+  const door = brushModel(0, 16);
+  door.hulls.push(brushModel(0, 32).hulls[1]);
+  return door;
+}
+
+Deno.test("a closing door pushes a player in the hull that fits their box", () => {
+  const closing = (box, x) => {
+    let moved = null;
+    withBrush(doorModel(), worldmodel, () => {
+      const player = [x, 0, 24.03125];
+      brushMessage(1, 1, player, [-10, 0, 0], box);
+      brushMessage(2, 1.05, player, [0, 0, 0], box);
+      moved = idleThree()[0] - x;
+    });
+    return moved;
+  };
+  const small = [[-8, -8, -24], [8, 8, 32]];
+  const large = [[-32, -32, -24], [32, 32, 32]];
+  // the door's face goes 0 to 8.4 in the 42 ms predicted. A 16 wide box
+  // has its edge at x - 8: 10 units clear of the face at 0, so no push
+  assertNear(closing(small, 18.03125), 0, 0.1, "small, clear of the face");
+  // 64 wide: the edge x - 32 is 2 units from the face at 0, which ends
+  // 6.4 units into the box, so it is pushed with the door's 8.4
+  assertNear(closing(large, 34.03125), 8.4, 0.1, "large, pushed");
+  // the standard box, as before: touching, pushed 8.4
+  assertNear(closing(null, 16.03125), 8.4, 0.1, "standard");
 });
 
 /**
@@ -2140,7 +2194,7 @@ Deno.test("CL_QuantizeAngle matches the MSG_WriteAngle16 / MSG_ReadAngle16 round
   }
 });
 
-Deno.test("a split runs a 255 ms command as the server does, 4 steps of 63.75 ms, and keeps a fractional msec", () => {
+Deno.test("a split runs a 255 ms command as the server does, 8 steps of 31.875 ms, and keeps a fractional msec", () => {
   const oldNumPhysent = clientMove.numphysent;
   try {
     clientMove.numphysent = 0; // open space: no collisions
@@ -2149,7 +2203,7 @@ Deno.test("a split runs a 255 ms command as the server does, 4 steps of 63.75 ms
     from.velocity.set([100, 0, 0]);
     const cmd = stillCmd(255);
     clPredictUsercmd(from, to, cmd, false, false);
-    // 4 x 63.75 ms of free fall (QW's whole-msec halves ran 8 x 31 ms,
+    // 8 x 31.875 ms of free fall (QW's whole-msec halves ran 8 x 31 ms,
     // 248 ms): x = 100 * 0.255; vz = -800 * 0.255
     assertNear(to.origin[0], 100 * 0.255, 0.001, "distance covered");
     assertNear(to.velocity[2], -800 * 0.255, 0.001, "gravity applied");
@@ -2172,7 +2226,7 @@ Deno.test("the teleport time and punchangle run down per step, as on the server,
     from.origin.set([0, 0, 1000]);
     from.teleporttime = 0.5;
     from.punchangle.set([-4, 0, 0]);
-    clPredictUsercmd(from, to, stillCmd(250), false, false); // 3 of 83 ms
+    clPredictUsercmd(from, to, stillCmd(250), false, false); // 8 of 31.25 ms
     assertNear(to.teleporttime, 0.25, 0.001, "teleporttime after 250 ms");
     // DropPunchAngle: 10 degrees a second
     assertNear(to.punchangle[0], -1.5, 0.001, "punch pitch after 250 ms");
@@ -2562,4 +2616,63 @@ Deno.test("a crossing in a long command's first step turns the steps after it", 
     assertJson([...once.crossTurn], [...mid.crossTurn], "the turn");
     clientMove.numphysent = physents;
   });
+});
+
+Deno.test("a program's #347 moves a player in the box it is given", () => {
+  const settle = (mins, maxs) => {
+    let result = null;
+    withClient(() => {
+      let from = new PlayerState();
+      from.origin.set([START[0], START[1], START[2] + 16]);
+      from.waterlevel = -1;
+      for (let i = 0; i < 40; i++) {
+        const cmd = idleCmd();
+        cmd.msec = 20;
+        const to = new PlayerState();
+        clRunPlayerPhysics(from, to, cmd, 3, false, null, mins, maxs);
+        from = to;
+      }
+      result = from.origin[2];
+    });
+    return result;
+  };
+  const standard = settle([-16, -16, -24], [16, 16, 32]);
+  // the box's mins 8 above the hull's: it stands 8 lower on the same floor
+  assertNear(
+    settle([-16, -16, -16], [16, 16, 16]),
+    standard - 8,
+    0.1,
+    "mins -16",
+  );
+  // a crouch that only lowers maxs lands where a standing player does
+  assertNear(settle([-16, -16, -24], [16, 16, 12]), standard, 0.001, "crouch");
+});
+
+Deno.test("clSetPlayerInfo keeps the box the server sent, and a player is boxed by it", () => {
+  init();
+  const box = new Float32Array(PS_FIELDS);
+  box.set([-16, -16, -24], PS_MINS);
+  box.set([16, 16, 12], PS_MAXS);
+  clSetPlayerInfo(
+    3,
+    [0, 0, 0],
+    [0, 0, 0],
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    null,
+    1,
+    0,
+    0,
+    box,
+    0,
+  );
+  const p = clGetPredictedPlayer(3);
+  assertEqual(Array.from(p.maxs).join(), "16,16,12", "maxs");
+  clSetPlayerInfo(3, [0, 0, 0], [0, 0, 0], 0, 0, 0, 0, 0, 0, null, 1, 0);
+  assertEqual(Array.from(p.maxs).join(), "16,16,32", "none: standard");
+  p.active = false;
 });

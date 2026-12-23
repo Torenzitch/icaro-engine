@@ -42,7 +42,6 @@ import {
   LUMP_VISIBILITY,
   MAX_MAP_HULLS,
 } from "./bspfile.ts";
-import { sysError } from "../../platform/sys.ts";
 import { comHostError } from "../../net/sizebuf.ts";
 import { conDPrintf } from "../../console/print.ts";
 import { vectorCopy, vectorLength } from "../mathlib.ts";
@@ -109,6 +108,7 @@ function modMakeHull0(mod: Model): void {
 
   const count = nodes.length;
   const tree = new HullTree(count, nodes);
+  tree.file = mod.name;
   const hull = mod.hulls[0];
   hull.tree = tree;
   hull.firstclipnode = 0;
@@ -266,7 +266,10 @@ function parseBspFormat(version: number, modName: string): BspFormat {
     case BSP2VERSION_BSP2:
       return BSP_FORMAT_BSP2;
     default:
-      sysError(
+      // Deliberate deviation (id, QuakeSpasm: Sys_Error): most files that are
+      // no model end up here, such as one a damaged savegame names, so it drops
+      // to the console instead of ending the program
+      comHostError(
         "Mod_LoadBrushModel: " + modName +
           " has unsupported version number (" + version + ")",
       );

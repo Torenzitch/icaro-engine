@@ -2,16 +2,23 @@
 // Server. save, load and the server's autosave write.
 
 import {
-  svLoadParticlePrecaches,
-  svSaveParticlePrecaches,
-} from "../builtins/particles.ts";
+  svClearProgramState,
+  svDropBoundsMarks,
+  svLoadExtended,
+  svLoadProgramState,
+  svSaveExtended,
+} from "../precache.ts";
 import {
   storageGetSetting,
   storageRequestPersistence,
 } from "../../platform/ports/storage_port.ts";
 import { ComParser, qAtof } from "../../util/tokenize.ts";
 import { conDPrintf, conPrintf } from "../../console/print.ts";
-import { MAX_LIGHTSTYLES, SAVEGAME_COMMENT_LENGTH } from "../../sim/limits.ts";
+import {
+  MAX_LIGHTSTYLES,
+  MAX_SV_LIGHTSTYLES,
+  SAVEGAME_COMMENT_LENGTH,
+} from "../../sim/limits.ts";
 import { prEdictNum } from "../../vm/edict_mem.ts";
 import { prGlobalStruct, progsDeps, serverSkill } from "../../vm/progs.ts";
 import { edClearEdict } from "../../vm/edict.ts";
@@ -189,7 +196,7 @@ function hostWriteSave(name: string): boolean {
     edWrite(lines, prEdictNum(i));
   }
 
-  svSaveParticlePrecaches(lines);
+  svSaveExtended(lines);
 
   // Store in persistent settings
   const saveData = lines.join("\n") + "\n";
@@ -283,6 +290,10 @@ export function svLoadSave(save: SaveToLoad): boolean {
     conPrintf("Couldn't load map\n");
     return false;
   }
+  svDropBoundsMarks();
+  // what the spawn functions made goes: the save has the buffers, tables and
+  // threads the game had, and its handles must mean the same
+  svClearProgramState();
 
   sv.paused = true; // pause until all clients connect
   sv.loadgame = true;
@@ -291,6 +302,10 @@ export function svLoadSave(save: SaveToLoad): boolean {
   for (let i = 0; i < MAX_LIGHTSTYLES; i++) {
     sv.lightstyles[i] = allLines[lineIdx] ?? "";
     lineIdx++;
+  }
+  // the styles past them are in the extended block (svLoadExtended)
+  for (let i = MAX_LIGHTSTYLES; i < MAX_SV_LIGHTSTYLES; i++) {
+    sv.lightstyles[i] = null;
   }
 
   // load the edicts out of the savegame file. The rest of the file is
@@ -334,7 +349,8 @@ export function svLoadSave(save: SaveToLoad): boolean {
   // QuakeSpasm and Ironwail leave it as the game before had it.
   svs.serverflags = prGlobalStruct().serverflags;
 
-  svLoadParticlePrecaches(allLines);
+  svLoadExtended(allLines);
+  svLoadProgramState(allLines, entnum);
 
   // Ironwail: clear and unlink the edicts the map spawned past the save's
   // last one, so none is left in the world (id leaves them linked).

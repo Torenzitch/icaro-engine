@@ -26,10 +26,13 @@ import {
 } from "../console/print.ts";
 import { qAtoi } from "../util/tokenize.ts";
 import { locInit, locShutdown } from "../console/loc.ts";
-import { MAX_SERVER_CLIENTS } from "../sim/limits.ts";
+import { MAX_BROWSER_HOST_CLIENTS } from "../sim/limits.ts";
+import { max_edicts } from "../vm/edict.ts";
+import { localServer } from "./local_server.ts";
 import {
   cvarFindVar,
   cvarRegisterVariable,
+  cvarSetCallback,
   cvarSetValue,
   cvarWriteVariables,
 } from "../console/cvar.ts";
@@ -123,9 +126,22 @@ export function hostClearMemory() {
   // cl is reset in clClearState
 }
 
+/** @see Ironwail Quake/host.c Max_Edicts_f */
+export function hostMaxEdictsChanged(): void {
+  if (localServer().active === true) {
+    conPrintf(
+      "Changes to max_edicts will not take effect until the next time a map is loaded.\n",
+    );
+  }
+}
+
 /** @see WinQuake/host.c Host_InitLocal */
 function hostInitLocal(game: HostGame): void {
   hostInitCommands(game);
+
+  // The page registers max_edicts in prInit without a server, so the
+  // callback is set here (src/vm doesn't know the server's state)
+  cvarSetCallback(max_edicts, hostMaxEdictsChanged);
 
   cvarRegisterVariable(host_framerate);
   cvarRegisterVariable(host_timescale); // johnfitz
@@ -185,8 +201,8 @@ export function hostFindMaxClients() {
 
   if (maxClients < 1) {
     maxClients = 8;
-  } else if (maxClients > MAX_SERVER_CLIENTS) {
-    maxClients = MAX_SERVER_CLIENTS;
+  } else if (maxClients > MAX_BROWSER_HOST_CLIENTS) {
+    maxClients = MAX_BROWSER_HOST_CLIENTS;
   }
 
   const server = hostServerState.server;

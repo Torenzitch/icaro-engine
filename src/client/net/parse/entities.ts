@@ -12,7 +12,12 @@ import {
   MAX_EDICTS,
   MAX_MODELS,
 } from "../../../sim/limits.ts";
-import { Entity, EntityState } from "../../../sim/entity_types.ts";
+import {
+  Entity,
+  EntityState,
+  entRestartSyncOnFrame,
+  entSyncBaseForModel,
+} from "../../../sim/entity_types.ts";
 import { clLerpAddSnapshot } from "../../lerp.ts";
 import { conDPrintf, conPrintf, conWarning } from "../../../console/print.ts";
 import {
@@ -20,6 +25,7 @@ import {
   msgReadByte,
   msgReadCoord,
   msgReadFloat,
+  msgReadLong,
   msgReadShort,
   msgState,
 } from "../../../net/msg_read.ts";
@@ -34,6 +40,7 @@ import {
   PE_ANGLE2,
   PE_ANGLE3,
   PE_COLORMAP,
+  PE_COLORMOD,
   PE_EFFECTS,
   PE_EMITEFFECT,
   PE_ENT_MASK,
@@ -52,6 +59,7 @@ import {
   PE_SCALE,
   PE_SKIN,
   PE_SOLID,
+  PE_TAGINFO,
   PE_TRAILEFFECT,
   PE_UPDATE_BACKUP,
   PROTOCOL_VERSION,
@@ -169,7 +177,7 @@ function clParseDelta(
   }
 
   if (bits & PE_EFFECTS) {
-    to.effects = msgReadByte();
+    to.effects = msgReadLong();
   }
 
   if (bits & PE_ORIGIN1) {
@@ -234,6 +242,15 @@ function clParseDelta(
   }
   if (bits & PE_PUSHSTOP) {
     to.pushStop = msgReadShort() & 0xFFFF;
+  }
+  if (bits & PE_COLORMOD) {
+    const r = msgReadByte();
+    const g = msgReadByte();
+    to.colormod = r | (g << 8) | (msgReadByte() << 16);
+  }
+  if (bits & PE_TAGINFO) {
+    to.tagEntity = msgReadShort() & 0xFFFF;
+    to.tagIndex = msgReadByte();
   }
 }
 
@@ -515,8 +532,9 @@ export const clNehahra = { warn: true };
  *
  * Deviation: Ironwail branches on cl.protocol. Here the reader's fast-update
  * handler (svc.ts) passes the layout, since its handler table is what selects
- * the protocol (cl clear zeroes cl.protocol and leaves the table). Not
- * ported: ST_FRAMETIME (types.ts has no such synctype).
+ * the protocol (cl clear zeroes cl.protocol and leaves the table). A new
+ * frame or model restarts an ST_FRAMETIME (IQM) animation, as in
+ * Quakespasm-Spiked (Ironwail sets the type but only sprites read it).
  * @see Ironwail Quake/cl_parse.c CL_ParseUpdate
  */
 export function clParseUpdate(bits: number, fitz: boolean): void {
@@ -578,6 +596,7 @@ export function clParseUpdate(bits: number, fitz: boolean): void {
     modnum = ent.baseline.modelindex;
   }
 
+  const oldFrame = ent.frame;
   if (bits & U_FRAME) {
     ent.frame = msgReadByte();
   } else {
@@ -682,6 +701,9 @@ export function clParseUpdate(bits: number, fitz: boolean): void {
     } else {
       ent.scale = ent.baseline.scale;
     }
+    ent.colormod = 0; // 666 and 999 have none
+    ent.tagEntity = 0;
+    ent.tagIndex = 0;
     if (bits & U_FRAME2) {
       ent.frame = (ent.frame & 0x00FF) | (msgReadByte() << 8);
     }
@@ -697,6 +719,9 @@ export function clParseUpdate(bits: number, fitz: boolean): void {
   } else {
     ent.alpha = ent.baseline.alpha;
     ent.scale = ent.baseline.scale;
+    ent.colormod = 0;
+    ent.tagEntity = 0;
+    ent.tagIndex = 0;
     // A protocol 15 stream that sets bit 15 is Nehahra's: floats for the
     // transparency follow (QuakeSpasm and Ironwail CL_ParseUpdate)
     if (cl.protocol === PROTOCOL_VERSION && (bits & U_TRANS) !== 0) {
@@ -717,17 +742,15 @@ export function clParseUpdate(bits: number, fitz: boolean): void {
   clCheckModnum(modnum);
 
   //johnfitz -- moved here from above
-  const model = cl.modelPrecache[modnum];
+  // null for an index the client has yet to be told of (a model precached
+  // after loading, whose message may follow the update)
+  const model = cl.modelPrecache[modnum] ?? null;
   if (model !== ent.model) {
     ent.model = model;
     // automatic animation (torches, etc) can be either all together
     // or randomized
     if (model !== null) {
-      if (model.synctype === 1) { // ST_RAND
-        ent.syncbase = (Math.random() * 0x7fff | 0) / 0x7fff;
-      } else {
-        ent.syncbase = 0.0;
-      }
+      ent.syncbase = entSyncBaseForModel(model, cl.time);
     } else {
       forcelink = true; // hack to make null model players work
     }
@@ -736,6 +759,8 @@ export function clParseUpdate(bits: number, fitz: boolean): void {
     }
 
     ent.lerpflags |= LERP_RESETANIM; //johnfitz -- don't lerp animation across model changes
+  } else if (ent.frame !== oldFrame) {
+    entRestartSyncOnFrame(ent, cl.time);
   }
   //johnfitz
 
@@ -814,4 +839,7 @@ export function clParseBaseline(ent: Entity, version: number): void {
   ent.baseline.trailEffect = 0;
   ent.baseline.emitEffect = 0;
   ent.baseline.pushStop = 0;
+  ent.baseline.colormod = 0;
+  ent.baseline.tagEntity = 0;
+  ent.baseline.tagIndex = 0;
 }

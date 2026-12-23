@@ -86,6 +86,7 @@ const {
   PF_SCALE,
   PE_LERPFINISH,
   PE_SCALE,
+  PE_TAGINFO,
   momentToWire,
   SU_ACTIVEWEAPON,
   SU_AMMO,
@@ -430,7 +431,7 @@ function readDemo(bytes) {
           m.clientdata = readClientdata(r);
           break;
         case 16:
-          r.short();
+          (m.stopsounds ??= []).push(r.short());
           break;
         case 17:
           assert(r.byte() < 16, "slot");
@@ -521,8 +522,9 @@ function writer() {
     short: (v) => b.push(v & 255, (v >> 8) & 255),
     long: (v) => b.push(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >>> 24),
     coord: (v) => {
-      const n = Math.round(v * 8);
-      b.push(n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >>> 24) & 255);
+      const d = new DataView(new ArrayBuffer(4));
+      d.setFloat32(0, v, true);
+      for (let i = 0; i < 4; i++) b.push(d.getUint8(i));
     },
     float: (v) => {
       const d = new DataView(new ArrayBuffer(4));
@@ -568,7 +570,7 @@ function snapshot(time, players, entities, before = () => {}) {
     w.byte(CM_ANGLE1 | CM_ANGLE2);
     w.short(Math.round(p.cmdangles[0] * 65536 / 360));
     w.short(Math.round(p.cmdangles[1] * 65536 / 360));
-    w.byte(p.effects);
+    w.long(p.effects);
     w.short(p.model);
     w.byte(p.skin);
     w.byte(p.alpha);
@@ -715,9 +717,9 @@ Deno.test("a snapshot's entities are what QuakeSpasm's CL_ParseUpdate makes of t
           w.byte(0x2c); // frame 0x12c, with PE_FRAME2's 1 after
           w.byte(2); // a colormap, a player's number
           w.byte(3);
-          w.byte(0x20);
+          w.long(0x21); // EF_ADDITIVE is not in 999's byte: dropped
           w.coord(12.5);
-          w.byte(Math.round(180 * 256 / 360));
+          w.short(32768); // 180 degrees
           w.byte(PS_NOLERP);
           w.byte(77);
           w.byte(1);
@@ -766,7 +768,7 @@ Deno.test("a snapshot's entities are what QuakeSpasm's CL_ParseUpdate makes of t
   assertEqual(e5.frame, 0x12c, "frame, with U_FRAME2");
   assertEqual(e5.colormap, 2, "colormap");
   assertEqual(e5.skin, 3, "skin");
-  assertEqual(e5.effects, 0x20, "effects");
+  assertEqual(e5.effects, 1, "effects, without EF_ADDITIVE");
   assertEqual(e5.origin.join(), "12.5,16,24", "origin");
   assertEqual(norm(e5.angles[1]), fromAngle16(180), "yaw");
   assertEqual(norm(e5.angles[0]), 0, "pitch from the baseline");
@@ -792,7 +794,11 @@ Deno.test("a snapshot's entities are what QuakeSpasm's CL_ParseUpdate makes of t
   assertEqual(p1.model, 9, "player model");
   assertEqual(p1.frame, 7, "player frame");
   assertEqual(p1.colormap, 1, "player colormap");
-  assertEqual(p1.effects, 0xff, "effects keep their low byte");
+  assertEqual(
+    p1.effects,
+    0xdf,
+    "effects keep their low byte, less EF_ADDITIVE",
+  );
   assertEqual(
     norm(p1.angles[0]),
     fromAngle16(-10),
@@ -808,6 +814,41 @@ Deno.test("a snapshot's entities are what QuakeSpasm's CL_ParseUpdate makes of t
   assertEqual(p2.scale, 48, "player scale, from PF_SCALE");
   assertEqual(p2.lerpfinish, 100, "player lerp finish, from PF_LERPFINISH");
   assertEqual(p1.scale, 16, "a player without PF_SCALE has the default");
+});
+
+Deno.test("an attached entity is left out, as 999 has no attachment and its origin is an offset", () => {
+  const demo = withRecording(() => {
+    baseline(300, {
+      model: 4,
+      frame: 0,
+      colormap: 0,
+      skin: 0,
+      origin: [0, 0, 40],
+      angles: [0, 0, 0],
+      alpha: 0,
+    });
+    snapshot(1, [], [{
+      num: 300,
+      write: (w) => {
+        w.byte(PE_MOREBITS);
+        w.byte(0);
+      },
+    }]);
+    snapshot(2, [], [{
+      num: 300,
+      write: (w) => {
+        w.byte(PE_MOREBITS);
+        w.byte(PE_EXTEND2 >> 8);
+        w.byte(PE_TAGINFO >> 16);
+        w.short(5);
+        w.byte(0);
+      },
+    }]);
+  });
+  assert(demo !== null, "no recording");
+  const snaps = readDemo(demo.data).filter((m) => m.time !== null);
+  assertEqual(snaps[0].entities.has(300), true, "free");
+  assertEqual(snaps[1].entities.has(300), false, "attached");
 });
 
 Deno.test("svc_clientdata is recorded in FitzQuake's layout of what was parsed", () => {
@@ -926,7 +967,7 @@ Deno.test("svc_clientdata with a weapon frame past 255 and a weapon alpha reads 
   assertEqual(d.weapon, 5, "weapon");
 });
 
-Deno.test("only what both engines read is written, with coordinates doubled", () => {
+Deno.test("only what both engines read is written, with coordinates in sixteenths", () => {
   const demo = withRecording(() => {
     const send = (...build) => {
       const w = writer();
@@ -973,12 +1014,12 @@ Deno.test("only what both engines read is written, with coordinates doubled", ()
       w.byte(14);
       w.long(2);
     });
-    // a setangle: byte angles become shorts; a bad sound; a good one
+    // a setangle (shorts, copied as they are); a bad sound; a good one
     send((w) => {
       w.byte(protocol.svc_setangle);
-      w.byte(64);
-      w.byte(128);
-      w.byte(0);
+      w.short(16384);
+      w.short(32768);
+      w.short(0);
     });
     send((w) => {
       w.byte(protocol.svc_sound);
@@ -1031,7 +1072,7 @@ Deno.test("only what both engines read is written, with coordinates doubled", ()
   assertEqual(
     msgs.find((m) => m.setangle).setangle.map(norm).join(),
     [90, 180, 0].join(),
-    "byte angles widened",
+    "angles copied unchanged",
   );
   const sounds = msgs.filter((m) => m.cmds.includes(6)).length;
   assertEqual(sounds, 1, "the sound 999 has no flag for is left out");
@@ -1149,7 +1190,7 @@ Deno.test("sounds, local sounds and static entities past what the engines hold a
         w.byte(0);
         for (let i = 0; i < 3; i++) {
           w.coord(i);
-          w.byte(0);
+          w.short(0);
         }
       });
     }
@@ -1166,6 +1207,29 @@ Deno.test("sounds, local sounds and static entities past what the engines hold a
     msgs.reduce((n, m) => n + (m.statics ?? 0), 0),
     4096,
     "static entities",
+  );
+});
+
+Deno.test("svc_icaro_stopsound becomes 999's packed short, and a channel or entity it can't hold is dropped; svc_stopsound is copied", () => {
+  const demo = withRecording(() => {
+    rec.recServerInfo(2, 1, "t", ["m"], ["", "a.wav"]);
+    rec.recEndMessage();
+    for (const [entity, channel] of [[7, 2], [7, 200], [5000, 1], [4095, 7]]) {
+      const w = writer();
+      w.byte(protocol.svc_icaro_stopsound);
+      w.short(entity);
+      w.byte(channel);
+      parse(w.b);
+    }
+    const w = writer();
+    w.byte(protocol.svc_stopsound);
+    w.short(19);
+    parse(w.b);
+  });
+  assertEqual(
+    readDemo(demo.data).flatMap((m) => m.stopsounds ?? []).join(),
+    "58,32767,19",
+    "stopsounds",
   );
 });
 
@@ -1259,6 +1323,8 @@ Deno.test("the commands written are a subset of what both engines read", () => {
 Deno.test("a game of more than 16 players can't be recorded", () => {
   const saved = cl.maxclients;
   try {
+    cl.maxclients = 24; // a full dedicated room
+    assertEqual(rec.recCanRecord(), false, "24 players");
     cl.maxclients = 17;
     assertEqual(rec.recCanRecord(), false, "17 players");
     cl.maxclients = 16;
@@ -1573,7 +1639,7 @@ const ent5 = (w) => {
   w.short(300);
   w.byte(3);
   w.byte(1);
-  w.byte(0x24);
+  w.long(0x0c);
   w.coord(12.5);
   w.byte(77);
 };
@@ -1650,7 +1716,7 @@ Deno.test("a recording played back in Icaro matches the live client, across a le
           w.short(300);
           w.byte(3);
           w.byte(1);
-          w.byte(0x24);
+          w.long(0x0c);
           w.coord(12.5);
           w.byte(77);
           w.byte(32); // scale 2

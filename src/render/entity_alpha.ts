@@ -28,11 +28,13 @@
 
 import * as THREE from "three";
 import {
+  colormodChannel,
   ENTALPHA_DEFAULT,
   ENTALPHA_ONE,
   entAlphaDecode,
 } from "../sim/limits.ts";
 import { glRegisterCullMaterial } from "./definitions.ts";
+import { glTintedColorNode } from "./materials.ts";
 import type { DrawCache } from "./draw_cache.ts";
 
 /**
@@ -67,7 +69,14 @@ function _alphaClone(
   base: AlphaMaterial,
   alpha: number,
   double: boolean,
+  additive: boolean,
+  tinted = false,
+  blended = true,
 ): AlphaMaterial {
+  // an additive clone keeps its own entry: the alpha byte's 256 is clear of
+  // it, and a tinted one's 512; an opaque tinted one is 1024 + the tint's
+  const key = (blended ? alpha : 1024) + (additive ? 256 : 0) +
+    (tinted ? 512 : 0);
   let clones = _clonesByBase.get(base);
   if (clones === undefined) {
     clones = new Map();
@@ -75,7 +84,7 @@ function _alphaClone(
     base.addEventListener("dispose", _onBaseDispose);
   }
 
-  let clone = clones.get(alpha);
+  let clone = clones.get(key);
   if (clone === undefined) {
     // TSL NodeMaterial.clone() preserves the entire node graph and shared
     // uniform/texture nodes natively. Material.copy JSON-clones userData,
@@ -84,16 +93,29 @@ function _alphaClone(
     // copy that shares them with the base, as AliasMaterial.copy does.
     clone = base.clone();
     clone.userData = { ...base.userData };
-    clone.transparent = true;
-    clone.opacity = entAlphaDecode(alpha);
-    clone.alphaTest = _cloneAlphaTest(base, clone);
-    clone.depthWrite = false; // Ironwail: glDepthMask( GL_FALSE )
-    if (double === true) {
-      clone.side = THREE.DoubleSide;
+    if (blended) {
+      clone.transparent = true;
+      clone.opacity = entAlphaDecode(alpha);
+      clone.alphaTest = _cloneAlphaTest(base, clone);
+      clone.depthWrite = false; // Ironwail: glDepthMask( GL_FALSE )
+      // EF_ADDITIVE: glBlendFunc( GL_SRC_ALPHA, GL_ONE ), Quakespasm-Spiked
+      if (additive) clone.blending = THREE.AdditiveBlending;
+      if (double === true) {
+        clone.side = THREE.DoubleSide;
+      } else {
+        glRegisterCullMaterial(clone);
+      }
     } else {
       glRegisterCullMaterial(clone);
     }
-    clones.set(alpha, clone);
+    // the entity's colormod: the same graph times the mesh's tint
+    const graph = (base as { colorNode?: unknown }).colorNode;
+    if (tinted && graph != null) {
+      (clone as { colorNode?: unknown }).colorNode = glTintedColorNode(
+        graph as Parameters<typeof glTintedColorNode>[0],
+      );
+    }
+    clones.set(key, clone);
     _baseByClone.set(clone, base);
   }
 
@@ -104,14 +126,25 @@ function _alphaClone(
  * Called once per drawn brush entity, after brush_draw.ts rDrawBrushModel,
  * with its row's alpha byte and its render key's record.
  */
-export function rEntAlphaApply(alpha: number, cache: DrawCache): void {
+export function rEntAlphaApply(
+  alpha: number,
+  cache: DrawCache,
+  additive = false,
+  colormod = 0,
+): void {
   const group = cache.brushGroup;
   if (group === null) return;
 
-  const blended = alpha !== ENTALPHA_DEFAULT && alpha !== ENTALPHA_ONE;
+  const blended = additive ||
+    (alpha !== ENTALPHA_DEFAULT && alpha !== ENTALPHA_ONE);
+  const tinted = colormod !== 0;
 
-  // opaque and never blended: nothing to do (the common case)
-  if (blended === false && cache.entalphaApplied === false) return;
+  // opaque, untinted and never blended: nothing to do (the common case)
+  if (
+    blended === false && tinted === false && cache.entalphaApplied === false
+  ) {
+    return;
+  }
 
   const children = group.children as AlphaMesh[];
   for (let i = 0; i < children.length; i++) {
@@ -123,16 +156,30 @@ export function rEntAlphaApply(alpha: number, cache: DrawCache): void {
     if (kind === "turb" || kind === "turb-lit") continue;
     const base = _baseByClone.get(current);
 
-    if (blended) {
+    if (blended || tinted) {
       const from = base !== undefined ? base : current;
-      const want = _alphaClone(from, alpha, false);
+      const want = _alphaClone(from, alpha, false, additive, tinted, blended);
       if (current !== want) mesh.material = want;
+      if (tinted) _setTint(mesh, colormod);
     } else if (base !== undefined) {
       mesh.material = base;
     }
   }
 
-  cache.entalphaApplied = blended;
+  cache.entalphaApplied = blended || tinted;
+}
+
+// The mesh's tint for glTintedColorNode's graph: colormod's channels, in the
+// array the mesh keeps (made once)
+function _setTint(mesh: THREE.Object3D, colormod: number): void {
+  let tint = mesh.userData.quakeTint as Float32Array | undefined;
+  if (tint === undefined) {
+    tint = new Float32Array(3);
+    mesh.userData.quakeTint = tint;
+  }
+  tint[0] = colormodChannel(colormod, 0);
+  tint[1] = colormodChannel(colormod, 1);
+  tint[2] = colormodChannel(colormod, 2);
 }
 
 // Ironwail's alpha-tested shaders (MF_HOLEY skins, fence textures) discard on
@@ -176,8 +223,10 @@ export function rEntAlphaApplyMesh(
   alpha: number,
   mesh: AlphaMesh,
   cache: DrawCache,
+  additive = false,
 ): void {
-  const blended = alpha !== ENTALPHA_DEFAULT && alpha !== ENTALPHA_ONE;
+  const blended = additive ||
+    (alpha !== ENTALPHA_DEFAULT && alpha !== ENTALPHA_ONE);
 
   // opaque and never blended: nothing to do (the common case)
   if (blended === false && cache.entalphaApplied === false) return;
@@ -188,7 +237,7 @@ export function rEntAlphaApplyMesh(
 
   if (blended) {
     const from = base !== undefined ? base : current;
-    const want = _alphaClone(from, alpha, true);
+    const want = _alphaClone(from, alpha, true, additive);
     _syncClone(want, from);
     if (current !== want) mesh.material = want;
   } else if (base !== undefined) {

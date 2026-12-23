@@ -37,12 +37,11 @@ import {
   loopInit,
   loopIsDead,
   loopListen,
-  loopSearchForHosts,
   loopSendMessage,
   loopSendUnreliableMessage,
   loopShutdown,
 } from "./loopback.ts";
-import { MAX_SERVER_CLIENTS } from "../sim/limits.ts";
+import { MAX_BROWSER_HOST_CLIENTS } from "../sim/limits.ts";
 import { comArgsState } from "../console/args_state.ts";
 import { msgState } from "./msg_read.ts";
 import {
@@ -60,10 +59,6 @@ import {
   netSlistF,
   netStatsF,
   setNetTime,
-  slistPoll,
-  slistPollTime,
-  slistSend,
-  slistSendTime,
 } from "./commands.ts";
 import {
   net_fakejitter,
@@ -389,7 +384,7 @@ export function netInit(): void {
   // each joiner it relays to its Worker, which refuses those over its limit
   netState.netNumSockets = netState.svs !== null ?
     netState.svs.maxclientslimit :
-    MAX_SERVER_CLIENTS;
+    MAX_BROWSER_HOST_CLIENTS;
   // non-dedicated, add one more for client
   netState.netNumSockets++;
 
@@ -428,7 +423,6 @@ export function netInit(): void {
     initialized: false,
     init: loopInit,
     listen: loopListen,
-    searchForHosts: loopSearchForHosts,
     connect: loopConnect,
     checkNewConnections: loopCheckNewConnections,
     qGetMessage: loopGetMessage,
@@ -497,7 +491,4 @@ export function netPoll(): void {
   setNetTime();
 
   netLinkPoll();
-
-  if (slistSendTime <= netState.netTime) slistSend();
-  if (slistPollTime <= netState.netTime) slistPoll();
 }

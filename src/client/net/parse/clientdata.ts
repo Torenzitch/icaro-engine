@@ -35,6 +35,7 @@ import {
   CM_UP,
   DEFAULT_VIEWHEIGHT,
   PF_ALPHA,
+  PF_COLORMOD,
   PF_COMMAND,
   PF_EFFECTS,
   PF_EMITEFFECT,
@@ -47,6 +48,7 @@ import {
   PF_MSEC,
   PF_ORIGIN1,
   PF_SCALE,
+  PF_SIZE,
   PF_SKINNUM,
   PF_STATE,
   PF_TELEPORT,
@@ -115,6 +117,7 @@ import {
   PS_ALPHA,
   PS_ANGLES,
   PS_BUTTONS,
+  PS_COLORMOD,
   PS_EFFECTS,
   PS_EMITEFFECT,
   PS_FIELDS,
@@ -122,6 +125,8 @@ import {
   PS_FRAME,
   PS_IMPULSE,
   PS_LERPFINISH,
+  PS_MAXS,
+  PS_MINS,
   PS_MODEL,
   PS_ORIGIN,
   PS_SCALE,
@@ -198,7 +203,14 @@ export function clParseClientdata(bits: number): void {
   for (let i = 0; i < 4; i++) {
     w[CD_SHELLS + i] = msgReadByte();
   }
-  w[CD_ACTIVEWEAPON] = msgReadByte();
+  // NetQuake's byte: a bit number in a mission pack (no weapon is 255, which
+  // no bit has), else the weapon cut to 8 bits
+  const active = msgReadByte();
+  w[CD_ACTIVEWEAPON] = comArgsState.missionPack === false ?
+    active :
+    active < 32 ?
+    1 << active :
+    0;
 
   //johnfitz -- PROTOCOL_FITZQUAKE
   if (bits & SU_WEAPON2) {
@@ -293,7 +305,7 @@ export function clParseClientdataIcaro(): void {
       from[CD_SHELLS + i];
   }
   to[CD_ACTIVEWEAPON] = (bits & SU_ACTIVEWEAPON) !== 0 ?
-    msgReadByte() :
+    msgReadLong() :
     from[CD_ACTIVEWEAPON];
   to[CD_WEAPONALPHA] = (bits & SU_ICARO_WEAPONALPHA) !== 0 ?
     msgReadByte() :
@@ -365,13 +377,7 @@ function clApplyClientdata(
     cl.stats[STAT_SHELLS + i] = w[CD_SHELLS + i];
   }
 
-  const active = w[CD_ACTIVEWEAPON];
-  if (comArgsState.missionPack === false) {
-    cl.stats[STAT_ACTIVEWEAPON] = active;
-  } else {
-    // Not in C: 255 is no weapon (the server sends it for weapon 0)
-    cl.stats[STAT_ACTIVEWEAPON] = active < 32 ? 1 << active : 0;
-  }
+  cl.stats[STAT_ACTIVEWEAPON] = w[CD_ACTIVEWEAPON];
   cl.viewent.alpha = w[CD_WEAPONALPHA];
 
   // Ironwail CL_SetHudStat
@@ -502,7 +508,7 @@ export function clParsePlayerInfo() {
     msgReadShort() & 0xFFFF : // QW: a byte
     fi[fat + PS_WEAPONFRAME];
   ti[tat + PS_EFFECTS] = (flags & PF_EFFECTS) !== 0 ?
-    msgReadByte() :
+    msgReadLong() :
     fi[fat + PS_EFFECTS];
   if (flags & PF_MODEL) { // a short (MAX_MODELS 4096); only Icaro servers send playerinfo
     const modelindex = msgReadShort() & 0xFFFF;
@@ -534,6 +540,23 @@ export function clParsePlayerInfo() {
   ti[tat + PS_EMITEFFECT] = (flags & PF_EMITEFFECT) !== 0 ?
     msgReadShort() & 0xFFFF :
     fi[fat + PS_EMITEFFECT];
+  if (flags & PF_COLORMOD) {
+    const r = msgReadByte();
+    const g = msgReadByte();
+    ti[tat + PS_COLORMOD] = r | (g << 8) | (msgReadByte() << 16);
+  } else {
+    ti[tat + PS_COLORMOD] = fi[fat + PS_COLORMOD];
+  }
+  // the box, six floats; the base's, or the standard, where it isn't sent
+  if (flags & PF_SIZE) {
+    for (let i = 0; i < 3; i++) tf[tat + PS_MINS + i] = msgReadFloat();
+    for (let i = 0; i < 3; i++) tf[tat + PS_MAXS + i] = msgReadFloat();
+  } else {
+    for (let i = 0; i < 3; i++) {
+      tf[tat + PS_MINS + i] = ff[fat + PS_MINS + i];
+      tf[tat + PS_MAXS + i] = ff[fat + PS_MAXS + i];
+    }
+  }
 
   if (valid === false) return;
   record.present |= 1 << playernum;
@@ -567,6 +590,7 @@ export function clParsePlayerInfo() {
     ti[tat + PS_LERPFINISH],
     ti[tat + PS_TRAILEFFECT],
     ti[tat + PS_EMITEFFECT],
+    ti[tat + PS_COLORMOD],
   );
 
   // Store the player info for prediction and rendering; its flags are the
@@ -585,6 +609,8 @@ export function clParsePlayerInfo() {
     ti[tat + PS_MODEL],
     teleport,
     ti[tat + PS_ALPHA],
+    tf,
+    tat,
   );
 }
 

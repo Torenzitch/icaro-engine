@@ -55,8 +55,8 @@ play, so without the lobby a relayed player drops when theirs run out.
   in memory, so a reload starts a new room (except the reload after a lost graphics
   device). The ticket isn't tied to an address, and coming back has its own limit.
   Someone who knows only the code can join, but can't take, end or free it.
-- A room holds up to 16 players, or a game's `players.max`: _Max players_ in
-  Start Game, which starts at the game's `players.default` (`icaro.json`), else 4,
+- A room hosted in a browser holds up to 16 players, or a game's `players.max` if
+  that is less: _Max players_ in Start Game, which starts at the game's `players.default` (`icaro.json`), else 4,
   never above its `players.max`.
 - When a room starts, an invite screen shows its link as a QR code, and its code, and
   shares or copies the link. The Multiplayer menu opens it again, and so does a map
@@ -118,8 +118,8 @@ play, so without the lobby a relayed player drops when theirs run out.
 
 Whoever publishes a game can run official servers for it: rooms that don't end when a
 player leaves, always on or only for an event such as a tournament. Each is one
-[game server](../../apps/room-server/README.md), which holds one room of up to 16 players
-over a WebSocket. Players don't need it to play with friends.
+[game server](../../apps/room-server/README.md), which holds one room of up to 24 players
+(see [Room size](#room-size)) over a WebSocket. Players don't need it to play with friends.
 
 1. Start the server with the game's map and rules, on a machine that stays on.
    `-maxperip` is the number of connections one address may open: for an event give it the
@@ -148,6 +148,58 @@ over a WebSocket. Players don't need it to play with friends.
   `http://127.0.0.1:8137/?base=librequake&connect=ws://127.0.0.1:26000`.
 - A player who couldn't join (the server was full or not up yet) is back at the menu, and
   has to join again: reloading the page doesn't retry.
+
+### Room size
+
+A dedicated room takes up to 24 players (`ROOM_MAX_PLAYERS` in
+`src/platform/player_limits.ts`; the engine's other limits on players follow it, and
+`tests/platform/player_limits_test.ts` checks that they do). A room hosted in a browser
+takes 16 (`BROWSER_HOST_MAX_PLAYERS`): the host's page serves every guest over WebRTC,
+whose datagrams are 1200 bytes, and 15 busy guests took 5.4 Mbit/s. The room's default
+size is unchanged (`players.default`, else 4), as is `maxclients`, so a mod that
+assumes 16 sees what it did.
+
+What the number rests on, measured with `deno task netplay` on a 12-core M4 Pro,
+32 headless clients at most on the same machine, LibreQuake's `lqdm7`, everyone running,
+jumping, turning and firing, 20 s windows, 2 runs each, the room at 60 Hz:
+
+| players | tick mean / p99 (ms) | room CPU | datagram, largest / mean (bytes) | down per client (KB/s) | busy snapshots over 1400 bytes |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 0.25 / 0.50 | 4 % | 675 / 152 | 9.8 | 0 |
+| 16 | 0.49 / 0.86 | 7 % | 1398 / 279 | 17 | 0 |
+| 24 | 0.85 / 1.66 | 11 % | 1399 / 428 | 26 | 0.1 to 0.5 % |
+| 32 | 1.5 / 4.0 | 16 % | 1399 / 565 | 35 | 3.1 to 3.8 % |
+
+- The server is cheap (16.7 ms is a tick), and prediction error did not grow with the
+  count: its p95 stayed at 0.02 to 0.05 units from 8 to 32 players, with 50 ms of lag or 5 %
+  loss too. The longest gap between snapshots went from 31 ms to 37 ms at 32.
+- The first hard limit is the datagram (`DATAGRAM_MTU`, 1400 bytes). At 24 a busy
+  snapshot fills it now and then, and `packet overflow` is printed: some packet entities
+  wait for the next snapshot. At 32 about 3.5 % of busy snapshots overflowed. A player's own
+  `svc_playerinfo` is never left out: a player stops being written (and `packet overflow`
+  is printed) when the datagram has no room for the player's own entry after it. Players
+  go out from a different slot each snapshot, so the same slots aren't always the ones left out.
+  (Before, a high slot's own entry was lost the one time in four runs at 32 that the
+  datagram was full.)
+- Past 24, the 1400 bytes would need priority between players and other entities, or
+  a larger limit where the transport allows it. That is not done.
+- A quarter vCPU would hold 16 players if its core were within 3.5 times as slow as that Mac,
+  and 32 only within 1.6 times. A full room sends about 0.6 MB/s at 24 players.
+- Not measured: a real host's CPU, a real network, a browser's drawing of 24 players.
+
+**Spawn points are the limit in practice.** LibreQuake's deathmatch maps have 8 to 12
+(`lqdm1` 8, `lqdm3` 10, `lqdm7` 12, `lqdm4` 9, `lqdm10` 10), so a room larger than
+that has players spawn where another stands, and the spawn telefrags them: on `lqdm7`
+without cheats, 12 players left 1 dead at the end of a window and 24 left 11. The rules
+are Quake's (`SelectSpawnPoint`): a random point with no player near it, else any one.
+A game that wants 24 players needs 24 `info_player_deathmatch` entities, and the maps here
+are not changed. A game sets its own size with `players.default` and `players.max`
+in `icaro.json`, and the room picks `-maxclients` from them.
+
+The deathmatch scoreboard (Tab) is one column up to 16 players, as Quake's, and two
+columns of 16 rows for 17 to 32, which fit 200 lines; with more, the lowest rows are left
+out and the player's own row is kept. `record` refuses a game of more than 16 players
+(demos are for other engines, which stop there) and says how many it has.
 
 #### Where to host one
 
@@ -218,9 +270,11 @@ level's signon are snapshot entries too, changes from an empty one
 (`svc_icaro_baseline`, `svc_icaro_static`), so every field has a baseline.
 `svc_playerinfo` and `svc_clientdata` are changes from the snapshot the client
 acknowledged too ([net](net.md#snapshot-deltas)). A player's origin is three
-floats (4 bytes each, as the 1/8 coordinates were) and its velocity whole units in
-shorts. In `svc_clientdata` the counts and armour are shorts, and a mission
-pack's weapon is the number of its bit, or 255 for none.
+floats (4 bytes each) and its velocity whole units in shorts. Since revision 22 a
+packet entity's origin and box are floats too, its angles and `svc_setangle`'s
+and the teleport turn's are 16 bits, and its effects a long. In
+`svc_clientdata` the counts and armour are shorts, and the active weapon is the
+whole value of `.weapon`, sent when it changes.
 
 The server runs each move as it arrives, for the time it covers, and tells
 the client when it can't predict. Prediction errors of up to 64 units fade out
@@ -246,7 +300,13 @@ connect or a kick (a browser-hosted room refuses a kicked player, below); id's
 hangs. Starting a local
 game stops the retries. In a local game, `reconnect` is on [server](server.md). A
 `reconnect` that a remote server sends at a level change only waits for the level: a
-server can't make the client connect anywhere.
+server can't make the client connect anywhere. If that level can't start (a damaged
+map), a server in a browser ends the game and tells every client. A dedicated room
+checks the map before it ends the running level: if it won't load (or its world has a headnode past its hull), the room tells its
+players and goes on with the next map of its list, or else restarts the one it runs, and
+nobody loses their place. A map that loads and then fails while it spawns, or no map
+that loads at all, ends the room after the players are told, and they see a lost
+connection.
 
 ### Holding a place
 
@@ -351,9 +411,6 @@ day, the certificate expires and the player gets back in.
 
 ## In flight and planned
 
-- Planned: an entity's `colormod` on the wire, with the renderer drawing it
-  ([renderer](renderer.md)). It needs free `PE_*` and `PF_*` bits and a new
-  revision ([net](net.md#versioning-rules)).
 - Planned, optional: a desktop app that hosts rooms. The Electron app that stood in
   for one is on the branch `archive/desktop-electron`.
 
@@ -395,10 +452,11 @@ Connecting:
   the menu. An [official server](#official-servers) doesn't use the lobby; its
   `-maxperip` is the answer for a venue.
 - No official server is set up and no event has been run: the link and 16 players from one
-  address were tried only on one machine.
+  address were tried only on one machine, and 24 only with headless clients on one machine.
 - On LibreQuake's `start`, which has few spawn points, players who join together telefrag
   each other, and the host prints `packet overflow` while some entities wait for a later
-  frame. No deathmatch map has been tried with 16 players.
+  frame. No deathmatch map has been tried with 16 players in a browser, and no map has the
+  spawn points for 24 (see [Room size](#room-size)).
 - On a Mac, a join between two browsers on one network stalls while macOS's
   firewall waits for the player to allow the browser's incoming connections,
   then fails with "Could not connect to the room". The local network permission
@@ -430,7 +488,21 @@ Prediction, in units, with lag as each way:
   95th percentile from 0.12, 0.20 and 0.11 to 0.03 to 0.04, with the same bytes
   down. A velocity as floats too gave the same error and 7 % more bytes down, so it
   stays in whole units. A worst error of 4 to 5 units remains in two of the three
-  runs (one before; cause not looked into).
+  runs (one before; cause not looked into). Revision 22 sends entity origins as
+  floats too and drops the unrounding in prediction (`pmUnroundOrigin`, snapping
+  a still player up). On 22 December 2026 (`lqdm1`, 50 ms, 6 s, seed 3, six runs)
+  the median of the per-run average error was 0.020 before and 0.008 after, and the
+  worst error 4.4 before and 0.18 after; lifts and trains (`movers.js`, 150 and
+  400, 100 ms) did not change.
+
+- Revision 25 predicts a player of any size (`PF_SIZE`; before, a resized player was
+  `PF_NOPREDICT` and not predicted at all). On 22 December 2026 (the base game's
+  `start`, 50 ms, seed 1000, two runs each, with a QuakeC change that sets the box)
+  the average and 95th percentile error were 0.019 to 0.021 and 0.048 to 0.049 for a
+  standard player, 0.020 to 0.021 and 0.048 to 0.051 crouching (32x32x36), 0.020 to
+  0.023 and 0.050 to 0.053 small (16x16x32), and 0.017 to 0.018 and 0.047 to 0.049
+  for one 64 wide. A single 16-unit error appears in one seeded run on `lqdm7` for a
+  standard player, the same before and after; its cause wasn't looked into.
 - Riding a lift or door at speed 400 misses the target, which is an average error
   of at most 1, and at most 1.5 for 95 moves in 100. On 11 December 2026 it was 2.0 and 5.3 for a lift
   at 20 Hz with 100 ms of lag, and 0.9 and 5.6 at 72 Hz. On 16 December, at commit
@@ -482,10 +554,12 @@ Portal crossings (`src/client/predict/portals.ts`, `clReplayCrossing` in
   too.
 - The partial move between ticks can cross without turning the view; the next
   tick's prediction turns it.
-- The client's portals have byte angles, the server's their exact vectors, so a
-  pair at angles off multiples of 90° predicts a turn up to about 1.4° off,
-  which the server's turn then corrects. The portal game rounds a floor or
-  ceiling portal's yaw to a byte, but a wall's forward is its face's normal.
+- The client's portals have angles in 16 bits (revision 22; they were bytes),
+  the server's their exact vectors, so a pair at angles off multiples of 90°
+  predicts a turn up to about 0.003° off, which the server's turn then
+  corrects. This was 1.4° with byte angles. The portal game still rounds a
+  floor or ceiling portal's yaw to a byte in QuakeC, but a wall's forward is
+  its face's normal.
 - A crossing's turn is the same on both sides only if `Math.sin`, `cos` and
   `atan2` round alike in browsers and in Deno; nobody has checked. A set turn's
   is addition.

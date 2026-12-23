@@ -19,6 +19,7 @@ import {
   comModDirs,
   comSetLooseFileBasePaths,
 } from "../../src/fs/game_files.ts";
+import { comRunFetched } from "../../src/fs/late_files.ts";
 import { comGameSettings } from "../../src/fs/game_settings.ts";
 import {
   GAME_SETTINGS_FILE,
@@ -81,7 +82,6 @@ import {
   WS_Listen,
   WS_QGetMessage,
   WS_QSendMessage,
-  WS_SearchForHosts,
   WS_SendUnreliableMessage,
   WS_SetConfig,
   WS_SetSocketAllocator,
@@ -454,7 +454,6 @@ async function Host_Init_Server(choice: GameChoice) {
     initialized: false,
     init: WS_Server_Init,
     listen: WS_Listen,
-    searchForHosts: WS_SearchForHosts,
     connect: () => null, // Server doesn't connect out
     shutdown: WS_Shutdown,
     checkNewConnections: WS_CheckNewConnections,
@@ -529,6 +528,9 @@ async function Host_Init_Server(choice: GameChoice) {
     }
   }
   if (others.length > 0) svs.mapRotation = CONFIG.maps;
+  // a map that won't load later is skipped, with the players told, not the
+  // end of the room (commands/level.ts svSurviveBadMap)
+  svs.survivesBadMap = true;
   const roomRules = game.roomRules;
   if (roomRules !== null) {
     roomRules.applyGameOptions(CONFIG.gameOptions);
@@ -588,6 +590,7 @@ function roomFrame(step: number) {
 
   // host.c _Host_Frame: the command buffer and the net, then the server
   cbufExecute();
+  comRunFetched();
   netPoll();
   if (!sv.active) return;
   serverFrame();
@@ -596,8 +599,11 @@ function roomFrame(step: number) {
 /**
  * Run one server frame and say whether the room must exit.
  *
- * hostError (or a failed level change) shuts the server down and nothing
- * restarts it, so the room exits rather than linger as a dead room.
+ * A level change to a map that won't load doesn't get this far: the room
+ * tells its players and plays another map (svs.survivesBadMap). What does
+ * shut the server down with nothing to restart it, a hostError (a map that
+ * loaded but fails while it spawns, or no map that loads at all), makes the
+ * room exit rather than linger as a dead room.
  *
  * Any other throw (sysError, a JavaScript error) leaves sv.active set
  * after a half-run frame: QuakeC may have stopped mid-function and edicts

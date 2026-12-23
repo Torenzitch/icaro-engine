@@ -62,9 +62,9 @@ own a `PlayerMove` and a `Movevars` (the speeds and frictions) and pass them in.
 | Crosshair shapes | IW | missing | always a `+`; Ironwail has a dot at 2, and any character |
 | Level time while the scores show | IW | done | the clock shows with `scr_clock` (any non-zero value) or while the scores are up, at the bottom right where Icaro keeps it; Ironwail draws it at the top right. QuakeSpasm instead keeps a Time field in the solo scoreboard, which Icaro doesn't draw |
 | Only the contents tint during intermission | QS, IW | done | a powerup or damage tint no longer stays over the intermission |
-| HUD numbers capped at 999 | QS, IW | done | 1250 health shows 999; id showed the rightmost digits (250). Negatives are not capped, as there |
+| HUD numbers capped at 999 | QS, IW | done | 1250 health shows 999; id showed the rightmost digits (250). Negatives are not capped, as there. The end-of-level numbers still show the rightmost digits, as in QuakeSpasm and Ironwail (`Sbar_IntermissionNumber`) |
 | Speed meter (`scr_showspeed`) | IW | missing | |
-| Choosing a skill with a map | IW | missing | a map starts at the current skill |
+| Choosing a skill with a map | IW | done | the Levels menu asks for it; `menu_maps` with a map only selects the map |
 | Left stick and held buttons in menus | QS, IW | missing | the stick works only in VR, and a held button doesn't repeat |
 | Chat lines up to 255 characters | QS, IW | done | id's limit is 31; the server keeps 254 characters of the line with the name in front, so a long line loses its end |
 | More rows in the key bindings menu: quick save and load, scores, chat, screenshot, and the load, save, maps and options menus | IW | done | rows whose command the game lacks are left out (no maps menu in the base). Ironwail also has a page for gamepad buttons, a search, and three keys for an action where Icaro has two |
@@ -72,8 +72,8 @@ own a `PlayerMove` and a `Movevars` (the speeds and frictions) and pass them in.
 | `impulse` with a list, which takes the best weapon you have ammo for (`impulse 8 7 5`) | QSS | done | the weapon table is the game's (`GameClient.weaponImpulseUsable`); the base has none, so there the first number is sent |
 | `bf` with a colour | QSS | missing | always id's gold flash |
 | Codes at the start of a centre print (`/P`, `/W`, `/F`, `/I`) | QSS, FTE | missing | they show as text |
-| Entities attached to another by the server (`setattachment`) | QSS, FTE | missing | done for client QuakeC's own entities |
-| `EF_ADDITIVE`, `EF_FULLBRIGHT`, `EF_NOSHADOW`, `EF_GREEN` and `EF_NOMODELFLAGS` on an entity | QSS | missing | all but the first need more than the one byte that effects are sent in |
+| Entities attached to another by the server (`setattachment`) | QSS, FTE | partial | the client places them after the parent's interpolation and prediction (`src/client/attach.ts`), and hides them with the view entity in the first person. A tag index names no bone, as in Quakespasm-Spiked: an IQM or MD5 bone would need the skeleton's pose on the CPU, which the GPU skinning does not give. Trails of an attached entity are skipped; its lights, EF_BRIGHTFIELD and emit effects are at the place it is drawn. Under `r_lerpmove` it slides with its top parent. A demo recording (protocol 999) leaves attached entities out, as it has no attachment field. A `deltalisten` mirror holds the offset as its origin. A player can't be the child. Needs the `.tag_entity` and `.tag_index` fields in the progs |
+| `EF_ADDITIVE`, `EF_FULLBRIGHT`, `EF_NOSHADOW`, `EF_GREEN` and `EF_NOMODELFLAGS` on an entity | QSS | partial | effects are a long on the wire (revision 22). Fullbright lights alias models only, not brush models; `EF_ADDITIVE` (32) is the rerelease's pent light, so the server sends it only to a progs that defines `EF_ADDITIVE` as 32 (Arcane Dimensions does, for its explosion sprites), and the client draws it only from an Icaro server, on alias, sprite and brush models (Quakespasm-Spiked's sprites ignore it, its brush models don't; Icaro's sprites add light, fogged as an additive alias model is; a brush's liquid surfaces are skipped). `makestatic` sends the entity's effects in `svc_icaro_static`, so statics get them too; a demo recording drops them (protocol 999's static has no effects). A rerelease progs that also asks for `DP_EF_RED` or `DP_EF_BLUE` keeps 64 and 128 raw, and its 16 and 32 still go out as blue and red |
 | Menu QuakeC (`menu.dat`) | QSS, FTE | not planned | it doesn't serve link-shared multiplayer web games (owner, 21 December 2026) |
 | `in_bind` | QSS, FTE | missing | client QuakeC can set and switch sets of bindings itself |
 | Reduced motion, captions and colour-blind aids in the game | Icaro | missing | only the intro page follows the reduced-motion setting |
@@ -92,10 +92,6 @@ own a `PlayerMove` and a `Movevars` (the speeds and frictions) and pass them in.
   - Client QuakeC's `getentity` returns nothing for a missile or gib whose slot
     is at or above `cl.numEntities`, which packet parsing doesn't raise
     (`csqc/delta.ts`).
-- The HUD cuts numbers from the left, as id's did: 1234 kills show as 234 at the
-  end of a level, and 1005 health as 005. QuakeSpasm and Ironwail don't.
-- The quad, suit and ring tints stay on the screen at the end of a level, as id's
-  did; QuakeSpasm and Ironwail drop them.
 - A connection lost while you type a chat line leaves the keys going to it until
   Escape, or until a reconnect gives up and opens the menu (headless, 21 December
   2026).
@@ -137,5 +133,5 @@ Prediction:
 - It follows the local player, not the view entity, so a camera that a mod sets
   with `svc_setview` shows its own position, as in WinQuake.
 - It cuts a long move into the same steps as the server (`moveSteps`), halving
-  above 100 ms and keeping fractions. QuakeWorld halves above 50 ms into whole
-  milliseconds, on both sides; here that would differ from the server's steps.
+  above 50 ms, as QuakeWorld does, but keeping fractions where QuakeWorld
+  halves whole milliseconds.

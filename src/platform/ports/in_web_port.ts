@@ -50,6 +50,8 @@ export interface InWebPort {
   checkParm: (parm: string) => number;
   cbufAddText: (text: string) => void;
   cmdAddCommand: (name: string, fn: () => void) => void;
+  cmdArgc: () => number;
+  cmdArgv: (i: number) => string;
   cvarRegisterVariable: (v: CvarDesc) => void;
   conPrintf: (fmt: string, ...args: unknown[]) => void;
   sBlockSound: () => void;
@@ -86,6 +88,11 @@ export interface InWebPort {
   csqcSensitivity: () => number;
   /** The program asked for the cursor (`setcursormode`), and is running */
   csqcCursor: () => boolean;
+  /**
+   * What the program last asked of `setpause`: 1 (a pause), 0 (none), or -1
+   * (nothing since it loaded, or the server's pause since contradicted it)
+   */
+  csqcPauseWish: () => number;
   /** gl_screen: how much slower the mouse looks while zoomed (1 unzoomed) */
   scrFovScale: () => number;
   movevars: { maxspeed: number };
@@ -125,6 +132,8 @@ export const inWebDefaults: Readonly<InWebPort> = Object.freeze({
   checkParm: (_parm: string) => 0,
   cbufAddText: (_text: string) => {},
   cmdAddCommand: (_name: string, _fn: () => void) => {},
+  cmdArgc: () => 0,
+  cmdArgv: (_i: number) => "",
   cvarRegisterVariable: (_v: CvarDesc) => {},
   conPrintf: (fmt: string, ...args: unknown[]) => sysPrintf(fmt, ...args),
   sBlockSound: () => {},
@@ -148,6 +157,7 @@ export const inWebDefaults: Readonly<InWebPort> = Object.freeze({
   csqcMouse: () => false,
   csqcSensitivity: () => 1,
   csqcCursor: () => false,
+  csqcPauseWish: () => -1,
   scrFovScale: () => 1,
   movevars: { maxspeed: 320 },
   cl_backspeed: { value: 400 },

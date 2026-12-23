@@ -8,6 +8,7 @@ import { handPack } from "../../support/hand_pack.ts";
 import { assert, assertEqual, assertThrows } from "../../support/assert.ts";
 import { TD_MountBase } from "../../support/test_data.ts";
 import { comArgsState } from "../../../src/console/args_state.ts";
+import { HostError } from "../../../src/util/host_error.ts";
 import { svUser } from "../../../src/server/state.ts";
 import { saveDecode, saveEncode } from "../../../src/platform/save_store.ts";
 import "../../support/host_commands_client.ts";
@@ -121,6 +122,7 @@ Deno.test("savegame: map strips .bsp, the comment has no newlines, a } in a stri
     player.v.angles[0] = -10;
     player.v.angles[1] = 90;
     const before = server.sv.numEdicts;
+    server.sv.lightstyles[200] = "azaz"; // past the 64 fixed lines
 
     assertEqual(persistCalls, 0, "no persist request before a save");
     output(() => cmd.cmdExecuteString("save t1", cmd_state.srcCommand));
@@ -129,6 +131,13 @@ Deno.test("savegame: map strips .bsp, the comment has no newlines, a } in a stri
     const lines = store.get("quake_save_t1").split("\n");
     assertEqual(lines[1].startsWith("two_lines"), true, "comment: " + lines[1]);
     assertEqual(lines[2].length > 0, true, "spawn parms on the next line");
+    assertEqual(
+      saveDecode(store.get("quake_save_t1"))!.split("\n").includes(
+        'sv.lightstyles 200 "azaz"',
+      ),
+      true,
+      "a style past 63 in the extended block",
+    );
 
     client.cl.levelname = "";
     output(() => cmd.cmdExecuteString("save t2", cmd_state.srcCommand));
@@ -156,6 +165,8 @@ Deno.test("savegame: map strips .bsp, the comment has no newlines, a } in a stri
     output(() => cmd.cmdExecuteString("load t1", cmd_state.srcCommand));
     assertEqual(server.sv.loadgame, true, "loaded");
     assertEqual(server.sv.numEdicts, before, "every edict loaded");
+    assertEqual(server.sv.lightstyles[200], "azaz", "style 200 loaded");
+    assertEqual(server.sv.lightstyles[70], null, "an unset style stays unset");
     assertEqual(
       pr_strings.prGetString(edict_mem.prEdictNum(1).v.netname),
       "a } b",
@@ -190,7 +201,7 @@ Deno.test("savegame: map strips .bsp, the comment has no newlines, a } in a stri
     cmd.cmdExecuteString("spawn", cmd_state.srcClient, { client: c });
     const bytes = Array.from(c.message.data.subarray(0, c.message.cursize))
       .join(",");
-    const want = [svc_setangle, 21, 64, 0].join(","); // 30 and 90 degrees
+    const want = [svc_setangle, 85, 21, 0, 64, 0, 0].join(","); // 30 and 90 degrees
     assertEqual(bytes.includes(want), true, "svc_setangle from v_angle");
   } finally {
     saveSetGameDir(null);
@@ -496,6 +507,23 @@ Deno.test("load clears the world, and clears and unlinks the map's edicts past t
     output(() => cmd.cmdExecuteString("load kex kex", cmd_state.srcCommand));
     assertEqual(server.sv.numEdicts, 3, "world, player and the empty one");
     assertEqual(server.sv.edicts[2].free, true, "the empty block is free");
+
+    // a damaged save whose block names a file that is no model is an error at
+    // the console (Host_Error), not one that ends the program (Sys_Error)
+    putSave(
+      "kex",
+      KEX_SAVE + "/*\n// QuakeSpasm extended savegame\n" +
+        'sv.model_precache 9 "progs.dat"\n*/\n',
+    );
+    let error = null;
+    output(() => {
+      try {
+        cmd.cmdExecuteString("load kex kex", cmd_state.srcCommand);
+      } catch (e) {
+        error = e;
+      }
+    });
+    assert(error instanceof HostError, "a Host_Error: " + error);
   } finally {
     localStorage.removeItem("quake_save_kex");
     hostShutdownServer(false);

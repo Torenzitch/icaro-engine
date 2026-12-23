@@ -3,7 +3,7 @@
 // Imports no renderer or game module, so core and dedicated servers can
 // import it.
 
-import type { AliasHdr } from "./model/types_alias.ts";
+import { type AliasHdr, ST_FRAMETIME, ST_RAND } from "./model/types_alias.ts";
 import type { Model } from "./model/types.ts";
 import { ENTSCALE_DEFAULT, LERP_RESETANIM, LERP_RESETMOVE } from "./limits.ts";
 
@@ -16,6 +16,13 @@ const VEC3_BYTES = 12;
 export interface EntityCustomSkin {
   /** An image in the paks that replaces the model's skin, "" for none */
   readonly image: string;
+  /**
+   * The images of `replace` lines that name a surface (an IQM's mesh name),
+   * and the one that names none (the empty surface); a model of one surface
+   * wears `image`.
+   */
+  readonly surfaces?: ReadonlyMap<string, string>;
+  readonly fallback?: string;
   /** The colours of a player's skin: 0x1000000 + 0xRRGGBB, 0 to 13, or -1 for none */
   readonly upper: number;
   readonly lower: number;
@@ -54,6 +61,12 @@ export class EntityState {
   alpha = 0;
   /** `ENTSCALE_*` scale byte (`16` = `1.0`). */
   scale: number = ENTSCALE_DEFAULT;
+  /** `.colormod` as colormodEncode packs it (PE_COLORMOD), 0 for untinted. */
+  colormod = 0;
+  /** `.tag_entity`'s entity number, 0 for none (PE_TAGINFO) */
+  tagEntity = 0;
+  /** `.tag_index`, a byte (PE_TAGINFO) */
+  tagIndex = 0;
   /**
    * The moment of the next think as `momentToWire` writes it (PE_LERPFINISH),
    * 0 for none: the think interval is the 0.1 s the client assumes.
@@ -99,6 +112,9 @@ export class EntityState {
     this.maxs[2] = other.maxs[2];
     this.alpha = other.alpha;
     this.scale = other.scale;
+    this.colormod = other.colormod;
+    this.tagEntity = other.tagEntity;
+    this.tagIndex = other.tagIndex;
     this.lerpFinish = other.lerpFinish;
     this.trailEffect = other.trailEffect;
     this.emitEffect = other.emitEffect;
@@ -171,7 +187,7 @@ export class Entity {
   efrag: Efrag | null = null;
   /** Current animation frame index. */
   frame = 0;
-  /** Random animation phase offset for `ST_RAND` models. */
+  /** Random animation phase offset for `ST_RAND` models, minus the start time of an `ST_FRAMETIME` animation. */
   syncbase = 0;
   /**
    * Whose shirt and pants colours the alias skin wears: a scoreboard slot
@@ -185,12 +201,30 @@ export class Entity {
   colormap = 0;
   /** Active entity effect flags (`EF_*`). */
   effects = 0;
+  /**
+   * Drawn additively: `EF_ADDITIVE` from a server whose bit 32 means that
+   * (Icaro's, not the rerelease's pent light), set when the client links it.
+   */
+  additive = false;
   /** Active alias skin index. */
   skinnum = 0;
   /** `ENTALPHA_*` alpha byte (`0` = opaque). */
   alpha = 0;
   /** `ENTSCALE_*` scale byte (`16` = `1.0`). */
   scale: number = ENTSCALE_DEFAULT;
+  /**
+   * `.colormod`, packed as EntityState.colormod is: red, green and blue bytes
+   * of 32 for 1.0, or 0 for untinted. It multiplies the entity's light.
+   * @see Quakespasm-Spiked Quake/render.h entity_t.netstate.colormod
+   */
+  colormod = 0;
+  /**
+   * The entity this one is attached to (`setattachment`), 0 for none, and the
+   * tag index. `clAttachEntities` moves the entity to where they put it.
+   * @see Quakespasm-Spiked Quake/render.h entity_t.netstate.tagentity
+   */
+  tagEntity = 0;
+  tagIndex = 0;
   /**
    * A static entity's particle effect (`cl.particlePrecache` number), or 0.
    * @see Quakespasm-Spiked Quake/quakedef.h entity_state_t.emiteffectnum
@@ -226,6 +260,13 @@ export class Entity {
   lerptime = 0;
   /** Server-provided target timestamp for `LERP_FINISH`. */
   lerpfinish = 0;
+  /**
+   * While attached: the slide (r_lerpmove) is the top parent's, and
+   * `slideFinish` is its `lerpfinish` (0: the usual 0.1 s). Apart from
+   * `lerpfinish`, which times the entity's own animation blend.
+   */
+  slideInherit = false;
+  slideFinish = 0;
   /**
    * With `LERP_EXPLICIT`, the second frame and the blend towards it, and
    * the animation time in seconds of each frame (a framegroup's pose).
@@ -299,5 +340,24 @@ export class Entity {
     this.currentorigin = new Float32Array(slab, 7 * VEC3_BYTES, 3);
     this.previousangles = new Float32Array(slab, 8 * VEC3_BYTES, 3);
     this.currentangles = new Float32Array(slab, 9 * VEC3_BYTES, 3);
+  }
+}
+
+/**
+ * The `syncbase` of an entity that has a new model: a random phase for
+ * `ST_RAND`, `-time` for `ST_FRAMETIME` (the animation starts now; the sign
+ * matches Ironwail and Quakespasm-Spiked, so every model adds `syncbase`), else 0.
+ * @see QuakeSpasm Quake/cl_parse.c CL_ParseUpdate
+ * @see Quakespasm-Spiked Quake/cl_parse.c CL_ParseEntityUpdate
+ */
+export function entSyncBaseForModel(model: Model, time: number): number {
+  if (model.synctype === ST_RAND) return (Math.random() * 0x7fff | 0) / 0x7fff;
+  return model.synctype === ST_FRAMETIME ? -time : 0.0;
+}
+
+/** An `ST_FRAMETIME` model's animation starts again when its frame changes. */
+export function entRestartSyncOnFrame(ent: Entity, time: number): void {
+  if (ent.model !== null && ent.model.synctype === ST_FRAMETIME) {
+    ent.syncbase = -time;
   }
 }

@@ -9,8 +9,6 @@
 
 import { assert, assertEqual, assertNear } from "../../support/assert.ts";
 import { FZ_BoundVec } from "../../support/fuzz.ts";
-import { SizeBuf } from "../../../src/net/sizebuf.ts";
-import { msgWriteCoord } from "../../../src/net/msg_write.ts";
 import {
   CONTENTS_EMPTY,
   CONTENTS_LADDER,
@@ -21,25 +19,25 @@ import {
   BUTTON_JUMP,
   createMovevars,
   createPlayerMove,
+  movevars as boundVars,
   PM_MOVETYPE_FLY,
   PM_MOVETYPE_WALK,
+  pmBind,
   pmGetOnGround,
   pmGetOnLadder,
+  pmGetWaterLevel,
   pmGetWaterType,
+  pmove as boundMove,
   PmTrace,
 } from "../../../src/sim/pmove/pmove_state.ts";
-import {
-  playerMove,
-  pmPlayerMove,
-  pmUnroundOrigin,
-} from "../../../src/sim/pmove/pmove.ts";
+import { playerMove, pmPlayerMove } from "../../../src/sim/pmove/pmove.ts";
 import {
   pmHullForBox,
   pmHullPointContents,
   pmInitBoxHull,
   pmRecursiveHullCheck,
 } from "../../../src/sim/pmove/pmove_hull.ts";
-import { pmWireCoord } from "../../../src/sim/pmove/pmove_position.ts";
+import { nudgePosition } from "../../../src/sim/pmove/pmove_position.ts";
 import { hullNode, makeHull, portalWorld } from "../../support/hull.ts";
 import { angleVectors } from "../../../src/sim/mathlib.ts";
 import { nqAccelerate, nqFriction } from "../../../src/sim/nq_move.ts";
@@ -396,8 +394,9 @@ Deno.test("PM_RecursiveHullCheck stops at the start for a NaN end instead of han
   }
 });
 
-Deno.test("a rounded origin against an angled wall is moved clear of it", () => {
-  // solid where x + y < 0
+Deno.test("an exact origin against an angled wall is left where it is, and one in it is nudged 1/8 out", () => {
+  // solid where x + y < 0 (#1006's case: the server stops 1/32 short of the
+  // wall, and the exact origin it sends needs no unrounding)
   const side = Math.SQRT1_2;
   const hull = makeHull({
     firstclipnode: 0,
@@ -414,33 +413,36 @@ Deno.test("a rounded origin against an angled wall is moved clear of it", () => 
   const oldNumPhysent = pmove.numphysent;
   const oldModel = pe.model;
   const oldOrigin = pe.origin.slice();
+  const oldPos = pmove.origin.slice();
+  const bound = boundMove;
+  const boundV = boundVars;
+  pmBind(pmove, createMovevars());
 
   try {
     pmove.numphysent = 1;
     pe.origin.fill(0);
     pe.model = { hulls: [null, hull] };
 
-    // the server's origin 1/32 off the wall can round onto it
-    const origin = new Float32Array([10, -10, 0]);
-    pmUnroundOrigin(pmove, origin);
-    assertNear(origin[0], 10, 1 / 16, "x stays within the rounding");
-    assertNear(origin[1], -10, 1 / 16, "y stays within the rounding");
-    if ((origin[0] + origin[1]) * side < side / 32 - 1e-6) {
-      throw new Error(`still against the wall: ${origin}`);
-    }
+    // 1/32 in front of the plane: clear, so exactly as it was
+    const near = Math.fround(1 / 32 / side / 2);
+    pmove.origin.set([near, near, 0]);
+    const before = pmove.origin.slice();
+    nudgePosition();
+    assertEqual([...pmove.origin].join(), [...before].join(), "clear: kept");
 
-    const open = new Float32Array([10, 10, 0]);
-    pmUnroundOrigin(pmove, open);
-    assertEqual([...open].join(), "10,10,0", "a clear origin stays");
-
-    // further in than the rounding reaches: left for NudgePosition
-    const deep = new Float32Array([10, -10.125, 0]);
-    pmUnroundOrigin(pmove, deep);
-    assertEqual([...deep].join(), "10,-10.125,0", "too deep to move");
+    // 0.002 inside: the first clear neighbour 1/8 away along one axis
+    pmove.origin.set([-0.001, -0.001, 0]);
+    nudgePosition();
+    const moved = Math.abs(pmove.origin[0] + 0.001) +
+      Math.abs(pmove.origin[1] + 0.001);
+    assertNear(moved, 1 / 8, 1e-6, "one axis moved 1/8");
+    assert((pmove.origin[0] + pmove.origin[1]) * side >= 0, "and is clear");
   } finally {
     pmove.numphysent = oldNumPhysent;
     pe.model = oldModel;
     pe.origin.set(oldOrigin);
+    pmove.origin.set(oldPos);
+    pmBind(bound, boundV);
   }
 });
 
@@ -886,26 +888,20 @@ Deno.test("a still player who has stood by a wall walks along it", () => {
   assert(state.origin[0] > 1500.5, "walked on: x " + state.origin[0]);
 });
 
-Deno.test("a still player rounded into the floor (a plat's push) is nudged 1/8 up, not sideways", () => {
-  // standing still, so the step starts from the wire's origin; open floor,
-  // away from the wall. Floor top: z -8
-  const stand = (z) => {
-    const state = worldMove(cornerWorld(), [2000.25, 1500.25, z], 0, 0);
+Deno.test("a still player in the floor (a plat's push) is nudged 1/8 up, not sideways, from the exact origin", () => {
+  // standing still, so the step starts from the server's origin; open floor,
+  // away from the wall. Floor top: z -8. The exact origin is nudged, not
+  // rounded first: x and y stay where they were
+  for (const z of [-8 - 1 / 16, -8 - 1 / 32, -8 - 0.01]) {
+    const state = worldMove(cornerWorld(), [2000.3, 1500.2, z], 0, 0);
     playerMove(state, createMovevars());
-    return Array.from(state.origin);
-  };
-  // 1/16 in rounds to -8.125, 1/8 in: the nudge lifts it onto the floor
-  assertEqual(JSON.stringify(stand(-8 - 1 / 16)), "[2000.25,1500.25,-8]");
-  // 1/32 in rounds onto the floor itself
-  assertEqual(JSON.stringify(stand(-8 - 1 / 32)), "[2000.25,1500.25,-8]");
-  // off the grid, the snap moves x and y at most 1/16, the nudge no further
-  const off = worldMove(cornerWorld(), [2000.3, 1500.2, -8.0625], 0, 0);
-  playerMove(off, createMovevars());
-  assertEqual(
-    JSON.stringify(Array.from(off.origin)),
-    "[2000.25,1500.25,-8]",
-    "off the grid",
-  );
+    assertEqual(state.origin[0], Math.fround(2000.3), "x: " + z);
+    assertEqual(state.origin[1], Math.fround(1500.2), "y: " + z);
+    assert(
+      state.origin[2] >= -8 && state.origin[2] < -7.9,
+      "up out of the floor: " + z + " to " + state.origin[2],
+    );
+  }
 });
 
 Deno.test("NetQuake's fly arm moves from the origin as it was, as its server does", () => {
@@ -947,30 +943,6 @@ Deno.test("NetQuake's fly arm grounds a player on a box physent, as the server d
   playerMove(state, createMovevars());
   assertNear(state.origin[2], 474, 1, "it stopped on the box's top");
   assert(pmGetOnGround(state) !== -1, "on the ground");
-});
-
-Deno.test("pmWireCoord rounds as msgWriteCoord does", () => {
-  const sb = new SizeBuf({ size: 4 });
-  for (
-    const f of [
-      0,
-      1599.999,
-      1200.031,
-      -7.969,
-      0.0625,
-      -0.0625,
-      0.1875,
-      -0.1875,
-      3.0624,
-      -3.0626,
-      1e6 + 0.0625,
-    ]
-  ) {
-    sb.cursize = 0;
-    msgWriteCoord(sb, f);
-    const wire = new DataView(sb.data.buffer).getInt32(0, true) / 8;
-    assertEqual(pmWireCoord(f), wire, String(f));
-  }
 });
 
 /** A brush whose volume is everything below z 300 */
@@ -1560,4 +1532,145 @@ Deno.test("a player over a floor portal isn't on the ground", () => {
   playerMove(inHole, vars);
   assertEqual(pmGetOnGround(inHole), -1, "in the hole: in the air");
   runUntil(inHole, (s) => s.origin[0] > 0);
+});
+
+/** A world whose hulls 0, 1 and 2 are floors at the given heights, with solid below */
+function floorHulls(z0, z1, z2) {
+  const floor = (z) =>
+    makeHull({
+      firstclipnode: 0,
+      lastclipnode: 0,
+      clipnodes: [{
+        planenum: 0,
+        children: new Int16Array([CONTENTS_EMPTY, CONTENTS_SOLID]),
+      }],
+      planes: [{ type: 2, dist: z, normal: new Float32Array([0, 0, 1]) }],
+    });
+  return { hulls: [floor(z0), floor(z1), floor(z2)] };
+}
+
+/** A world whose hulls 0, 1 and 2 are walls at the given x, with solid beyond */
+function wallHulls(x0, x1, x2) {
+  const wall = (x) =>
+    makeHull({
+      firstclipnode: 0,
+      lastclipnode: 0,
+      clipnodes: [{
+        planenum: 0,
+        children: new Int16Array([CONTENTS_SOLID, CONTENTS_EMPTY]),
+      }],
+      planes: [{ type: 0, dist: x, normal: new Float32Array([1, 0, 0]) }],
+    });
+  return { hulls: [wall(x0), wall(x1), wall(x2)] };
+}
+
+/** Where a player of box (mins, maxs) walking +x from the origin stops, in world */
+function wallStop(world, mins, maxs) {
+  const state = createPlayerMove();
+  state.numphysent = 1;
+  state.physents[0].model = world;
+  state.mins.set(mins);
+  state.maxs.set(maxs);
+  const trace = pmPlayerMove(state, [0, 0, 0], [200, 0, 0]);
+  return trace.endpos[0];
+}
+
+Deno.test("a player's box clips the world with the hull that fits its width, offset by where its mins differ", () => {
+  const world = wallHulls(100, 84, 68);
+  const std = [-16, -16, -24];
+  assertNear(wallStop(world, std, [16, 16, 32]), 84, 0.1, "standard: hull 1");
+  assertNear(wallStop(world, std, [16, 16, 12]), 84, 0.1, "crouched: hull 1");
+  assertNear(
+    wallStop(world, [-32, -32, -24], [32, 32, 32]),
+    68,
+    0.1,
+    "64 wide: hull 2",
+  );
+  assertNear(
+    wallStop(world, [-16, -16, -24], [17, 16, 32]),
+    52,
+    0.1,
+    "33 wide: hull 2, offset 16",
+  );
+  assertNear(
+    wallStop(world, [0, 0, 0], [0, 0, 0]),
+    100,
+    0.1,
+    "a point: hull 0",
+  );
+  // narrower, mins -8: the hull's left edge is the box's, so the point is 8 on
+  assertNear(
+    wallStop(world, [-8, -8, -24], [8, 8, 8]),
+    76,
+    0.1,
+    "16 wide: hull 1, offset",
+  );
+});
+
+Deno.test("a player's box falls to the floor of the hull that fits it", () => {
+  const settle = (mins, maxs) => {
+    const state = worldMove(floorHulls(0, 0, 10), [0, 0, 60], 0, 0);
+    state.mins.set(mins);
+    state.maxs.set(maxs);
+    const vars = createMovevars();
+    for (let i = 0; i < 100; i++) playerMove(state, vars);
+    return state.origin[2];
+  };
+  assertNear(settle([-16, -16, -24], [16, 16, 32]), 0, 0.1, "standard");
+  assertNear(
+    settle([-32, -32, -24], [32, 32, 32]),
+    10,
+    0.1,
+    "64 wide, hull 2's floor",
+  );
+  // mins 8 above the hull's: the box stands 8 lower on the same floor
+  assertNear(settle([-16, -16, -16], [16, 16, 16]), -8, 0.1, "mins z -16");
+});
+
+Deno.test("a player's box is grown into other players' boxes, not the standard one", () => {
+  const stop = (mins, maxs) => {
+    const state = createPlayerMove();
+    state.numphysent = 2;
+    state.physents[0].model = wallHulls(1e6, 1e6, 1e6);
+    const other = state.physents[1];
+    other.model = null;
+    other.origin.set([100, 0, 0]);
+    other.mins.set([-16, -16, -24]);
+    other.maxs.set([16, 16, 32]);
+    other.contents = 0;
+    other.isportal = false;
+    state.mins.set(mins);
+    state.maxs.set(maxs);
+    return pmPlayerMove(state, [0, 0, 0], [200, 0, 0]).endpos[0];
+  };
+  assertNear(stop([-16, -16, -24], [16, 16, 32]), 68, 0.1, "standard");
+  assertNear(stop([-8, -8, -24], [8, 8, 8]), 76, 0.1, "16 wide");
+  assertNear(stop([-32, -32, -24], [32, 32, 32]), 52, 0.1, "64 wide");
+});
+
+Deno.test("the water checks and the ground probe use the player's box", () => {
+  const level = (mins, maxs) => {
+    // water above z 0 in the world's hull 0, nothing else solid
+    const water = makeHull({
+      firstclipnode: 0,
+      lastclipnode: 0,
+      clipnodes: [{
+        planenum: 0,
+        children: new Int16Array([CONTENTS_EMPTY, CONTENTS_WATER]),
+      }],
+      planes: [{ type: 2, dist: 0, normal: new Float32Array([0, 0, 1]) }],
+    });
+    const state = worldMove({ hulls: [water, water, water] }, [0, 0, 20], 0, 0);
+    state.mins.set(mins);
+    state.maxs.set(maxs);
+    state.cmd.msec = 1;
+    playerMove(state, createMovevars());
+    return pmGetWaterLevel(state);
+  };
+  // feet at z -4 (mins -24): wet; with mins -16 they are dry
+  assertEqual(
+    level([-16, -16, -16], [16, 16, 32]) < level([-16, -16, -24], [16, 16, 32]),
+    true,
+    "feet",
+  );
 });

@@ -22,6 +22,7 @@ import {
   PE_ANGLE2,
   PE_ANGLE3,
   PE_COLORMAP,
+  PE_COLORMOD,
   PE_EFFECTS,
   PE_EMITEFFECT,
   PE_ENT_MASK,
@@ -39,10 +40,12 @@ import {
   PE_SCALE,
   PE_SKIN,
   PE_SOLID,
+  PE_TAGINFO,
   PE_TRAILEFFECT,
   PF_EXTEND,
   PF_EXTEND2,
   PF_MODEL,
+  PF_SIZE,
   PF_TELEPORT,
   PS_BOX,
   PS_BSP,
@@ -120,6 +123,9 @@ function fillPacket(p, numbers, seed, ext = false) {
       s.trailEffect = 3 + i;
       s.emitEffect = 9 + seed;
       s.pushStop = 1000 + seed + i;
+      s.colormod = 0x40_20_10 + i; // red 16 + i, green 32, blue 64
+      s.tagEntity = 300 + seed + i;
+      s.tagIndex = i & 0xFF;
     }
     p.store(i, s);
   }
@@ -134,12 +140,23 @@ function decode(msg, oldp, baselines) {
     pos += 2;
     return v;
   };
-  // msgReadCoord under PROTOCOL_ICARO: int32 of eighths
+  // msgReadCoord under PROTOCOL_ICARO: a float
   const coord = () => {
+    const v = new DataView(msg.data.buffer, msg.data.byteOffset + pos, 4)
+      .getFloat32(0, true);
+    pos += 4;
+    return v;
+  };
+  // msgReadAngle under PROTOCOL_ICARO: 16 bits
+  const angle = () => {
+    const v = (short() << 16 >> 16) * (360 / 65536);
+    return v;
+  };
+  const long = () => {
     const v = msg.data[pos] | (msg.data[pos + 1] << 8) |
       (msg.data[pos + 2] << 16) | (msg.data[pos + 3] << 24);
     pos += 4;
-    return v / 8;
+    return v;
   };
 
   const cmd = byte();
@@ -170,13 +187,13 @@ function decode(msg, oldp, baselines) {
     if (bits & PE_FRAME) to.frame = byte();
     if (bits & PE_COLORMAP) to.colormap = byte();
     if (bits & PE_SKIN) to.skin = byte();
-    if (bits & PE_EFFECTS) to.effects = byte();
+    if (bits & PE_EFFECTS) to.effects = long();
     if (bits & PE_ORIGIN1) to.origin[0] = coord();
-    if (bits & PE_ANGLE1) to.angles[0] = byte();
+    if (bits & PE_ANGLE1) to.angles[0] = angle();
     if (bits & PE_ORIGIN2) to.origin[1] = coord();
-    if (bits & PE_ANGLE2) to.angles[1] = byte();
+    if (bits & PE_ANGLE2) to.angles[1] = angle();
     if (bits & PE_ORIGIN3) to.origin[2] = coord();
-    if (bits & PE_ANGLE3) to.angles[2] = byte();
+    if (bits & PE_ANGLE3) to.angles[2] = angle();
     if (bits & PE_SOLID) {
       to.solid = byte();
       if (to.solid & PS_BOX) {
@@ -191,6 +208,13 @@ function decode(msg, oldp, baselines) {
     if (bits & PE_TRAILEFFECT) to.trailEffect = short();
     if (bits & PE_EMITEFFECT) to.emitEffect = short();
     if (bits & PE_PUSHSTOP) to.pushStop = short();
+    if (bits & PE_COLORMOD) {
+      to.colormod = byte() | (byte() << 8) | (byte() << 16);
+    }
+    if (bits & PE_TAGINFO) {
+      to.tagEntity = short();
+      to.tagIndex = byte();
+    }
 
     return to;
   };
@@ -279,7 +303,8 @@ function checkDeltaInStep(size, peCursor) {
           a.origin[0] === b.origin[0] && a.origin[2] === b.origin[2] &&
           a.scale === b.scale && a.lerpFinish === b.lerpFinish &&
           a.trailEffect === b.trailEffect && a.emitEffect === b.emitEffect &&
-          a.pushStop === b.pushStop,
+          a.pushStop === b.pushStop && a.colormod === b.colormod &&
+          a.tagEntity === b.tagEntity && a.tagIndex === b.tagIndex,
         `entry ${i} differs: client ${a.number}, server ${b.number}`,
       );
     }
@@ -326,7 +351,10 @@ Deno.test("a delta carries an extension field only when it changed, in a third f
           got[i].scale === b.scale && got[i].lerpFinish === b.lerpFinish &&
             got[i].trailEffect === b.trailEffect &&
             got[i].emitEffect === b.emitEffect &&
-            got[i].pushStop === b.pushStop,
+            got[i].pushStop === b.pushStop &&
+            got[i].colormod === b.colormod &&
+            got[i].tagEntity === b.tagEntity &&
+            got[i].tagIndex === b.tagIndex,
           `entity ${b.number} differs`,
         );
       }
@@ -351,6 +379,25 @@ Deno.test("a delta carries an extension field only when it changed, in a third f
       "an emit effect is a short",
     );
     assert(emit(change("pushStop", 7)) === 4 + 7, "a pusher stop is a short");
+    assert(
+      emit(change("colormod", 0x40_20_10)) === 4 + 8,
+      "a colormod is three bytes",
+    );
+    assert(
+      emit((to) => {
+        change("colormod", 0x40_20_10)(to);
+        change("scale", 7)(to);
+      }) === 4 + 9,
+      "a colormod shares the flag bytes",
+    );
+    assert(
+      emit(change("tagEntity", 300)) === 4 + 8,
+      "an attachment is a short and a byte",
+    );
+    assert(
+      emit(change("tagIndex", 2)) === 4 + 8,
+      "a tag index alone sends both",
+    );
     // fields share the one third byte
     assert(
       emit((to) => {
@@ -512,7 +559,9 @@ for (const size of [MAX_DATAGRAM_ID, 1150, DATAGRAM_MTU]) {
         assert(lastUpdated.has(n), `entity ${n} was never sent`);
       }
       assert(
-        worstGap <= 8,
+        // 8 before revision 22, when a changed entity took fewer bytes
+        // (coordinates were int32 eighths, now float32; effects a byte, now a long)
+        worstGap <= 10,
         `an entity went ${worstGap} frames without an update`,
       );
     });
@@ -615,7 +664,8 @@ Deno.test("SV_WritePlayersToClient leaves out the model number of the game's pla
     sv.modelPrecache = ["", "progs/player.mdl", "progs/eyes.mdl"];
     svs.maxclients = 1;
     ent.v.health = 100;
-    ent.v.mins[2] = -24;
+    ent.v.mins.set([-16, -16, -24]);
+    ent.v.maxs.set([16, 16, 32]);
     svs.clients = [{
       ...snapshotFields(),
       csqc: {},
@@ -659,7 +709,8 @@ Deno.test("SV_WritePlayersToClient sends the view player teleport_time left (PF_
     const ent = edicts[1];
     ent.v.modelindex = 1;
     ent.v.health = 100;
-    ent.v.mins[2] = -24;
+    ent.v.mins.set([-16, -16, -24]);
+    ent.v.maxs.set([16, 16, 32]);
     svs.clients = [{
       ...snapshotFields(),
       csqc: {},
@@ -1017,7 +1068,10 @@ Deno.test("SV_WritePlayersToClient sets PF_NOPREDICT on a player the client can'
     client.move.runs = true;
 
     ent.v.mins[2] = -18;
-    assert(noPredict(), "a hull pmove doesn't trace");
+    assert(
+      !noPredict(),
+      "a box of another size: pmove traces it, and it is sent",
+    );
     ent.v.mins[2] = -24;
 
     prExtfuncs.SV_PlayerPhysics = 1;
@@ -1025,18 +1079,21 @@ Deno.test("SV_WritePlayersToClient sets PF_NOPREDICT on a player the client can'
     prExtfuncs.SV_PlayerPhysics = oldPhysics;
     assert(!noPredict(), "pmove again");
 
-    // SV_RunClientCommand: the client predicts the walk in pmove's hull only
+    // SV_RunClientCommand: the client predicts walk, fly and noclip, whatever
+    // the box, with pmove's arms (_movevars' programmove)
     prExtfuncs.SV_RunClientCommand = 1;
     assert(!noPredict(), "SV_RunClientCommand's walk");
     prExtfuncs.SV_PlayerPhysics = 1;
     assert(!noPredict(), "SV_RunClientCommand with SV_PlayerPhysics");
     ent.v.mins[2] = -18;
-    assert(noPredict(), "SV_RunClientCommand in a hull pmove doesn't trace");
+    assert(!noPredict(), "SV_RunClientCommand in a box of another size");
     ent.v.mins[2] = -24;
-    for (const movetype of [MOVETYPE_NOCLIP, MOVETYPE_FLY, MOVETYPE_TOSS]) {
+    for (const movetype of [MOVETYPE_NOCLIP, MOVETYPE_FLY]) {
       ent.v.movetype = movetype;
-      assert(noPredict(), "SV_RunClientCommand's movetype " + movetype);
+      assert(!noPredict(), "SV_RunClientCommand's movetype " + movetype);
     }
+    ent.v.movetype = MOVETYPE_TOSS;
+    assert(noPredict(), "SV_RunClientCommand's toss");
     ent.v.movetype = MOVETYPE_WALK;
     client.move.runs = false;
     assert(noPredict(), "SV_RunClientCommand, moves with the frame");
@@ -1045,6 +1102,63 @@ Deno.test("SV_WritePlayersToClient sets PF_NOPREDICT on a player the client can'
     prExtfuncs.SV_PlayerPhysics = oldPhysics;
     prExtfuncs.SV_RunClientCommand = oldCommand;
     Object.assign(framing.netMessage, oldMessage);
+    svs.clients = oldClients;
+    svs.maxclients = oldMaxclients;
+    sv.modelPrecache = oldPrecache;
+  }
+});
+
+Deno.test("SV_WritePlayersToClient sends a player's box only when it is not the standard one, exactly", () => {
+  const oldClients = svs.clients;
+  const oldMaxclients = svs.maxclients;
+  const oldPrecache = sv.modelPrecache;
+  const edicts = prAllocEdicts(3, 105);
+  try {
+    sv.modelPrecache = ["", "progs/player.mdl"];
+    svs.maxclients = 1;
+    const ent = edicts[1];
+    ent.v.modelindex = 1;
+    ent.v.health = 100;
+    svs.clients = [{
+      ...snapshotFields(),
+      csqc: {},
+      pmove: {},
+      teleport: {},
+      active: true,
+      spawned: true,
+      edict: ent,
+      localtime: 0,
+      hold: {},
+      move: {},
+    }];
+    const write = () => {
+      const msg = makeMsg(200);
+      svWritePlayersToClient(svs.clients[0], ent, new Uint8Array([1]), msg);
+      return msg;
+    };
+
+    ent.v.mins.set([-16, -16, -24]);
+    ent.v.maxs.set([16, 16, 32]);
+    let msg = write();
+    assert(
+      (playerFlags(msg) & PF_SIZE) === 0,
+      "the standard box sends nothing",
+    );
+    const standard = msg.cursize;
+
+    ent.v.mins.set([-16, -16, -24]);
+    ent.v.maxs.set([16, 16, 12.5]);
+    msg = write();
+    assert((playerFlags(msg) & PF_SIZE) !== 0, "a crouching box is sent");
+    // six floats and PF_EXTEND2's byte (this player is PF_NOPREDICT already)
+    assert(msg.cursize === standard + 24 + 1, "six floats: " + msg.cursize);
+    const view = new DataView(msg.data.buffer, msg.data.byteOffset);
+    const sent = [];
+    for (let i = 0; i < 6; i++) {
+      sent.push(view.getFloat32(msg.cursize - 24 + i * 4, true));
+    }
+    assert(sent.join() === "-16,-16,-24,16,16,12.5", "exactly: " + sent.join());
+  } finally {
     svs.clients = oldClients;
     svs.maxclients = oldMaxclients;
     sv.modelPrecache = oldPrecache;

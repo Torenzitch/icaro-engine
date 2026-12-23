@@ -9,8 +9,8 @@
  * hooks that call into the program (the frame, the mouse) are in program.ts.
  * Deviations from Quakespasm-Spiked, each noted where it is: the program's
  * angles reach the wire, a HUD-only program's getinputstate fills no
- * globals, the physics run on the standard player hull, and the cursor's
- * `effective` mode is its request.
+ * globals, and the physics run on the standard player hull. (The cursor's
+ * `effective` mode is its request: only FTEQW differs.)
  *
  * Origin: Quakespasm-Spiked Quake/pr_ext.c; Quakespasm-Spiked Quake/cl_input.c
  *
@@ -362,10 +362,10 @@ function addProgramPhysents(state: PlayerMove): void {
  * world.
  *
  * It is the server's #347 (pmove's own for `WALK`, Quakespasm-Spiked's
- * `PM_FLY` for `FLY`) or the physics the client predicts with (NetQuake's for
- * `NOCLIP`), so a program's prediction matches the server's. Deviations from
- * Quakespasm-Spiked's `PF_both_pmove`: the hull is the standard player's
- * whatever the entity's box; the program's entities go in after the
+ * `PM_FLY` for `FLY` and its spectator move for `NOCLIP`) in the entity's own
+ * box (`mins` and `maxs`, the BSP hull that fits it), so a program's
+ * prediction matches the server's. Deviations from
+ * Quakespasm-Spiked's `PF_both_pmove`: the program's entities go in after the
  * server's, not before, so a full list drops the program's first; the box
  * searched is around the entity's origin, not its last link; and nothing is
  * touched, nor is the entity linked again (the program moves it with
@@ -442,7 +442,16 @@ function pfRunstandardplayerphysics(): void {
   _self = ed;
   _frametime = c.msec * 0.001;
   try {
-    clRunPlayerPhysics(from, _to, c, movetype, dead, addProgramPhysents);
+    clRunPlayerPhysics(
+      from,
+      _to,
+      c,
+      movetype,
+      dead,
+      addProgramPhysents,
+      v.mins,
+      v.maxs,
+    );
   } finally {
     _self = null;
   }
@@ -483,9 +492,9 @@ function pfSetcursormode(): void {
 
 /**
  * getcursormode: (effective) whether the program holds the cursor.
- * Deviation: `effective` is not told apart. FTEQW answers whether the
- * mouse is free then; so does the request here, which the browser grants
- * on the next move.
+ * `effective` is not told apart, as in Quakespasm-Spiked, which ignores the
+ * argument. Deviation from FTEQW, which answers whether the mouse is free
+ * then; the request does here, which the browser grants on the next move.
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_cl_getcursormode
  */
 function pfGetcursormode(): void {

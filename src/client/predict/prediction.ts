@@ -20,13 +20,8 @@ import {
   pmGetOnGround,
   pmGetWaterType,
 } from "../../sim/pmove/pmove_state.ts";
-import {
-  playerMove,
-  pmoveInit,
-  pmPlayerMove,
-  pmUnroundOrigin,
-} from "../../sim/pmove/pmove.ts";
-import { pmHullPointContents } from "../../sim/pmove/pmove_hull.ts";
+import { playerMove, pmoveInit, pmPlayerMove } from "../../sim/pmove/pmove.ts";
+import { pmHullFor, pmHullPointContents } from "../../sim/pmove/pmove_hull.ts";
 import type { PlayerMove, PmUsercmd } from "../../sim/pmove/pmove_state.ts";
 import { nqDropPunchAngle } from "../../sim/nq_move.ts";
 import { moveSteps } from "../../sim/pmove/move_steps.ts";
@@ -37,7 +32,7 @@ import { keyState } from "../../console/keys/key_state.ts";
 import { localServer } from "../../host/local_server.ts";
 import { key_game } from "../../platform/key_codes.ts";
 import { netDiagChoke, netDiagLoss } from "../../net/diagnostics.ts";
-import { ROLL, STAT_HEALTH } from "../../sim/limits.ts";
+import { MAX_SERVER_CLIENTS, ROLL, STAT_HEALTH } from "../../sim/limits.ts";
 import {
   PF_DEAD,
   PF_FLY,
@@ -49,7 +44,11 @@ import {
   TELEPORT_RING,
 } from "../../net/protocol/protocol_defs.ts";
 import { PacketEntities } from "../../net/protocol/packet_entities.ts";
-import { SnapshotPlayers } from "../../net/protocol/snapshot_state.ts";
+import {
+  PS_MAXS,
+  PS_MINS,
+  SnapshotPlayers,
+} from "../../net/protocol/snapshot_state.ts";
 import {
   applyTurns,
   quatThen,
@@ -159,6 +158,9 @@ class PredictedPlayer {
   declare msec: number;
   declare serverSequence: number;
   declare cmd: PlayerUsercmd;
+  /** The player's box, from svc_playerinfo's PF_SIZE (the standard one without) */
+  declare mins: Float32Array;
+  declare maxs: Float32Array;
 
   constructor() {
     this.active = false;
@@ -184,6 +186,8 @@ class PredictedPlayer {
     this.alpha = 0; // ENTALPHA_* byte, PF_ALPHA (0 is ENTALPHA_DEFAULT)
     this.msec = 0; // Time since last server frame
     this.serverSequence = -1; // Last svc_serversequence this player was updated in
+    this.mins = new Float32Array(playerMins);
+    this.maxs = new Float32Array(playerMaxs);
     // Movement command for physics prediction
     this.cmd = {
       msec: 0,
@@ -198,7 +202,7 @@ class PredictedPlayer {
 }
 
 // Array of predicted players (indices 1-maxclients are players)
-export const MAX_CLIENTS = 16;
+export const MAX_CLIENTS = MAX_SERVER_CLIENTS;
 /** @see QW/client/cl_ents.c predicted_players */
 const predictedPlayers: PredictedPlayer[] = [];
 for (let i = 0; i < MAX_CLIENTS; i++) {
@@ -439,8 +443,6 @@ let incomingSequence = 0; // Last acknowledged command from server
 let validsequence = 0; // Last valid packet-entity server sequence (0 = no valid data yet)
 let serverSequence = 0; // Latest server frame sequence received (from svc_serversequence)
 let hasServerState = false; // Have authoritative local player state for prediction baseline
-// the command whose state is the server's, as received: see pmUnroundOrigin
-let _roundedSequence = -1;
 
 // Predicted position (used for rendering)
 export const clSimorg = new Float32Array(3); // Simulated/predicted origin
@@ -711,6 +713,18 @@ let _clServerteleport = 0;
 // position, unpredicted
 let _clServerNoPredict = false;
 
+// The box clPredictUsercmd moves a player in: the standard one, unless the
+// caller sets another (clSetPredictBox) and puts it back. The box is of the
+// state the replay starts from: a change of size reaches it with the next
+// svc_playerinfo, so a replay is wrong for no longer than a round trip.
+const _predMins = new Float32Array(playerMins);
+const _predMaxs = new Float32Array(playerMaxs);
+
+function clSetPredictBox(mins: Vec3Read, maxs: Vec3Read): void {
+  vectorCopy(mins, _predMins);
+  vectorCopy(maxs, _predMaxs);
+}
+
 // Temporary player state for other-player prediction
 const _predFrom = new PlayerState();
 const _predTo = new PlayerState();
@@ -840,8 +854,10 @@ export function clSetUpPlayerPrediction(
     // Set the prediction time on the command
     pplayer.cmd.msec = msec;
 
-    // Run full physics prediction
+    // Run full physics prediction, in this player's box
+    clSetPredictBox(pplayer.mins, pplayer.maxs);
     clPredictUsercmd(_predFrom, _predTo, pplayer.cmd, false, false);
+    clSetPredictBox(playerMins, playerMaxs);
 
     // Use the predicted result
     vectorCopy(_predTo.origin, pplayer.origin);
@@ -924,6 +940,7 @@ const _moverBase = new Float32Array(3 * MAX_PHYSENTS);
 const _moverLimit = new Float64Array(MAX_PHYSENTS); // msec it is moved on
 let _moverCount = 0;
 const _moverPoint = new Float32Array(3);
+const _moverOffset = new Float32Array(3);
 
 function clResetMovers() {
   _brushCount[0] = 0;
@@ -1086,8 +1103,14 @@ function clRunMovers(from: number, to: number) {
     clPlaceMover(i, to);
     const pent = clientMove.physents[index];
     if (!carried) {
-      const hull = pent.model!.hulls[1];
-      vectorSubtract(clientMove.origin, pent.origin, _moverPoint);
+      // the hull that fits the player's box, as pmove clips it
+      const hull = pmHullFor(
+        pent,
+        clientMove.mins,
+        clientMove.maxs,
+        _moverOffset,
+      );
+      vectorSubtract(clientMove.origin, _moverOffset, _moverPoint);
       if (
         pmHullPointContents(hull, hull.firstclipnode, _moverPoint) !==
           CONTENTS_SOLID
@@ -1280,8 +1303,8 @@ function clSetSolidPlayers(playernum: number) {
     const pent = clientMove.physents[clientMove.numphysent];
     pent.model = null; // Use box collision, not BSP
     vectorCopy(pplayer.stateOrigin, pent.origin);
-    vectorCopy(playerMins, pent.mins);
-    vectorCopy(playerMaxs, pent.maxs);
+    vectorCopy(pplayer.mins, pent.mins);
+    vectorCopy(pplayer.maxs, pent.maxs);
     pent.info = j; // Store player number
     pent.contents = 0;
     pent.isportal = false;
@@ -1310,6 +1333,32 @@ export function clGetPredictedPlayer(
 }
 
 /**
+ * Keeps the box of a svc_playerinfo: mins at box[boxAt + PS_MINS], maxs at
+ * box[boxAt + PS_MAXS]. The standard box without one, or where a value is
+ * not a number or past what a map holds (a server's value is untrusted).
+ */
+function clStoreBox(
+  pplayer: PredictedPlayer,
+  box: Float32Array | null,
+  boxAt: number,
+): void {
+  let ok = box !== null;
+  if (box !== null) {
+    for (let i = 0; i < 3 && ok; i++) {
+      const lo = box[boxAt + PS_MINS + i];
+      const hi = box[boxAt + PS_MAXS + i];
+      ok = lo >= -BOX_LIMIT && lo <= BOX_LIMIT && hi >= -BOX_LIMIT &&
+        hi <= BOX_LIMIT; // false for NaN
+    }
+  }
+  for (let i = 0; i < 3; i++) {
+    pplayer.mins[i] = ok ? box![boxAt + PS_MINS + i] : playerMins[i];
+    pplayer.maxs[i] = ok ? box![boxAt + PS_MAXS + i] : playerMaxs[i];
+  }
+}
+const BOX_LIMIT = 16384;
+
+/**
  * Called from clParsePlayerInfo to set player state from server.
  * This stores the QuakeWorld-style player info for prediction.
  */
@@ -1327,12 +1376,15 @@ export function clSetPlayerInfo(
   modelindex: number | null,
   teleport: number,
   alpha: number = 0,
+  box: Float32Array | null = null,
+  boxAt: number = 0,
 ): void {
   if (playernum < 0 || playernum >= MAX_CLIENTS) {
     return;
   }
 
   const pplayer = predictedPlayers[playernum];
+  clStoreBox(pplayer, box, boxAt);
 
   // before stateOrigin and serverSequence are overwritten
   if (playernum + 1 !== cl.playerentity && pplayer.serverSequence >= 0) {
@@ -1521,8 +1573,8 @@ function clRecordPlayerMove(
  *
  * QW splits moves over 50 ms by recursing on halves (integer msec, so 255 ms
  * runs as 8 x 31 ms). Deviation: this runs the steps the server runs the
- * move in (moveSteps: fractional halves above 100 ms, so 255 ms is 4 x
- * 63.75 ms), in either mode, iteratively with two scratch states. A move
+ * move in (moveSteps: fractional halves above 50 ms, so 255 ms is 8 x
+ * 31.875 ms), in either mode, iteratively with two scratch states. A move
  * longer than MAX_PRED_MSEC runs as that long.
  *
  * dead defaults to the local player's health, as in QW.
@@ -1540,11 +1592,15 @@ export function clPredictUsercmd(
   }
 
   // the server's arms: pmove's own for a WALK player, NetQuake's for NOCLIP
-  // and FLY, which svPhysicsClientStep still runs. A
-  // program's #347 flies by pmove's own arm, PM_FLY, as the server's does
-  const nq = spectator !== true &&
+  // and FLY, which svPhysicsClientStep still runs. Under a program's #347
+  // (the client's own, or the server's progs having SV_RunClientCommand,
+  // which _movevars says) fly is pmove's own arm, PM_FLY, and noclip QW's
+  // spectator move, as the server's runstandardplayerphysics runs them
+  const program = _clProgramMove || clientMovevars.programmove !== 0;
+  if (program && _clPredmovetype === PM_MOVETYPE_NOCLIP) spectator = true;
+  const nq = spectator !== true && !program &&
     (_clPredmovetype === PM_MOVETYPE_NOCLIP ||
-      (_clPredmovetype === PM_MOVETYPE_FLY && !_clProgramMove));
+      _clPredmovetype === PM_MOVETYPE_FLY);
 
   // Deviation: QW's msec is a byte. This one isn't (input.ts), so bound
   // it as FTEQW (cl_pred.c) does, which predicts no more than a second;
@@ -1598,9 +1654,8 @@ const _crossStep = new Float64Array(4);
  * adds (the program's own solids, csqc/input.ts). The movetype is pmove's
  * (PM_MOVETYPE_*); dead entities don't jump or swim up.
  *
- * Deviation: the hull is the standard player's, as in prediction. Quakespasm-
- * Spiked's PF_both_pmove sizes it from the entity's mins and maxs, but the
- * BSP hulls here are fixed (pmove.ts).
+ * The hull is sized from `mins` and `maxs`, as Quakespasm-Spiked's
+ * PF_both_pmove does (pmHullFor).
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_both_pmove
  */
 export function clRunPlayerPhysics(
@@ -1610,6 +1665,8 @@ export function clRunPlayerPhysics(
   movetype: number,
   dead: boolean,
   addPhysents: ((state: PlayerMove) => void) | null,
+  mins: Vec3Read = playerMins,
+  maxs: Vec3Read = playerMaxs,
 ): void {
   const oldphysent = clientMove.numphysent;
   const oldmovetype = _clPredmovetype;
@@ -1622,9 +1679,11 @@ export function clRunPlayerPhysics(
   if (addPhysents !== null) addPhysents(clientMove);
   _clPredmovetype = movetype;
   _clProgramMove = true;
+  clSetPredictBox(mins, maxs);
   try {
     clPredictUsercmd(from, to, cmd, false, dead);
   } finally {
+    clSetPredictBox(playerMins, playerMaxs);
     _clPredmovetype = oldmovetype;
     _clProgramMove = false;
     clientMove.numphysent = oldphysent;
@@ -1644,6 +1703,8 @@ function clPredictUsercmdStep(
   vectorCopy(from.origin, clientMove.origin);
   vectorCopy(cmd.angles, clientMove.angles);
   vectorCopy(from.velocity, clientMove.velocity);
+  vectorCopy(_predMins, clientMove.mins);
+  vectorCopy(_predMaxs, clientMove.maxs);
 
   clientMove.oldbuttons = from.oldbuttons;
   clientMove.waterjumptime = from.waterjumptime;
@@ -1995,21 +2056,17 @@ export function clPredictMove(): void {
   clSetupPMove();
   clTrackMovers(_validTime);
   clFindMovers();
-  // before the other players, whose positions here are stale
-  if (_roundedSequence === incomingSequence) {
-    if (_clServermovetype !== PM_MOVETYPE_NOCLIP) {
-      pmUnroundOrigin(clientMove, from.playerstate.origin);
-    }
-    _roundedSequence = -1;
-  }
   const oldphysent = clientMove.numphysent;
   clSetSolidPlayers(cl.playerentity - 1);
   // last: a physent after them would switch them off (pmove.ts pmBind)
   clAddPortalsOfPacket();
   clReplayBegin();
 
-  // The server sends the view player's movetype with its playerinfo
+  // The server sends the view player's movetype with its playerinfo, and
+  // its box
   _clPredmovetype = _clServermovetype;
+  const viewer = predictedPlayers[cl.playerentity - 1];
+  if (viewer !== undefined) clSetPredictBox(viewer.mins, viewer.maxs);
 
   // Predict forward from acknowledged state
   let to = null;
@@ -2066,6 +2123,7 @@ export function clPredictMove(): void {
   _moverCount = 0;
   clientMove.numphysent = oldphysent;
   _clPredmovetype = PM_MOVETYPE_WALK;
+  clSetPredictBox(playerMins, playerMaxs);
 
   if (partial) {
     // no time to predict leaves _partialcmd stale: the command's own state
@@ -2166,7 +2224,6 @@ export function clSetServerState(
   hasServerState = true;
   _viewSnapshot = true;
   frame.playerstate.movertime = 0;
-  _roundedSequence = incomingSequence;
 }
 
 /** @see QW/client/cl_pred.c CL_InitPrediction */
@@ -2604,12 +2661,12 @@ export function clResetPrediction(): void {
   validsequence = 0;
   serverSequence = 0;
   hasServerState = false;
-  _roundedSequence = -1;
   clsLatency = 0;
   clDisplayping = -1;
   clLastPingRequest = 0;
   clPredtime = 0;
   _clPredmovetype = PM_MOVETYPE_WALK;
+  clSetPredictBox(playerMins, playerMaxs);
   _clServermovetype = PM_MOVETYPE_WALK;
   _viewOnLadder = false;
   _clServerteleport = 0;
@@ -2643,6 +2700,8 @@ export function clResetPrediction(): void {
   for (let i = 0; i < MAX_CLIENTS; i++) {
     const pplayer = predictedPlayers[i];
     pplayer.active = false;
+    vectorCopy(playerMins, pplayer.mins); // not the last map's box
+    vectorCopy(playerMaxs, pplayer.maxs);
     pplayer.serverSequence = -1;
     pplayer.modelindex = 0;
     pplayer.flags = 0;

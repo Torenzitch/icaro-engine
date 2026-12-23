@@ -44,11 +44,8 @@ import {
 import { vectorCopy } from "../../../sim/mathlib.ts";
 import { vParseDamage } from "../../view/view.ts";
 import { modForName } from "../../../sim/model/load.ts";
-import {
-  comEnsureFile,
-  comFileUnfetched,
-  comReleaseFile,
-} from "../../../fs/game_files.ts";
+import { comFileUnfetched, comReleaseFile } from "../../../fs/game_files.ts";
+import { comFetchThen } from "../../../fs/late_files.ts";
 import { clTeleportNote } from "../../predict/prediction.ts";
 import { clientHostCalls } from "../../host_calls.ts";
 import { clientEffects } from "../../effect_calls.ts";
@@ -270,6 +267,15 @@ export function clParseSvcStopsound(_cmd: number) {
   sStopSound(i >> 3, i & 7);
 }
 
+/**
+ * Not in C: stopsound()'s message, the entity whole and the channel a byte, as
+ * svc_sound's SND_LARGEENTITY form sends them.
+ */
+export function clParseSvcIcaroStopsound(_cmd: number) {
+  const entity = msgReadShort() & 0xFFFF;
+  sStopSound(entity, msgReadByte());
+}
+
 export function clParseSvcUpdatename(_cmd: number) {
   const i = msgReadByte();
   // Deviation: a read past the end is -1, which QuakeSpasm and Ironwail
@@ -344,6 +350,7 @@ export function clParseSvcTempEntity(_cmd: number) {
 
 export function clParseSvcSetpause(_cmd: number) {
   cl.paused = msgReadByte();
+  clState.csqcSetpause?.(cl.paused);
   if (cl.paused !== 0) {
     cdAudioPause();
   } else {
@@ -626,10 +633,13 @@ export function clParseSvcdpPrecache(_cmd: number) {
     if (comFileUnfetched(name)) {
       // unset until the file is read; the level may be gone by then
       const world = cl.modelPrecache[1];
-      comEnsureFile(name).then((found) => {
+      comFetchThen(name, (found) => {
         if (!found || cl.modelPrecache[1] !== world) return;
-        cl.modelPrecache[index] = modForName(name, false);
-        comReleaseFile(name);
+        try {
+          cl.modelPrecache[index] = modForName(name, false);
+        } finally {
+          comReleaseFile(name);
+        }
       });
     } else {
       cl.modelPrecache[index] = modForName(name, false);
@@ -638,6 +648,8 @@ export function clParseSvcdpPrecache(_cmd: number) {
     cl.particlePrecache[index] = name.toLowerCase();
     clientEffects.pscriptPrecacheEffect(name);
   } else if (kind === 2 && index < MAX_SOUNDS) {
+    // a sound in a pak not yet fetched is fetched, decoded and let go by
+    // sLoadSound; the slot holds its Sfx at once
     cl.soundPrecache[index] = sPrecacheSound(name);
   }
 }

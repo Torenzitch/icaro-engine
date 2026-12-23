@@ -33,6 +33,10 @@ import {
 import { comBlockChecksum } from "../util/mdfour.ts";
 import { vectorCopy } from "../sim/mathlib.ts";
 import { modForName } from "../sim/model/load.ts";
+import { mod_brush } from "../sim/model/types.ts";
+import type { Model } from "../sim/model/types.ts";
+import { comCatchHostError } from "../net/sizebuf.ts";
+import { svToShutdown } from "./host.ts";
 import { edClearEdict, edMaxEdicts, nomonsters } from "../vm/edict.ts";
 import { edLoadFromFile, edNewString } from "../vm/edict_text.ts";
 import { prAllocEdicts, prLoadProgs } from "../vm/progs_init.ts";
@@ -52,7 +56,7 @@ import { svLoadNav } from "./nav_graph.ts";
 import { hostTiming } from "../sim/frame_clock.ts";
 import { perfMark, perfMeasure } from "../platform/perf_marks.ts";
 import { svAddSignonBuffer, svReserveSignonSpace } from "./signon_buffer.ts";
-import { svModelIndex } from "./precache.ts";
+import { svClearBoundsPending, svModelIndex } from "./precache.ts";
 import { svAllocFatPVS, svParseSkyRoom } from "./pvs.ts";
 import { svResetPlayerModel } from "./entity_send.ts";
 import { svResetPusherMarks } from "./pusher_stop.ts";
@@ -107,6 +111,35 @@ function svCreateBaseline() {
   }
 }
 
+/**
+ * Why the map can't be played, or null when its file loads: the check of
+ * svSpawnServer's world model, made before the running level is touched, so a
+ * level change that would fail can be refused. Not in C, which finds out
+ * after the old level is gone. The model it loads stays in the cache until
+ * the next level clears it.
+ */
+export function svMapProblem(server: string): string | null {
+  const name = "maps/" + server + ".bsp";
+  let world: Model | null = null;
+  const problem = comCatchHostError(() => {
+    world = modForName(name, true);
+  });
+  if (problem !== null) return problem;
+  if (world === null || (world as Model).type !== mod_brush) {
+    return name + " is not a Quake map";
+  }
+  // the world's hulls are walked as soon as a player joins; a headnode past
+  // its tree (or a tree with no nodes) would stop the level then
+  const hulls = (world as Model).hulls;
+  for (let h = 0; h < 3; h++) {
+    const hull = hulls[h];
+    if (hull.firstclipnode >= 0 && hull.firstclipnode > hull.lastclipnode) {
+      return name + " has a bad headnode in hull " + h;
+    }
+  }
+  return null;
+}
+
 let svSpawnNotice: ((server: string) => void) | null = null;
 
 /** Web-only: called before a map loads (server_worker.ts). null stops it. */
@@ -134,6 +167,7 @@ export function svSpawnServer(server: string): void {
   // Reset cached player model index so it's re-looked-up for the new map
   svResetPlayerModel();
   svResetPusherMarks(); // not in C: the last level's pushers
+  svClearBoundsPending(); // not in C: the last level's late-model marks
   svAntilagClear(); // not in C: the last level's players
 
   // tell all connected clients that we are going to a new level
@@ -240,9 +274,14 @@ export function svSpawnServer(server: string): void {
   perfMark("sv-bsp-start");
   sv.worldmodel = modForName(sv.modelname, false);
   perfMeasure("sv-bsp", "sv-bsp-start");
-  if (!sv.worldmodel) {
-    conPrintf("Couldn't spawn server " + sv.modelname + "\n");
+  // not in C, which runs on with the model: a file of another kind, such as a
+  // Quake II map, which only warns
+  if (sv.worldmodel === null || sv.worldmodel.type !== mod_brush) {
     sv.active = false;
+    const message = "Couldn't spawn server " + sv.modelname;
+    // Not in C: clients that were told to reconnect would wait for the level
+    if (svToShutdown()) progsDeps.hostError(message);
+    conPrintf(message + "\n");
     return;
   }
 

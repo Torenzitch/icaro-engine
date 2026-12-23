@@ -23,14 +23,16 @@ export const SV_RATE_DEFAULT = 100000;
 // Not in id's C: the version Icaro's server sends. Client and server ship
 // together, so instead of Ironwail's 666/999 formats it has its own, chosen
 // for the 2021 rerelease limits:
-// - coordinates are int32 in 1/8 units (msgWriteCoord), not shorts, so
-//   positions past +-4096 don't wrap; the 1/8 grid prediction snaps to is
-//   unchanged;
-// - model indexes are shorts in svc_spawnbaseline2, svc_spawnstatic2, the
+// - coordinates are floats (msgWriteCoord), not shorts, so positions past
+//   +-4096 don't wrap and none is rounded, and angles are 16 bits
+//   (msgWriteAngle), effects a long and the active weapon whole;
+// - model indexes are shorts in the packet entity deltas (PE_MODEL) that
+//   svc_icaro_baseline and svc_icaro_static carry (since revision 20 the
+//   server sends no svc_spawnbaseline2 or svc_spawnstatic2), the
 //   svc_clientdata weapon model and svc_playerinfo (MAX_MODELS 4096), and
 //   svc_spawnstaticsound2 sends a short sound index (MAX_SOUNDS 2048);
-// - svc_spawnbaseline2 and svc_spawnstatic2 send the frame as a short
-//   (Ironwail B_LARGEFRAME) and end with an alpha byte (ENTALPHA_ENCODE);
+// - those deltas send the frame as a short (PE_FRAME2, Ironwail's
+//   B_LARGEFRAME) and an alpha byte (PE_ALPHA, ENTALPHA_ENCODE);
 // - svc_clientdata sends Ironwail's SU_EXTEND1/SU_EXTEND2 bytes, with
 //   SU_WEAPONFRAME2 and SU_WEAPONALPHA;
 // - svc_playerinfo sends the frame and weaponframe as shorts and the
@@ -108,6 +110,13 @@ export const PROTOCOL_ICARO = 1015;
 // deltas from the snapshot the client last acknowledged, the base the packet
 // entities already use: svc_serversequence names its age, PF_* and SU_* bits
 // say what differs from it (above), and a player not in a snapshot is gone.
+// Revision 23 adds PE_COLORMOD and PF_COLORMOD: an entity's `.colormod` tint.
+// Revision 24 adds PE_TAGINFO: the entity an entity is attached to.
+// Revision 25 adds PF_SIZE: a player's box (the edict's mins and maxs), so
+// the client predicts a player of any size with the hull the server moves it
+// by (docs/wiki/netplay.md).
+// Revision 26 raises MAX_CLIENTS to 24: svc_playerinfo slots go up to 23, so
+// a client of revision 25 (16 slots) can't predict itself in a slot above 15.
 export { ICARO_REVISION } from "../framing.ts";
 /** The most moves one clc_move carries: QW's three (clSendCmd) */
 export const CLC_MOVE_BACKUP = 3;
@@ -442,6 +451,10 @@ export const svc_playerinfo = 96;
 // empty state (FTEQW sv_ents.c SVFTE_EmitBaseline), in the signon
 export const svc_icaro_baseline = 100; // [short] entity, then the delta
 export const svc_icaro_static = 101; // the delta
+// stopsound()'s own message: [short] entity, [byte] channel, as svc_sound's
+// SND_LARGEENTITY form starts a sound. NetQuake's 16 (a packed short) is left
+// as QuakeC writes it with WriteShort.
+export const svc_icaro_stopsound = 105;
 
 // playerinfo flags from server (revision 21). The header is the svc, the
 // slot, a short of bits, PF_EXTEND's byte of bits 16 to 23 and PF_EXTEND2's
@@ -464,7 +477,7 @@ export const PF_VELOCITY2 = 1 << 7; // delta: [short]
 export const PF_VELOCITY3 = 1 << 8; // delta: [short]
 export const PF_WEAPONFRAME = 1 << 9; // delta: [short] (the receiver only)
 export const PF_DEAD = 1 << 10; // value: don't block movement any more
-export const PF_EFFECTS = 1 << 11; // delta: [byte]
+export const PF_EFFECTS = 1 << 11; // delta: [long]
 export const PF_MODEL = 1 << 12; // delta: [short] (default: the player model)
 export const PF_SKINNUM = 1 << 13; // delta: [byte]
 // Not in QW: delta: [byte] the player's alpha (ENTALPHA_ENCODE, default
@@ -494,9 +507,15 @@ export const PF_EXTEND2 = 1 << 23;
 // svcdp_precache names
 export const PF_TRAILEFFECT = 1 << 24;
 export const PF_EMITEFFECT = 1 << 25;
-// Bits 26 to 30 are free; 31 is kept for a third byte of bits (rule 7)
+// delta: [byte] x 3 the player's `.colormod`, as PE_COLORMOD's (default 0)
+export const PF_COLORMOD = 1 << 26;
+// delta: [float] x6 the player's mins then maxs, as the edict has them; the
+// standard box (-16 -16 -24, 16 16 32) is the default, so only a player of
+// another size sends it, and only when it changes (revision 25)
+export const PF_SIZE = 1 << 27;
+// Bits 28 to 30 are free; 31 is kept for a third byte of bits (rule 7)
 /** The PF_* bits this revision defines */
-export const PF_KNOWN = 0x03FFFFFF;
+export const PF_KNOWN = 0x0FFFFFFF;
 /** The value bits: the player's state in every message they are in */
 export const PF_STATE = PF_DEAD | PF_GIB | PF_FLY | PF_NOCLIP | PF_NOPREDICT |
   PF_TELEPORT;
@@ -632,7 +651,7 @@ export const PE_FRAME2 = 1 << 14;
 // third. The fields come after PE_FRAME2's, in this order. The server sends a
 // field only when it differs from the state the delta starts from (the
 // client's last acknowledged snapshot, or the baseline), so one that doesn't
-// change costs nothing. Bits 21 to 23 are reserved: a client that meets one
+// change costs nothing. Bit 23 is reserved: a client that meets one
 // ends the connection instead of misreading the entry.
 export const PE_EXTEND2 = 1 << 15;
 // [byte] the entity's scale (ENTSCALE_ENCODE, QuakeSpasm's U_SCALE)
@@ -648,9 +667,19 @@ export const PE_EMITEFFECT = 1 << 19;
 // [short] the pusher's stop: PUSHSTOP_NONE, PUSHSTOP_STILL, PUSHSTOP_UNCAPPED
 // or the moment it stops moving at (momentToWire), see below
 export const PE_PUSHSTOP = 1 << 20;
+// [byte] x 3: the entity's `.colormod` tint, red, green and blue, 32 for 1.0
+// (Quakespasm-Spiked's UF_COLORMOD, whose default of 32 32 32 is 0 0 0 here,
+// so an untinted entity costs nothing). See colormodEncode.
+export const PE_COLORMOD = 1 << 21;
+// [short] [byte] the entity `.tag_entity` names (0 for none) and its
+// `.tag_index` (Quakespasm-Spiked's UF_TAGINFO, with a 16-bit entity number):
+// `setattachment`. The client draws the entity at its `origin` and `angles`
+// as an offset from that entity's, whichever that is drawn as. The tag index
+// is sent but no model has tags to look up (see `clAttachEntities`).
+export const PE_TAGINFO = 1 << 22;
 /** The bits of the third byte this revision defines */
 export const PE_EXTEND2_KNOWN = PE_SCALE | PE_LERPFINISH | PE_TRAILEFFECT |
-  PE_EMITEFFECT | PE_PUSHSTOP;
+  PE_EMITEFFECT | PE_PUSHSTOP | PE_COLORMOD | PE_TAGINFO;
 
 // PE_PUSHSTOP's values. It tells prediction where a lift or a door stops. The
 // server sends it for MOVETYPE_PUSH entities (svPushStopWire, pusher_stop.ts)

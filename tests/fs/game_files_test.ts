@@ -1641,6 +1641,68 @@ Deno.test("csprogs.dat: another game module's is passed over, a game directory's
   );
 });
 
+Deno.test("csprogsGameDir: the game directory whose own content holds the program, never a stored or loose one", async () => {
+  const hud = { "csprogs.dat": "hud" };
+  const mount = async (url, userPaks, extra = []) => {
+    const files = new Map([
+      [
+        "http://h.test/icaro/pak0.pak",
+        makePak({ [GAME_MODULE_FILE]: "icaro\n" }),
+      ],
+      ["http://h.test/mine/pak0.pak", makePak(hud)],
+      ["http://h.test/other/pak0.pak", makePak(hud)],
+      ...extra,
+    ]);
+    const fs = new PakFileSystem({
+      fetchFn: listedServer(files, []),
+      userPaks,
+    });
+    await fs.addPakSequence("http://h.test/icaro/pak0.pak");
+    if (url !== null) await fs.addPakSequence(url);
+    return fs;
+  };
+  assertEqual((await mount(null, undefined)).csprogsGameDir(), null, "none");
+  assertEqual(
+    (await mount("http://h.test/mine/pak0.pak")).csprogsGameDir(),
+    "mine",
+    "the site's own pak of a game directory",
+  );
+  // an added game directory is another name, so it is not the page's
+  const fs = await mount("http://h.test/mine/pak0.pak");
+  await fs.addPakSequence("http://h.test/other/pak0.pak");
+  assertEqual(fs.csprogsGameDir(), "other", "the one added last wins, by name");
+  // the player's stored pak in the same game directory wins by name, but is stored
+  const stored = new Map([
+    ["http://h.test/mine/pak1.pak", new Blob([makePak({ "a.txt": "" })])],
+  ]);
+  assertEqual(
+    (await mount("http://h.test/mine/pak0.pak", stored)).csprogsGameDir(),
+    "mine",
+    "a stored pak that no program is in changes nothing",
+  );
+  const own = new Map([
+    [
+      "http://h.test/mine/pak0.pak",
+      new Blob([makePak({ "csprogs.dat": "evil" })]),
+    ],
+  ]);
+  assertEqual(
+    (await mount("http://h.test/mine/pak0.pak", own)).csprogsGameDir(),
+    null,
+    "the player's stored pak in the page's own directory",
+  );
+  // a loose file kept by the player
+  const looseStored = new PakFileSystem({
+    fetchFn: listedServer(
+      new Map([["http://h.test/mine/pak0.pak", makePak({ "a.txt": "" })]]),
+      [],
+    ),
+    userFiles: new Map([["http://h.test/mine/csprogs.dat", new Blob(["x"])]]),
+  });
+  await looseStored.addPakSequence("http://h.test/mine/pak0.pak");
+  assertEqual(looseStored.csprogsGameDir(), null, "a stored loose file");
+});
+
 Deno.test("PakFileSystem over HTTP: a game directory needs a pak0.pak, a listing or a progs.dat", async () => {
   const log = [];
   const files = new Map([
@@ -2527,4 +2589,79 @@ Deno.test("a stored pak's map keeps its .vis between loads: nothing fetches it a
     assertEqual(pakfs.findFile("maps/a.ent"), null, ".ent let go");
   }
   assertEqual(pakfs.findFile("maps/a.vis").size, 1, ".vis stays");
+});
+
+Deno.test("allFiles lists loose files on disk from the given folder, once, without links or paks", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "allfiles_disk_" });
+  const outside = await Deno.makeTempDir({ prefix: "allfiles_out_" });
+  const wasMod = comArgsState.comModified;
+  try {
+    await Deno.mkdir(dir + "/id1/maps/sub", { recursive: true });
+    await Deno.mkdir(dir + "/id1/data");
+    await Deno.writeFile(
+      dir + "/id1/pak0.pak",
+      makePak({ "maps/inpak.bsp": "p" }),
+    );
+    await Deno.writeTextFile(dir + "/id1/maps/B.bsp", "bb");
+    await Deno.writeTextFile(dir + "/id1/maps/a.bsp", "a");
+    await Deno.writeTextFile(dir + "/id1/maps/sub/c.bsp", "ccc");
+    await Deno.writeTextFile(dir + "/id1/maps/x.pak", "no");
+    await Deno.writeTextFile(dir + "/id1/maps/.hidden.bsp", "h");
+    await Deno.mkdir(dir + "/id1/maps/.git");
+    await Deno.writeTextFile(dir + "/id1/maps/.git/HEAD", "h");
+    await Deno.writeTextFile(dir + "/id1/data/d.txt", "d");
+    await Deno.writeTextFile(outside + "/secret.bsp", "secret");
+    await Deno.symlink(outside, dir + "/id1/maps/link", { type: "dir" });
+    await Deno.symlink(outside + "/secret.bsp", dir + "/id1/maps/s.bsp");
+
+    const fs = new PakFileSystem();
+    await fs.addPakSequence(dir + "/id1/pak0.pak");
+    const list = (disk) => {
+      const out = [];
+      fs.allFiles(
+        (name, size, gd, pack) => out.push([name, size, gd, pack]),
+        disk,
+      );
+      return out;
+    };
+    const any = () => true;
+    assertEqual(
+      list().map((e) => e[0]).join("|"),
+      "maps/inpak.bsp",
+      "no disk asked",
+    );
+    assertEqual(
+      list({ folder: "maps/", deep: true, accept: any }).map((e) => e.join(","))
+        .join("|"),
+      "maps/B.bsp,2,id1,|maps/a.bsp,1,id1,|maps/sub/c.bsp,3,id1,|maps/inpak.bsp,1,id1,pak0.pak",
+      "loose files in name order, then the pak's; none through a link, and no .pak, no dot names",
+    );
+    assertEqual(
+      list({ folder: "maps/", deep: false, accept: any }).length,
+      3,
+      "not deeper",
+    );
+    for (
+      const folder of [
+        "../",
+        "maps/../",
+        "./",
+        "/",
+        "c:/",
+        "maps\\",
+        "a//b/",
+        "maps",
+      ]
+    ) {
+      assertEqual(
+        list({ folder, deep: true, accept: any }).length,
+        1,
+        "a folder that leaves the game directory: " + folder,
+      );
+    }
+  } finally {
+    comArgsState.comModified = wasMod;
+    await Deno.remove(dir, { recursive: true });
+    await Deno.remove(outside, { recursive: true });
+  }
 });

@@ -102,7 +102,7 @@ import {
   pfCvarType,
   pfInfoadd,
   pfInfoget,
-  pfRegistercvar,
+  pfRegistercvarSaving,
 } from "../../vm/builtins/cvars.ts";
 import { pfAbort, pfFork, pfSleep } from "../../vm/thread.ts";
 import { pfCoredump, pfEprint } from "../../vm/shared_builtins.ts";
@@ -154,6 +154,7 @@ import {
   pfFindchainfloat,
   pfFindflags,
   pfFindfloat,
+  pfSetattachment,
 } from "../../vm/builtins/entities.ts";
 import {
   pfMemalloc,
@@ -173,7 +174,7 @@ import {
   pfTrailparticles,
 } from "./particles.ts";
 import { pfRunstandardplayerphysics } from "../qc_overrides.ts";
-import { svCustomstats, svServer } from "../state.ts";
+import { localClientPort, svCustomstats, svServer } from "../state.ts";
 import { svMoveToGoal } from "../monster_move.ts";
 import {
   pfChangeyaw,
@@ -480,6 +481,7 @@ export const prExtbuiltins: PrExtBuiltin[] = [
   ["tracebox", pfTracebox, 90, null], // void(vector v1, vector mins, vector maxs, vector v2, float nomonsters, entity ignore)
   ["findfloat", pfFindfloat, 98, null], // entity(entity start, .float fld, float match)
   ["copyentity", pfCopyentity, 400, null], // entity(entity from, optional entity to)
+  ["setattachment", pfSetattachment, 443, null], // void(entity ent, entity tagent, string tagname)
   ["findchain", pfFindchain, 402, null], // entity(.string fld, string match, optional .entity chain)
   ["findchainfloat", pfFindchainfloat, 403, null], // entity(.float fld, float match, optional .entity chain)
   ["findflags", pfFindflags, 449, null], // entity(entity start, .float fld, float match)
@@ -502,7 +504,7 @@ export const prExtbuiltins: PrExtBuiltin[] = [
   ["bufstr_free", sb.pfBufstrFree, 469, null], // void(float buf, float index)
   ["buf_cvarlist", sb.pfBufCvarlist, 517, null], // void(float buf, string pattern, string antipattern)
   ["bufstr_find", sb.pfBufstrFind, 537, null], // float(float buf, string match, float rule, float start, float step)
-  ["registercvar", pfRegistercvar, 93, null], // float(string name, string value)
+  ["registercvar", pfSvRegistercvar, 93, null], // float(string name, string value)
   ["instr", pc.pfInstr, 206, null], // string(string s, string sub, ...)
   ["bitshift", pc.pfBitshift, 218, null], // float(float n, float count)
   ["strcmp", pfStrncmp, 228, null], // float(string s1, string s2, ...)
@@ -706,6 +708,16 @@ export const prExtbuiltins: PrExtBuiltin[] = [
   // entity*(vector org, float rad, __out int foundcount, int sort)
   ["findradius_list", pfFindradiusList, 0, null],
 ];
+
+/**
+ * registercvar #93: the server's program is from the player's own files, and
+ * may keep a setting where a player is at this machine (single player, or a
+ * host); a dedicated room has no settings of a player's, so it makes the cvar
+ * for the run only.
+ */
+function pfSvRegistercvar(): void {
+  pfRegistercvarSaving(localClientPort.localClient().present);
+}
 
 /**
  * float(string name) builtin_find = #100: the number the builtin of that name

@@ -61,6 +61,7 @@ import {
   UFP_VIEWANGLE,
 } from "../../net/protocol/protocol_defs.ts";
 import {
+  colormodFromBytes,
   LERP_FINISH,
   LERP_MOVESTEP,
   LERP_RESETANIM,
@@ -73,7 +74,11 @@ import {
   STAT_PUNCHANGLE_X,
   STAT_VIEWHEIGHT,
 } from "../../sim/limits.ts";
-import { EntityState } from "../../sim/entity_types.ts";
+import {
+  EntityState,
+  entRestartSyncOnFrame,
+  entSyncBaseForModel,
+} from "../../sim/entity_types.ts";
 import { conDPrintf } from "../../console/print.ts";
 import {
   MSG_ANGLE_FLOAT,
@@ -338,8 +343,9 @@ function fteReadDelta(
     if ((msgReadByte() & 7) === 7) msgReadByte(); // MLS_ABSLIGHT
   }
   if ((bits & UF_TAGINFO) !== 0) {
-    fteReadEntityNum();
-    msgReadByte();
+    const tagEntity = fteReadEntityNum();
+    to.tagEntity = tagEntity > 0 && tagEntity <= 0xFFFF ? tagEntity : 0;
+    to.tagIndex = msgReadByte();
   }
   if ((bits & UF_LIGHT) !== 0) {
     for (let i = 0; i < 4; i++) msgReadShort();
@@ -354,7 +360,9 @@ function fteReadDelta(
     to.emitEffect = emit < MAX_PARTICLETYPES ? emit : 0;
   }
   if ((bits & UF_COLORMOD) !== 0) {
-    for (let i = 0; i < 3; i++) msgReadByte();
+    const r = msgReadByte();
+    const g = msgReadByte();
+    to.colormod = colormodFromBytes(r, g, msgReadByte());
   }
   if ((bits & UF_GLOW) !== 0) {
     for (let i = 0; i < 5; i++) msgReadByte();
@@ -432,6 +440,10 @@ function fteEntitiesDeltaed(): void {
     }
     ent.alpha = state.alpha;
     ent.scale = state.scale;
+    ent.colormod = state.colormod;
+    ent.tagEntity = state.tagEntity;
+    ent.tagIndex = state.tagIndex;
+    if (state.tagEntity === 0) ent.eflags = 0;
     ent.lerpflags &= ~LERP_FINISH;
     clSetEntityEffects(num, state.trailEffect, state.emitEffect);
 
@@ -446,17 +458,17 @@ function fteEntitiesDeltaed(): void {
     if (model !== ent.model) {
       ent.model = model;
       if (model !== null) {
-        ent.syncbase = model.synctype === 1 // ST_RAND
-           ?
-          (Math.random() * 0x7fff | 0) / 0x7fff :
-          0.0;
+        ent.syncbase = entSyncBaseForModel(model, cl.time);
       } else {
         forcelink = true; // hack to make null model players work
       }
       if (num <= cl.maxclients) clTranslatePlayerSkin(num - 1);
       ent.lerpflags |= LERP_RESETANIM; //johnfitz -- don't lerp animation across model changes
     }
-    ent.frame = state.frame;
+    if (ent.frame !== state.frame) {
+      ent.frame = state.frame;
+      entRestartSyncOnFrame(ent, cl.time);
+    }
 
     if (forcelink) {
       // didn't have an update last message

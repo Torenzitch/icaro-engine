@@ -45,7 +45,9 @@ import {
   keyStringToKeynum,
 } from "../../console/keys/tables.ts";
 import { keyNativeToQC, keyQCToNative } from "../../console/keys/qc.ts";
+import { PAGE_GAME_META, pageSetting } from "../../platform/page_settings.ts";
 import {
+  comCsprogsGameDir,
   comKeepModels,
   comLoadCsprogs,
   comLoadFile,
@@ -70,7 +72,8 @@ import {
   OFS_PARM7,
   OFS_RETURN,
 } from "../../vm/opcodes.ts";
-import { edFindFunction, edFindGlobal } from "../../vm/edict.ts";
+import { edFindFunction, edFindGlobal, edFree } from "../../vm/edict.ts";
+import { edPrint } from "../../vm/value_print.ts";
 import {
   prAllocClientEdicts,
   prEnableAutocvars,
@@ -108,7 +111,7 @@ import {
   prSetTempString,
   STRINGTEMP_LENGTH,
 } from "../../vm/progs_strings.ts";
-import { prEdictNum } from "../../vm/edict_mem.ts";
+import { prBuiltinEdict, prEdictNum } from "../../vm/edict_mem.ts";
 import {
   GAME_COOP,
   GAME_DEATHMATCH,
@@ -204,7 +207,11 @@ import {
   csqcNetRows,
   csqcNetSignonBegun,
 } from "./net.ts";
-import { clCSQCCommonClear, csqcCommonRows } from "./shared.ts";
+import {
+  clCSQCCommonClear,
+  clCSQCCommonSetDownloaded,
+  csqcCommonRows,
+} from "./shared.ts";
 import { csqcFileRows, csqcFilesSetDownloaded } from "./files.ts";
 import { csqcHostcacheClear, csqcHostcacheRows } from "./host_cache.ts";
 import {
@@ -266,6 +273,13 @@ const csqc = {
    * the server's code, so it is never trusted, whoever the server is
    */
   downloaded: false,
+  /**
+   * the program is the page's own game's: `csprogs.dat` of the game directory
+   * the page was built for (its `icaro-game` meta), from the site's own content
+   * and not one the player stored. Nothing the program, the server or a link
+   * can set, so key.ts may offer such a program every Escape.
+   */
+  own: false,
   parse_stuffcmd: 0,
   drawhud: 0,
   drawscores: 0,
@@ -333,6 +347,62 @@ function csqcIsTrusted(): boolean {
  */
 function pfClBreak(): void {
   conPrintf("break statement\n");
+}
+
+/**
+ * the state `setpause` last asked the server for and has no answer to (an
+ * svc_setpause, or the program going), or -1. While there is one the state to
+ * compare with is that request, not cl.paused, which lags behind it.
+ */
+let setpauseAsked = -1;
+
+/**
+ * what the program last asked of `setpause` (a call that sent nothing too), or
+ * -1: the page reads it so as never to end a pause the program wants
+ */
+let setpauseWish = -1;
+
+/** @see InWebPort.csqcPauseWish */
+export function csqcPauseWish(): number {
+  return setpauseWish;
+}
+
+/**
+ * clState.csqcSetpause: the server told the client the pause (svc_setpause).
+ * One that nothing the program asked for explains (the player's own pause
+ * key) ends the wish too, or a stale one would keep the page from ending its
+ * own pause.
+ */
+function csqcSetpauseAnswered(paused: number): void {
+  const explained = setpauseAsked !== -1;
+  setpauseAsked = -1;
+  if (explained === false && (paused !== 0 ? 1 : 0) !== setpauseWish) {
+    setpauseWish = -1;
+  }
+}
+
+/**
+ * setpause #531: (paused) pauses the game, or unpauses it. Setting the state
+ * it is in does nothing, so unlike `pause` it can't swap "menu open" and
+ * "paused". The server decides as for `pause`: a guest can't, and
+ * `pausable 0` refuses. It asks the server with the `setpause` command,
+ * which tells every client. It compares with the request still unanswered if
+ * there is one, else with the client's state, so a close, a reopen and a close
+ * are three requests, and one that was asked for isn't asked again: a refusal
+ * (a guest, `pausable 0`) is no answer, and isn't repeated each frame.
+ * Deviation: DarkPlaces pauses a local game only, and FTEQW sets an implicit
+ * pause of its own; here a program on any server asks, and a demo ignores it.
+ * @see DarkPlaces clvm_cmds.c VM_CL_setpause (DP_CSQC_SETPAUSE)
+ * @see FTEQW engine/client/pr_csqc.c PF_cl_setpause
+ */
+function pfSetpause(): void {
+  const want = prGlobalFloat(OFS_PARM0) !== 0 ? 1 : 0;
+  if (cls.demoplayback === true || cls.state !== ca_connected) return;
+  setpauseWish = want;
+  const now = setpauseAsked !== -1 ? setpauseAsked : (cl.paused !== 0 ? 1 : 0);
+  if (want === now) return;
+  setpauseAsked = want;
+  cbufAddText("setpause " + want + "\n");
 }
 
 /**
@@ -782,9 +852,11 @@ function pfClIsserver(): void {
  * The value of a serverkey, or null for one the client doesn't know:
  * constate, a few keys from what the client state holds, and the rest from
  * the serverinfo the server sent (cl.serverinfo). Deviation: Quakespasm-Spiked
- * reads deathmatch, coop, maxclients and the *csprogs keys from its
- * serverinfo too; Icaro's server sends the csprogs hash in its serverinfo
- * message instead, and maxclients isn't a serverinfo key on either.
+ * reads deathmatch, coop and the *csprogs keys from its serverinfo too;
+ * Icaro answers the first two from the client state, and its server sends
+ * the csprogs hash in its serverinfo message instead. maxclients is no
+ * serverinfo key in Quakespasm-Spiked (its server sets none), so it answers
+ * an empty string where Icaro gives the client state's.
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_cl_serverkey_internal
  */
 function csqcServerKey(key: string): string | null {
@@ -835,7 +907,7 @@ function pfClServerkeyfloat(): void {
 }
 
 /**
- * error #10. The client has no self to dump (only the world edict exists).
+ * error #10: dumps self, then the program is aborted.
  * @see WinQuake/pr_cmds.c PF_error
  */
 function pfClError(): void {
@@ -844,12 +916,14 @@ function pfClError(): void {
     prGetString(qcvm.prXfunction!.sName),
     pf.pfVarString(0),
   );
+  edPrint(prBuiltinEdict(prGlobalStruct().self));
   prHostError("Program error");
 }
 
 /**
- * objerror #11. Deviation: the client has no entity of its own to free yet,
- * so the program carries on after the message.
+ * objerror #11: dumps self and frees it, and the program carries on.
+ * Deviation: the world is kept, as remove's (self is the world in much of the
+ * program's code).
  * @see WinQuake/pr_cmds.c PF_objerror
  */
 function pfClObjerror(): void {
@@ -858,6 +932,9 @@ function pfClObjerror(): void {
     prGetString(qcvm.prXfunction!.sName),
     pf.pfVarString(0),
   );
+  const ed = prBuiltinEdict(prGlobalStruct().self);
+  edPrint(ed);
+  if (ed.index !== 0) edFree(ed);
 }
 
 // the view -- Quakespasm-Spiked pr_ext.c
@@ -1021,6 +1098,7 @@ const csqcRows: [string, Builtin, number][] = [
   ["fabs", pfMath.pfFabs, 43],
   ["cvar", pfCvars.pfCvar, 45],
   ["localcmd", pfClLocalcmd, 46],
+  ["setpause", pfSetpause, 531],
   ["vectoangles", pfMath.pfVectoangles, 51],
   ["sin", pfMath.pfSin, 60],
   ["cos", pfMath.pfCos, 61],
@@ -1216,6 +1294,22 @@ function csqcExecute(fnum: number): void {
 }
 
 /**
+ * Whether the `csprogs.dat` that wins comes from the game the page was built
+ * for: the game directory of the page's `icaro-game` meta, with the file the
+ * site serves in it. A page not built for a game (no meta), another game
+ * directory (a link's `?game=`, an added pak) and a file the player stored
+ * all answer no. The program can't change any of it, nor a server, nor a link.
+ * Used with a program loaded from the files, never a downloaded one.
+ */
+export function csqcIsPageGame(
+  doc: Document | undefined = globalThis.document,
+  dir: string | null = comCsprogsGameDir(),
+): boolean {
+  const page = pageSetting(PAGE_GAME_META, doc);
+  return page !== null && dir !== null && dir === page.toLowerCase();
+}
+
+/**
  * host.c CL_LoadCSProgs, from CL_SignonReply. Deviation: a client with no
  * renderer (the headless host, agents) loads none.
  * @see Ironwail Quake/host.c CL_LoadCSProgs
@@ -1231,8 +1325,10 @@ export function clLoadCSProgs(): void {
     return;
   }
 
-  clLoadCSProgsFrom((name) =>
-    name === "csprogs.dat" ? comLoadCsprogs() : comLoadFile(name)
+  clLoadCSProgsFrom(
+    (name) => name === "csprogs.dat" ? comLoadCsprogs() : comLoadFile(name),
+    false,
+    csqcIsPageGame(),
   );
   // a program of the server's own that this client doesn't have is fetched,
   // and replaces a HUD set it did load (as FTEQW's validate-and-download does)
@@ -1280,6 +1376,7 @@ export function clCsqcUriFrame(): void {
 export function clLoadCSProgsFrom(
   read: (filename: string) => ArrayBuffer | null,
   downloaded = false,
+  own = false,
 ): boolean {
   clShutdownCSProgs();
   if (csqcCanCall() === false) return false;
@@ -1289,6 +1386,7 @@ export function clLoadCSProgsFrom(
     // only a progs with CSQC_DrawHud is of use: else it is a (misnamed)
     // server progs, or a full csqc one, which isn't supported
     let data = read("csprogs.dat");
+    let file = "csprogs.dat";
     // (a program the server's own, with CSQC_UpdateView, needs no DrawHud:
     // as in Quakespasm-Spiked, whose own HUD it is)
     let usable = prLoadClientProgs(data, "csprogs.dat") &&
@@ -1297,6 +1395,7 @@ export function clLoadCSProgsFrom(
         (csqcFunction("CSQC_UpdateView") !== 0 && csqcIsFull(data!)));
     if (usable === false) {
       data = read("progs.dat");
+      file = "progs.dat";
       usable = prLoadClientProgs(data, "progs.dat") &&
         csqcFunction("CSQC_DrawHud") !== 0;
     }
@@ -1315,6 +1414,7 @@ export function clLoadCSProgsFrom(
     // own server: it never runs the player's commands
     csqc.downloaded = downloaded;
     csqc.trusted = downloaded === false && clStuffTextIsLocal();
+    csqc.own = own && downloaded === false && file === "csprogs.dat";
     csqc.full = csqcIsFull(data!);
     csqcDraw.drawClearCachePicQC();
     csqcInitBuiltins();
@@ -1356,6 +1456,8 @@ export function clLoadCSProgsFrom(
     csqcDeltaLoad(csqc.full);
     const programHash = comBlockChecksum(new Uint8Array(data!));
     csqcUriLoad(csqcFunction, downloaded, programHash, csqcExecute);
+    // a downloaded program may save no cvar (registercvar)
+    clCSQCCommonSetDownloaded(downloaded);
     // a downloaded program writes only under data/csqc/<hash>/, with a quota
     csqcFilesSetDownloaded(
       downloaded ? (programHash >>> 0).toString(16) : null,
@@ -1490,6 +1592,8 @@ function clClearCSProgs(): void {
   scenePolyClear();
   csqcTargetClear();
   csqcFontClear();
+  setpauseAsked = -1;
+  setpauseWish = -1;
   clFrame.vrbaseknown = false;
   for (const name of csqc.commands) cmdRemoveCommand(name);
   csqc.commands.length = 0;
@@ -1497,6 +1601,7 @@ function clClearCSProgs(): void {
   csqc.held.length = 0;
   csqc.trusted = false;
   csqc.downloaded = false;
+  csqc.own = false;
   csqc.drawhud = csqc.drawscores = csqc.shutdown = 0;
   csqc.updateview = csqc.updateviewloading = 0;
   csqc.consolecommand = csqc.parse_print = csqc.parse_centerprint = 0;
@@ -1538,11 +1643,13 @@ function csqcSetHooks(): void {
   clState.csqcDeltaUpdate = csqc.full ? csqcDeltaUpdateHook : null;
   clState.csqcDeltaEnd = csqc.full ? csqcDeltaEndHook : null;
   clState.csqcParseEvent = csqcNet.parseEvent !== 0 ? csqcParseEventHook : null;
+  clState.csqcSetpause = csqc.active ? csqcSetpauseAnswered : null;
   clState.csqcParseTempEntity = csqcNet.parseTempEntity !== 0 ?
     csqcParseTempEntityHook :
     null;
   clState.csqcUpdateView = csqc.updateview !== 0 ? csqcUpdateView : null;
   keyState.csqcKeyHook = csqc.inputevent !== 0 ? csqcKeyEvent : null;
+  keyState.csqcKeyOwn = csqc.inputevent !== 0 && csqc.own;
 }
 
 /**
@@ -1582,10 +1689,10 @@ function csqcDeltaStartHook(): void {
 
 /**
  * clState.csqcDeltaUpdate: whether the program's `deltalisten` listener draws
- * the engine's entity, so the engine does not
+ * the engine's entity (DELTA_TAKEN), so the engine does not
  */
-function csqcDeltaUpdateHook(ent: Entity, entnum: number): boolean {
-  if (csqcDeltaActive() === false || csqcCanCall() === false) return false;
+function csqcDeltaUpdateHook(ent: Entity, entnum: number): number {
+  if (csqcDeltaActive() === false || csqcCanCall() === false) return 0;
   prSwitchQCVM(clQcvm);
   try {
     return csqcDeltaUpdate(ent, entnum);

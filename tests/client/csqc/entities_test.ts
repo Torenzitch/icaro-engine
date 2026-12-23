@@ -60,7 +60,7 @@ import {
   CONTENTS_EMPTY,
   CONTENTS_SOLID,
 } from "../../../src/sim/model/bspfile.ts";
-import { mod_brush } from "../../../src/sim/model/types.ts";
+import { mod_alias, mod_brush } from "../../../src/sim/model/types.ts";
 import { PROGHEADER_CRC } from "../../../src/vm/progdefs.ts";
 import {
   ev_float,
@@ -140,6 +140,7 @@ const F = {
   num: 118,
   frame3: 119,
   lerpfrac3: 120,
+  colormod: 121, // a vector: 121 to 123
 };
 
 /** Loads a program with the fields of F, `touched` and `predraw_skip` */
@@ -164,6 +165,7 @@ function load() {
   w.field("predraw", ev_function, F.predraw);
   w.field("tag_entity", 4, F.tag_entity);
   w.field("tag", ev_string, F.tag);
+  w.field("colormod", 3, F.colormod);
   w.field("num", ev_float, F.num);
   w.function("CSQC_DrawHud", {}, () => [[OP_DONE]]);
   const skip = w.function("predraw_skip", {}, () => [[OP_RETURN, w.float(1)]]);
@@ -266,6 +268,13 @@ Deno.test("csqc models: the server's list first, then the program's own, negated
     const e = spawn();
     bi(N.setmodelindex, ref(e), i);
     assertEqual(e.v.modelindex, i);
+    // the server's setmodel box: +/-16 for an alias model, real bounds only
+    // under sv_gameplayfix_setmodelrealbox
+    const mod = inVM(() => csqcModel(i));
+    if (mod.type === mod_alias) {
+      assertEqual(Array.from(e.v.mins).join(), "-16,-16,-16", "alias box");
+      assertEqual(Array.from(e.v.maxs).join(), "16,16,16", "alias box");
+    }
     assertEqual(bi(N.modelnameforindex, i).s, name);
     assertEqual(inVM(() => prGetString(e.v.model)), name);
     bi(N.setmodelindex, ref(e), 99999);
@@ -620,6 +629,9 @@ Deno.test("csqc scene: addentities offers the engine's entities, then the edicts
       e.v.angles.set([0, 90, 0]);
       e._floatView[F.drawmask] = 1;
       e._floatView[F.alpha] = 0.5;
+      e._floatView[F.colormod] = 0.5;
+      e._floatView[F.colormod + 1] = 1;
+      e._floatView[F.colormod + 2] = 2;
       e._floatView[F.frame2] = 4;
       e._floatView[F.lerpfrac] = 1.5;
       e._floatView[F.renderflags] = RF_VIEWMODEL;
@@ -642,6 +654,7 @@ Deno.test("csqc scene: addentities offers the engine's entities, then the edicts
       assertEqual(ent.frame2, 4);
       assertEqual(ent.lerpfrac, 1, "lerpfrac is clamped");
       assertEqual(ent.alpha, entAlphaEncode(0.5));
+      assertEqual(ent.colormod, 16 | (32 << 8) | (64 << 16), "colormod");
       assertEqual(ent.eflags, EFLAGS_VIEWMODEL);
       assert((ent.lerpflags & LERP_EXPLICIT) !== 0);
 
@@ -726,7 +739,7 @@ Deno.test("csqc scene: an attached entity is offset in its parent's axes", () =>
       // the parent faces +y: the child's forward offset is along it
       assert(Math.abs(ent.origin[0] - 100) < 1e-3, "x " + ent.origin[0]);
       assert(Math.abs(ent.origin[1] - 10) < 1e-3, "y " + ent.origin[1]);
-      assertEqual(ent.angles[1], 100, "the angles add");
+      assert(Math.abs(ent.angles[1] - 100) < 1e-3, "the angles compose");
     })
   ));
 

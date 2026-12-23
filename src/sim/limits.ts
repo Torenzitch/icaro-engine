@@ -2,6 +2,10 @@
 // Core engine limits and entity encoding. Imports nothing from the renderer or game layer so both
 // core and dedicated servers can import it without pulling in Three.js or gl_*.
 
+import {
+  BROWSER_HOST_MAX_PLAYERS,
+  ROOM_MAX_PLAYERS,
+} from "../platform/player_limits.ts";
 import { CONTENTS_CLIP, CONTENTS_SOLID } from "./model/bspfile.ts";
 
 export const VERSION = 1.09;
@@ -80,7 +84,10 @@ export const MAX_DATAGRAM_ID = 1024;
 // per-level limits (Ironwail's limits for the 2021 rerelease maps)
 export const MIN_EDICTS = 256; // johnfitz -- lowest allowed value for max_edicts cvar
 export const MAX_EDICTS = 32000; // johnfitz -- highest allowed value for max_edicts cvar
+/** Light styles in a savegame's fixed lines, and the ones demos and protocol 999 hold */
 export const MAX_LIGHTSTYLES = 64;
+/** Light styles the server holds and sends: svc_lightstyle's byte, as in the client's MAX_CL_LIGHTSTYLES */
+export const MAX_SV_LIGHTSTYLES = 256;
 export const MAX_MODELS = 4096; // johnfitz -- was 256
 /** @see Quakespasm-Spiked Quake/quakedef.h MAX_PARTICLETYPES */
 export const MAX_PARTICLETYPES = 2048;
@@ -94,10 +101,12 @@ export const MAX_SOUNDS = 2048; // johnfitz -- was 256
  */
 export const MAX_SCOREBOARD = 255;
 /**
- * Players this server hosts
+ * Players a dedicated room hosts (id's limit is 16).
  * @see WinQuake/quakedef.h MAX_SCOREBOARD
  */
-export const MAX_SERVER_CLIENTS = 16;
+export const MAX_SERVER_CLIENTS = ROOM_MAX_PLAYERS;
+/** Players a room hosted in a browser holds: see BROWSER_HOST_MAX_PLAYERS */
+export const MAX_BROWSER_HOST_CLIENTS = BROWSER_HOST_MAX_PLAYERS;
 export const MAX_SCOREBOARDNAME = 32;
 
 export const SAVEGAME_COMMENT_LENGTH = 39;
@@ -246,3 +255,43 @@ export const LERP_EXPLICIT = 1 << 5;
  */
 export const EFLAGS_VIEWMODEL = 4;
 export const EFLAGS_EXTERIORMODEL = 8;
+
+// Entity tints (`.colormod`), as PE_COLORMOD carries them
+
+/** A colormod byte of 1.0, as Quakespasm-Spiked's netstate.colormod has it */
+export const COLORMOD_ONE = 32;
+
+/**
+ * An entity's `.colormod` vector as the packed tint EntityState.colormod
+ * holds: red, green and blue bytes (value * 32, truncated as Quakespasm-Spiked's
+ * sv_main.c does, to 255 at most), red lowest. 0 is untinted: a zero vector,
+ * which Quakespasm-Spiked also reads as no tint, and a vector of 1 1 1. A tint
+ * whose bytes all truncate to 0 is black, not untinted, so it packs as a red
+ * byte of 1 (nearly black), as 0 is taken.
+ */
+export function colormodEncode(r: number, g: number, b: number): number {
+  if (r === 0 && g === 0 && b === 0) return 0;
+  const rb = colormodByte(r);
+  const gb = colormodByte(g);
+  const bb = colormodByte(b);
+  if (rb === COLORMOD_ONE && gb === COLORMOD_ONE && bb === COLORMOD_ONE) {
+    return 0;
+  }
+  return (rb | (gb << 8) | (bb << 16)) || 1;
+}
+
+/** The packed tint of three bytes as a Quakespasm-Spiked netstate holds them */
+export function colormodFromBytes(r: number, g: number, b: number): number {
+  if (r === COLORMOD_ONE && g === COLORMOD_ONE && b === COLORMOD_ONE) return 0;
+  return ((r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)) || 1;
+}
+
+function colormodByte(v: number): number {
+  const n = Math.trunc(v * COLORMOD_ONE);
+  return n >= 255 ? 255 : n > 0 ? n : 0; // NaN is 0
+}
+
+/** The tint's channel `k` (0 red, 1 green, 2 blue) as a multiplier, 1 for none */
+export function colormodChannel(packed: number, k: number): number {
+  return packed === 0 ? 1 : ((packed >> (8 * k)) & 0xFF) / COLORMOD_ONE;
+}

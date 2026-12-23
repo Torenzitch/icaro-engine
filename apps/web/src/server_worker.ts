@@ -37,10 +37,12 @@ import {
   cvarCreate,
   cvarFindVar,
   cvarSet,
+  cvarSetCallback,
   cvarSetChangeListener,
   cvarVariableValue,
 } from "../../../src/console/cvar.ts";
 import { type Cvar } from "../../../src/console/cvar_registry.ts";
+import { max_edicts } from "../../../src/vm/edict.ts";
 import { sys_ticrate } from "../../../src/sim/rules_cvars.ts";
 import { hostInit } from "../../../src/host/startup.ts";
 import { hostShutdownServer } from "../../../src/host/abort.ts";
@@ -249,6 +251,10 @@ async function start(init: SWInit): Promise<void> {
     { startupConfigs: false },
   );
 
+  // The page prints the max_edicts notice when it sets the cvar; the page's
+  // value is mirrored here, which would print it a second time.
+  cvarSetCallback(max_edicts, null);
+
   // After hostInit, which installs the console's own
   conSetPrintFunctions(printf, dprintf);
   cvarSetChangeListener(cvarChanged);
@@ -366,7 +372,16 @@ function changelevelFetch(filename: string): Promise<boolean> {
 
 function cvarChanged(variable: Cvar): void {
   if (mirroring === false) {
-    post({ t: "cvar", name: variable.name, value: variable.string });
+    post(
+      variable.program === true && variable.defaultString !== null ?
+        {
+          t: "cvar",
+          name: variable.name,
+          value: variable.string,
+          def: variable.defaultString,
+        } :
+        { t: "cvar", name: variable.name, value: variable.string },
+    );
   }
 }
 

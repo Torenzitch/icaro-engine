@@ -47,7 +47,7 @@ much less than those engines do.
   stack, `memalloc` heap and threads, and what its builtins keep in
   `Qcvm.builtinState`, which is open files and the folder rule, searches, string
   buffers and hash tables (FTEQW's table 0 is kept when the server loads the next
-  map's progs, and goes when the program unloads), and JSON trees. Handles and their caps (256 files, 16 searches) are per
+  map's progs, and goes when the program unloads; a loaded save replaces it with the save's), and JSON trees. Handles and their caps (256 files, 16 searches) are per
   machine. `prClearProgs` is the one unload, as Ironwail's and Quakespasm-Spiked's
   `PR_ClearProgs` with `PR_ShutdownExtensions`: it saves open files as `fclose`
   does and frees the rest. `prLoadProgs`, a client program's unload, `hostError` and
@@ -89,7 +89,42 @@ the menu.
 In the game, `CSQC_InputEvent` sees an Escape press first, as in FTEQW, so a program can
 close a screen of its own with it; returning true keeps the menu shut. It never sees
 Shift+Escape, and a second Escape in a row, with no other key pressed between, always
-opens the menu, so a program can't keep a player on touch or a gamepad out of it.
+opens the menu, so a program can't keep a player on touch or a gamepad out of it. One
+program is offered every Escape, so that a menu of its own can open and close on it: the
+`csprogs.dat` of the game the page was built for (the page's `icaro-game` meta), as the
+site serves it. A program from a server or a room, one sent over the connection, one from
+a game directory a link's `?game=` or an added pak names, or from a file the player
+stored, keeps the rule above. The engine decides this from where the file was read
+(`csprogsGameDir`), and nothing the program, a server or a link sets can change it. A
+program that declines an Escape still gets the engine's menu, and Shift+Escape is always
+the console's.
+
+A program that holds the cursor (`setcursormode(TRUE)`) has a screen of its own up, so the
+engine sends it no Escape of its own: not when the pointer lock is lost, which the
+program's own request causes, and not when the page is hidden. Hiding a single-player
+game over such a screen pauses it with `setpause` instead (so it can't unpause a game the
+program had paused), with no menu of the engine's over the program's, and the pause the
+page took ends in the frame after the player's first key, click, touch or gamepad press
+after they come back, so the program has heard that input first. The page remembers what
+the program last asked of `setpause` (a call that changed nothing too), and never takes a
+pause when the program wants one, nor ends one then: a program that asks for its own
+pause while the page's is on keeps it, and one that asks for none ends it. A pause the
+player ends with the pause key makes a wish that contradicts it stale, and it is dropped,
+as it is when the program unloads or the level changes. With `pausable 0` the server
+refuses the page's pause as it does the program's, so the hidden game isn't paused.
+
+`setpause(paused)` (#531, `DP_CSQC_SETPAUSE`) pauses or unpauses the game. Unlike the
+`pause` command it sets the state, so asking twice, or for the state the game is in, does
+nothing, and a program that opens a menu can't swap "menu open" and "paused" with a lost
+or doubled command. It sends the `setpause <0|1>` command, so the server's rules apply
+as to `pause`: a guest can't pause, `pausable 0` refuses, and a pause tells every client
+(`svc_setpause`). It compares with the request not yet answered if there is one, else
+with the client's state, which lags behind a request: so open, close and open again
+before any answer sends 1, 0 and 1, and a state already asked for isn't asked again, so a
+refusal isn't repeated each frame. The server's answer, a level change and the program
+going end the request. A demo ignores it. A `pause` the player
+types still toggles. DarkPlaces pauses a local game only and FTEQW sets an implicit
+pause of its own; here a program on any server asks and the server decides.
 
 ### Clicks and taps
 
@@ -128,6 +163,8 @@ ammo, keys or a score.
    `fteqcc -Tid -O1`. The first line of `defs.qc` turns off its warning Q208
    ("system defs not recognised"): a client program declares only the globals it
    uses, so the compiler's CRC check of the system defs never matches.
+   In QuakeC `=` binds tighter than `&&` and `||`, and FTEQCC gives no
+   warning: write `x = (a && b);`.
 3. Put `csprogs.dat` in your game's folder or its pak, beside `progs.dat`. It
    is read when a level loads. A guest who has none, or another one, gets the
    host's over the connection.
@@ -172,19 +209,20 @@ empty cell means that it doesn't apply there.
 | id's, and Ironwail's extensions | id, IW | done | done |
 | Strings, cvars, maths, files (`FRIK_FILE`), memory | QSS | done | done |
 | `spawnfunc_<classname>`, `.button3` to `.button8`, `.movement`, `EndFrame` | QSS, FTE | done | |
-| `sleep`, `fork`, `abort` | FTE | done | done |
+| `sleep`, `fork`, `abort`; a server save keeps the waiting threads of the same program ([saves](server.md#what-a-save-keeps-of-the-programs-own-data)) | FTE | done | done |
 | `clientstat`, `globalstat` | IW, QSS, FTE | done | |
 | `infokey`, `multicast` | QSS, FTE | done | missing |
 | Reading a map's surfaces (`getsurface*`) | QSS, FTE | done | missing |
 | Scripted particles, rain and snow | QSS, FTE | done | done |
 | `tracebox`, `findfloat`, `findchain`, `findflags`, `copyentity`; the server's `tracebox` isn't lag compensated, unlike `traceline`, so a mod that uses it for hitscan or melee registers hits online differently (owner, 21 December 2026, to match QSS) | QSS, FTE | done | done |
-| String buffers (`buf_*`), hash tables (`hash_*`), `json_*` | QSS, FTE | done | done |
+| String buffers (`buf_*`), hash tables (`hash_*`), `json_*`; a server save keeps the buffers and tables, table 0 included, all of them, not only those a program flags as FTEQW does ([saves](server.md#what-a-save-keeps-of-the-programs-own-data)) | QSS, FTE | done | done |
 | `whichpack`, `search_*`; renaming, copying and removing files | QSS, FTE | done | done |
 | `te_*` effects, besides rain and snow | QSS, FTE | done | partial |
-| `registercvar`, `checkbuiltin`, `builtin_find`, `digest_hex`, `calltimeofday` | QSS, FTE | done | done |
+| `registercvar`, `checkbuiltin`, `builtin_find`, `digest_hex`, `calltimeofday` | QSS, FTE | done | done | the saved flag (`1<<5`, FTEQW's `CVAR_ARCHIVE`) keeps a player's own program's setting: see Keeping a setting. The other DarkPlaces flags (cheat `1<<4`, serverinfo `1<<8`, userinfo `1<<9`, nounsafeexpand `1<<11`) are ignored, without FTEQW's warning for an unknown one |
 | `uri_get` and `uri_post` | FTE | missing | done |
 | `instr`, `strtrim`, `crc16`, `uri_escape`, `bitshift` | QSS, FTE | done | done |
 | `checkpvs`, `getmodelindex`, `stopsound` | QSS, FTE | done | done |
+| `precache_model` and `precache_sound` during play (`DP_SV_PRECACHEANYTIME`): the name is numbered, and each client told with `svcdp_precache`, also one that joins later or loads a save; a file the server has yet to fetch loads when it arrives, and a full list refuses the name during play (a precache gives 0 and a warning, and `setmodel` with a name that isn't numbered gives model 0 and a warning) instead of ending the map; while the map loads both are still errors. A demo being recorded keeps only the lists it began with: a late model or sound is invisible or silent on playback | QSS, DP | done | |
 | The `GameCommand` entry point | QSS | missing | done |
 | Skeletons (`skel_*`) | FTE | missing | partial |
 | `findradius_list`; its list lasts only until about 256 temporary strings later | FTE | done | missing |
@@ -207,9 +245,8 @@ their origin isn't solid.
 Also missing from the server:
 
 - `traceline`'s extra flags and forms; it takes id's four arguments.
-- Loading a model or sound that the map didn't, during play. One already loaded works,
-  and a new one ends the map.
 - `WritePicture` and the `SV_PausedTic` hook.
+- `setpause` (#531, DarkPlaces and FTEQW have it in a server program too).
 - `sv_gameplayfix_random` (IW): `random()` can return 0, which Ironwail's never does.
 
 MenuQC, where a mod writes its own menus in `menu.dat` (QSS, FTE), is **not planned**:
@@ -219,6 +256,40 @@ it doesn't serve link-shared multiplayer web games (owner, 21 December 2026).
 to many that mostly work, such as `DP_QC_TOKENIZE_CONSOLE`. More of the client's names
 (`FTE_CSQC_*`, `DP_CSQC_*`) wait for someone to check each one's whole promise.
 `FTE_INFOBLOBS` would need an addition to the protocol.
+
+`setattachment` (#443), `.tag_entity` and `.tag_index` work in the server's program and the
+client's: the child's `origin` and `angles` are an offset from the parent's, and the client puts
+it there ([client](client.md)). The tag name is not looked up, so `DP_GFX_QUAKE3MODELTAGS` is
+not offered; the server's program needs the two fields declared (`.entity tag_entity;
+.float tag_index;`).
+
+### Keeping a setting
+
+`registercvar("my_option", "1", 32)` makes a cvar whose value the player's
+browser keeps: the third argument is DarkPlaces' saved flag (`1<<5`). The next
+time the program registers the name, the cvar has the kept value, and
+`reset my_option` brings back the `"1"` it registered. A value is kept per
+game directory, when the player's own `cvar_set` or the console changes it.
+
+- Only a program from the player's own files may do it: the server's program
+  where a player is at the machine (single player, or hosting a room), and a
+  client program loaded from the player's files. A client program downloaded from
+  a server, and the server's program on a dedicated room (which has no settings
+  of a player's), get an ordinary cvar that lives for the run, and read nothing.
+- The name takes letters, digits, `_`, `.` and `-`, up to 64; any other name
+  makes an unsaved cvar. Up to 64 saved cvars are alive at once, 256 values are
+  kept in all, and a value over 1024 characters isn't kept.
+- It is kept apart from the engine's cvars and the other settings (under keys of
+  its own, not in `config.cfg`), so a name that an engine cvar takes later
+  doesn't read it. A change a remote server's `stuffcmd` makes is never kept.
+- A server in a Worker keeps the value in the page's settings, as it does a save.
+  The Worker tells the page of the cvar, with its registered value, so the console
+  reaches it and `reset` restores that value.
+- A client program changes its own cvar with `cvar_set` only where the server is the
+  player's own (single player, or a room they host). On someone else's server
+  `cvar_set` goes through the same filter as a `stuffcmd` (Ironwail's rule), which
+  refuses a cvar the server may not set, so the program's cvar is neither changed nor
+  kept; the console still changes it.
 
 ### Portals
 
@@ -256,7 +327,7 @@ alone, so a portal entity follows this contract (`src/sim/portal_pair.ts`,
   from 2 units in front of it).
 - **Texels:** opaque ones show the far side, transparent ones (palette 255) the
   wall. Where no view is drawn the sprite is the flat fill.
-- **Angles travel as bytes** (1.4°): faces at multiples of 90° are exact.
+- **Angles travel as 16 bits** (about 0.005°): faces at multiples of 90° are exact.
 - **Never the player's `.owner`:** traces skip an entity's owner and what it owns,
   so the player couldn't use their own portals.
 - A client program that adds portal entities itself keeps the model, `skin`,
@@ -270,16 +341,16 @@ full and draws its own view.
 
 | Area | Status | Not there yet |
 | --- | --- | --- |
-| HUD, console, print, damage and key hooks | done | `setpause`, `keynumtostring_omgwtf`, the `_menu` forms, the `vid_conwidth` and `vid_conheight` variables |
+| HUD, console, print, damage and key hooks | done | `keynumtostring_omgwtf`, the `_menu` forms, the `vid_conwidth` and `vid_conheight` variables |
 | Drawing the view (`CSQC_UpdateView`), up to four views a frame | partial | a skyroom outside what the server sends shows nothing; only the first view in VR |
-| Its own entities and models | partial | `colormod`, `RF_DEPTHHACK`, `RF_ADDITIVE`, `RF_USEAXIS`, `RF_NOSHADOW`; tags (`gettagindex`, `gettaginfo`, `rotatevectorsbytag`); `pushmove`, `getlight`, `frameforname`, `loadfromdata`; colliding with the server's entities |
+| Its own entities and models | partial | `RF_DEPTHHACK`, `RF_ADDITIVE`, `RF_USEAXIS`, `RF_NOSHADOW`; tags (`gettagindex`, `gettaginfo`, `rotatevectorsbytag`); `pushmove`, `getlight`, `frameforname`, `loadfromdata`; colliding with the server's entities |
 | Entities the server sends it (`SendEntity`, `CSQC_Ent_Update`), and messages both ways | done | `CSQC_Event`, and `F`, `I` and `U` in `sendevent` |
-| Watching the engine's entities (`deltalisten`, `getentity`) | partial | solidity, speed, glow and tags; turning off the engine's lights and trails |
+| Watching the engine's entities (`deltalisten`, `getentity`) | partial | solidity, speed, glow and tags; `RSES_NOLIGHTS` is ignored (FTEQW never reads it) |
 | Sound, lights and particles | partial | DarkPlaces' particle spawner, `adddecal`, `boxparticles`, `getsoundtime`, `getchannellevel`, `soundupdate`, `getsoundindex`, `soundnameforindex`, `particleeffectquery`, `effect`, and `te_*` such as `te_blood`, `te_explosionrgb`, `te_bloodshower` and `te_particlecube` |
 | Input and player movement | partial | `getmousepos`, `setmousepos`, `input_cursor_*`, `input_clienttime`, gyro and VR input, the `pmove_*` and `movevar_*` variables, rumble |
 | Polygons, lines and turned pictures | partial | repeating textures, `addtrisoup_simple`, DarkPlaces' guess between 2D and 3D |
 | Drawing into textures | partial | 2D, depth (`VF_RT_DEPTH`), more colours, `VF_RT_SOURCECOLOUR`, `VF_RT_RIPPLE`, cube maps, `r_uploadimage`, `r_readimage`, VR |
-| Fonts (`loadfont`) | partial | `scale=`, `outline=`, `blur=`, `voffset=`, `drawfontscale`, font maps, the system's fonts, a font in a loose file |
+| Fonts (`loadfont`) | partial | `scale=`, `outline=`, `blur=`, `voffset=`, `drawfontscale`, font maps, the system's fonts |
 | Custom skins, and light for an entity | partial | `compose`, `geomset`, `qwskin`, `h2class`, models of several surfaces, the light's direction |
 | Skeletons | partial | ragdolls, `skel_mmap`, the `_ptr` forms, so `FTE_CSQC_SKELETONOBJECTS` isn't offered |
 | `sendpacket` to the server | done | it goes over the game's connection, to that server only |
@@ -325,7 +396,7 @@ scripts and debugger. `js_run_script` is refused.
   player can recover from; id's quits.
 - `remove` refuses the world and players, as FTEQW's does.
 - `traceline` takes a position that isn't a number as 0, and `lightstyle` ignores a
-  style that is out of range, as in QuakeSpasm.
+  style past 255 (Quakespasm-Spiked takes 1024; id and QuakeSpasm 64). Demos keep 64.
 - `clientstat` refuses strings, as Ironwail and Quakespasm-Spiked do, though Arcane Dimensions asks for
   them.
 - A `cmd` that a client program sends while joining waits until the player is in the

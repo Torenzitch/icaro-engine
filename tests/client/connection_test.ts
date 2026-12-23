@@ -4,7 +4,11 @@
 import { assert, assertEqual, assertNear } from "../support/assert.ts";
 import { openSocket, useSockets } from "../support/net_sockets.ts";
 import { hostTiming } from "../../src/sim/frame_clock.ts";
-import { clState } from "../../src/client/client_state.ts";
+import {
+  clState,
+  DELTA_NOTRAILS,
+  DELTA_TAKEN,
+} from "../../src/client/client_state.ts";
 import { msgState } from "../../src/net/msg_read.ts";
 
 await import("../support/server_calls.ts");
@@ -459,6 +463,23 @@ Deno.test("a slot whose entity left the packet is emptied", () => {
   });
 });
 
+Deno.test("an ST_FRAMETIME model restarts its animation at a new frame or model", () => {
+  withPacketClient(() => {
+    snapshot(1, 0);
+    clRelinkEntities();
+    assertEqual(clEntities[2].syncbase, -cl.time, "starts with its model");
+    const started = clEntities[2].syncbase;
+    snapshot(2, 10);
+    clRelinkEntities();
+    assertEqual(clEntities[2].syncbase, started, "same frame, same start");
+    snapshot(3, 20);
+    clGetEntityFrame(3).packetEntities.frame[0] = 5;
+    clRelinkEntities();
+    assertEqual(clEntities[2].frame, 5);
+    assertEqual(clEntities[2].syncbase, -cl.time, "a new frame restarts it");
+  }, { model: { name: "progs/a.iqm", flags: 0, synctype: 2 } });
+});
+
 Deno.test("a sprite keeps its random phase until its model changes", () => {
   withPacketClient(() => {
     const { LERP_RESETANIM } = limits;
@@ -627,27 +648,63 @@ Deno.test("an FTE delta's trail and emit effects are drawn on the NetQuake path"
   }, rocket);
 });
 
-Deno.test("deltalisten takes a NetQuake entity after its lights, before its trail", () => {
+Deno.test("deltalisten takes a NetQuake entity before its lights and keeps its trail unless RSES_NOTRAILS", () => {
   const rocket = { name: "progs/missile.mdl", flags: 1, synctype: 0 };
-  withNqEntity((ent) => {
-    const offered = [];
-    let rockets = 0;
-    cl_frame.clParticles.rocketTrail = () => rockets++;
-    clState.csqcDeltaUpdate = (_e, num) => (offered.push(num), true);
-    ent.effects = 0x0008; // EF_DIMLIGHT
-    clRelinkEntities();
-    assertEqual(offered.join(), "3", "offered");
-    const dl = light3();
-    assert(dl !== undefined, "the dim light is spawned");
-    assertNear(
-      dl.die,
-      cl.time + 0.001,
-      1e-6,
-      "the dim light, not the rocket's",
-    );
-    assertEqual(rockets, 0, "no trail");
-    assertEqual(clState.clNumvisedicts, 0, "the program draws it");
-  }, rocket);
+  // [what the hook answers, lights, rocket trails, entities drawn]
+  const cases = [
+    [0, 1, 1, 1], // not taken: as before, the dim light, trail and rocket light
+    [DELTA_TAKEN, 0, 1, 0], // taken: no engine lights, the trail stays
+    [DELTA_TAKEN | DELTA_NOTRAILS, 0, 0, 0],
+  ];
+  for (const [answer, lights, trails, drawn] of cases) {
+    withNqEntity((ent) => {
+      const offered = [];
+      let rockets = 0;
+      cl_frame.clParticles.rocketTrail = () => rockets++;
+      clState.csqcDeltaUpdate = (_e, num) => (offered.push(num), answer);
+      ent.effects = 0x0008; // EF_DIMLIGHT
+      clRelinkEntities();
+      assertEqual(offered.join(), "3", "offered");
+      const dl = light3();
+      assertEqual(dl !== undefined, lights === 1, "a light for " + answer);
+      if (lights === 1) {
+        // the rocket's own light (radius 200) is the last one set
+        assertEqual(dl.radius, 200, "the rocket's light, as before");
+      }
+      assertEqual(rockets, trails, "trail for " + answer);
+      assertEqual(clState.clNumvisedicts, drawn, "drawn for " + answer);
+    }, rocket);
+  }
+});
+
+Deno.test("deltalisten takes a packet entity before its lights and keeps its trail unless RSES_NOTRAILS", () => {
+  const rocket = { name: "progs/missile.mdl", flags: 1, synctype: 0 };
+  const hook = clState.csqcDeltaUpdate;
+  const rocketTrail = cl_frame.clParticles.rocketTrail;
+  const cases = [
+    [0, 1, 1],
+    [DELTA_TAKEN, 0, 1],
+    [DELTA_TAKEN | DELTA_NOTRAILS, 0, 0],
+  ];
+  try {
+    for (const [answer, lights, trails] of cases) {
+      withPacketClient(() => {
+        for (const dl of clientSession.clDlights) dl.die = 0;
+        let rockets = 0;
+        cl_frame.clParticles.rocketTrail = () => rockets++;
+        clState.csqcDeltaUpdate = () => answer;
+        snapshot(1, 0);
+        clGetEntityFrame(1).packetEntities.effects[1] = 0x0008;
+        clRelinkEntities();
+        assertEqual(light3() !== undefined, lights === 1, "light " + answer);
+        // both packet entities have the rocket model
+        assertEqual(rockets, trails * 2, "trail " + answer);
+      }, { model: rocket });
+    }
+  } finally {
+    clState.csqcDeltaUpdate = hook;
+    cl_frame.clParticles.rocketTrail = rocketTrail;
+  }
 });
 
 // A packet of the entities `list` ([number, x, modelindex] each)
@@ -962,6 +1019,14 @@ Deno.test("CL_LinkPlayers rolls a strafing player and the beam and model follow 
       clReadFromServer();
     });
     assertEqual(clEntities[2].angles[2], 0, "level");
+
+    // a player who loses their model is not a parent for attached entities
+    assert(clEntities[2].model !== null, "has a model");
+    clSetPlayerInfo(1, [200, 0, 0], zero, 3, 0, 0, 0, 0, 0, null, 0, 0);
+    withFakeServer([], () => {
+      clReadFromServer();
+    });
+    assertEqual(clEntities[2].model, null, "no model");
   } finally {
     clResetPrediction();
     cvarSet("chase_active", old.chase);
@@ -1043,6 +1108,89 @@ Deno.test("packet entities are drawn where their snapshots put them at the rende
     );
     const frac = lerp.clLerpFrac();
     assert(frac > 0 && frac < 1, "not between them: " + frac);
+  } finally {
+    clResetPrediction();
+    lerp.clLerpReset();
+    sv.active = old.active;
+    cl.maxclients = old.maxclients;
+    cl.numEntities = old.num;
+    cl.modelPrecache[1] = old.model;
+    cls.demoplayback = old.demo;
+    cls.timedemo = old.timedemo;
+    hostTiming.realtime = old.realtime;
+    hostTiming.hostFrametime = old.frametime;
+  }
+});
+
+Deno.test("an attached entity's tag comes from the snapshot its origin does", async () => {
+  const lerp = await import("../../src/client/lerp.ts");
+  const old = {
+    active: sv.active,
+    maxclients: cl.maxclients,
+    num: cl.numEntities,
+    model: cl.modelPrecache[1],
+    demo: cls.demoplayback,
+    timedemo: cls.timedemo,
+    realtime: hostTiming.realtime,
+    frametime: hostTiming.hostFrametime,
+  };
+  try {
+    clResetPrediction();
+    lerp.clLerpReset();
+    sv.active = false;
+    cls.demoplayback = false;
+    cls.timedemo = false;
+    cl.maxclients = 1;
+    cl.numEntities = 4;
+    cl.modelPrecache[1] = { name: "progs/ogre.mdl", flags: 0, synctype: 0 };
+    hostTiming.hostFrametime = 0.1;
+    // entity 3 is in the world at 10 n, except that from snapshot 15 to 24
+    // it is attached to 2 at an offset of 5
+    let wrong = 0;
+    let slid = 0; // tag changes drawn with a slide (r_lerpmove) from the old place
+    let prevTag = 0;
+    // two snapshots come in each frame, so the render time is behind the
+    // newest one
+    for (let n = 1; n < 40; n += 2) {
+      hostTiming.realtime = (n + 1) / 10;
+      for (const m of [n, n + 1]) {
+        cl.mtime[1] = cl.mtime[0];
+        cl.mtime[0] = 1 + m / 10;
+        sendPacket(m, 10 * m);
+        const attached = m >= 16 && m < 26;
+        const s = new EntityState();
+        s.number = 3;
+        s.modelindex = 1;
+        s.solid = PS_BOX;
+        s.origin[0] = attached ? 5 : 10 * m;
+        s.tagEntity = attached ? 2 : 0;
+        clGetEntityFrame(m).packetEntities.store(1, s);
+        clGetEntityFrame(m).serverSequence = m;
+        clGetEntityFrame(m).invalid = false;
+        lerp.clLerpAddSnapshot(m, cl.mtime[0]);
+      }
+      for (let sub = 0; sub < 2; sub++) {
+        hostTiming.realtime = (n + 1) / 10 + sub / 20;
+        clRelinkEntities();
+        const ent = clEntities[3];
+        // attached or detached: the renderer must not slide it from the old
+        // place (LERP_RESETMOVE), which it clears once drawn
+        if (
+          ent.tagEntity !== prevTag &&
+          (ent.lerpflags & limits.LERP_RESETMOVE) === 0
+        ) slid++;
+        prevTag = ent.tagEntity;
+        ent.lerpflags &= ~limits.LERP_RESETMOVE;
+        const time = Math.max(lerp.clLerpTime(), 1.1);
+        if (ent.tagEntity !== 0) {
+          if (ent.origin[0] !== 5) wrong++;
+        } else if (Math.abs(ent.origin[0] - 100 * (time - 1)) > 10.01) {
+          wrong++; // not a snap to the new place either
+        }
+      }
+    }
+    assertEqual(wrong, 0, "frames with an offset taken for a place or back");
+    assertEqual(slid, 0, "tag changes that would slide under r_lerpmove");
   } finally {
     clResetPrediction();
     lerp.clLerpReset();

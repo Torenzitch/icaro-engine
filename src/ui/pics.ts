@@ -163,8 +163,8 @@ export function drawTransPic(x: number, y: number, pic: GLPic | null): void {
 }
 
 /**
- * Draws a vertical sub-region of a pic. Used for the extended main menu image
- * where we sometimes need to skip the "Continue" row at the top.
+ * Draws the part of a pic at (srcX, srcY); its whole width unless srcX and srcW
+ * are given. The main menu takes rows, and letters, from gfx/mainmenu.lmp.
  * @see Ironwail Quake/gl_draw.c Draw_SubPic
  */
 export function drawSubPic(
@@ -173,18 +173,20 @@ export function drawSubPic(
   pic: GLPic | null,
   srcY: number,
   srcH: number,
+  srcX = 0,
+  srcW: number = pic !== null ? pic.width : 0,
 ): void {
   if (x < 0 || y < 0 || pic == null || pic.image === undefined) return;
 
   d2dDrawImage(
     pic.image,
-    0,
+    srcX,
     srcY,
-    pic.width,
+    srcW,
     srcH,
     x,
     y,
-    pic.width,
+    srcW,
     srcH,
     D2D_WHITE,
   );
@@ -323,8 +325,7 @@ export function drawConsoleBackground(lines: number): void {
  * Ironwail gl_draw.c Draw_SubPic (the port's Draw_SubPic is the main menu's):
  * the part of the pic at (s1, t1) of size (sw, th), all in fractions of the
  * pic, scaled to (x, y, w, h). drawpic is the whole pic: 0, 0, 1, 1.
- *
- * Deviation: a negative size does not mirror the picture.
+ * A negative size mirrors the picture.
  */
 export function drawSubPicScaled(
   x: number,

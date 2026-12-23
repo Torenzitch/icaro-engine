@@ -936,7 +936,7 @@ Deno.test("spawn starts pmove's held jump and water jump over", async () => {
   });
 });
 
-Deno.test("a 60 ms move runs as one step and a 120 ms move as two of 60 ms, as prediction cuts them", async () => {
+Deno.test("a 40 ms move runs as one step and a 100 ms move as two of 50 ms, as prediction cuts them", async () => {
   await onStartMap("split-rule", (client, _queue, m) => {
     const ent = client.edict;
     const origin = Float32Array.from(ent.v.origin);
@@ -954,12 +954,12 @@ Deno.test("a 60 ms move runs as one step and a 120 ms move as two of 60 ms, as p
       return Array.from(ent.v.origin);
     };
 
-    const sixty = run(60);
-    assert(sixty[0] !== run(30, 30)[0], "60 ms ran as halves");
-    const whole = run(120);
-    const halves = run(60, 60);
+    const sixty = run(40);
+    assert(sixty[0] !== run(20, 20)[0], "40 ms ran as halves");
+    const whole = run(100);
+    const halves = run(50, 50);
     for (let i = 0; i < 3; i++) {
-      assert(whole[i] === halves[i], `120 ms: ${whole} against ${halves}`);
+      assert(whole[i] === halves[i], `100 ms: ${whole} against ${halves}`);
     }
   });
 });
@@ -1037,14 +1037,14 @@ Deno.test("PlayerPostThink runs once for a packet of moves, at the last move's v
   });
 });
 
-Deno.test("PlayerPostThink runs once for a 150 ms move's halves, and not for a packet that ran nothing", async () => {
+Deno.test("PlayerPostThink runs once for a 150 ms move's steps, and not for a packet that ran nothing", async () => {
   await onStartMap("postthink-split", async (client, queue, m) => {
     await spyPostThink(client.edict, (calls) => {
       client.move.cmdTime = m.svMoveClock();
       queue.push(move({ sequence: 1, msec: 150, forwardmove: 400 }));
       m.svRunClients();
       assert(calls.length === 1, "PlayerPostThink ran " + calls.length);
-      assertNear(calls[0].frametime, 0.075, 1e-9, "a half's frametime");
+      assertNear(calls[0].frametime, 0.0375, 1e-9, "a step's frametime");
 
       // moves the clock doesn't allow yet run nothing (svRunClients first
       // moves the clock on a frame)
@@ -1097,7 +1097,7 @@ Deno.test("a fill runs PlayerPostThink once", async () => {
       client.move.cmdTime = m.svMoveClock() + 0.05 - m.SV_MOVE_LAG - 0.12;
       m.svRunClients();
       assert(calls.length === 1, "PlayerPostThink ran " + calls.length);
-      assertNear(calls[0].frametime, 0.06, 1e-9, "a half of the fill");
+      assertNear(calls[0].frametime, 0.03, 1e-9, "a step of the fill");
       assert(!calls[0].rewound, "a fill rewound");
     });
   });
@@ -1477,15 +1477,15 @@ Deno.test("SV_RunClientCommand runs after PlayerPreThink and the think, each ste
         state.prExtfuncs.SV_RunClientCommand = fCommand;
         ent.v.think = fThink;
         ent.v.nextthink = m.sv.time;
-        // 150 ms is two steps of 75; the impulse goes with the first
-        queue.push(move({ sequence: 1, msec: 150, impulse: 1 }));
+        // 100 ms is two steps of 50; the impulse goes with the first
+        queue.push(move({ sequence: 1, msec: 100, impulse: 1 }));
         m.svRunClients();
         assertJson(order, [
           "pre",
           "think",
-          "command 75 1",
+          "command 50 1",
           "pre",
-          "command 75 0",
+          "command 50 0",
           "post",
         ], "the order");
       });
@@ -1513,8 +1513,8 @@ Deno.test("an SV_RunClientCommand step that crosses a portal turns the move's ne
         },
       ], ([fCommand]) => {
         state.prExtfuncs.SV_RunClientCommand = fCommand;
-        // 150 ms is two steps of 75
-        queue.push(move({ sequence: 1, msec: 150 }));
+        // 100 ms is two steps of 50
+        queue.push(move({ sequence: 1, msec: 100 }));
         m.svRunClients();
         assertJson(seen, [[0, 0, 0], [0, 90, 0]], "the second step turned");
         assertEqual(client.teleport.portalStepTurned, false, "cleared");
@@ -2200,5 +2200,51 @@ Deno.test("#347 moves no MOVETYPE_NONE edict, and runs no touches for one that i
       edFree(bot);
       state.restore();
     }
+  });
+});
+
+Deno.test("a player whose box grows into a wall is put back, and one whose box stays is left to pmove", async () => {
+  const { svTestEntityPosition } = await import("../../src/sim/world.ts");
+  await onStartMap("boxstuck", (client, queue, m) => {
+    const ent = client.edict;
+    const spawn = Float32Array.from(ent.v.origin);
+    const standard = [-16, -16, -24, 16, 16, 32];
+    const setBox = (b) => {
+      ent.v.mins.set(b.slice(0, 3));
+      ent.v.maxs.set(b.slice(3, 6));
+    };
+    queue.push(move({ sequence: 1, msec: 50 }));
+    m.svRunClients();
+    // a place inside the wall, deep enough that pmove's nudge can't free it
+    let found = false;
+    for (let dx = 1; dx < 400 && !found; dx++) {
+      for (const sign of [1, -1]) {
+        ent.v.origin.set([spawn[0] + sign * dx, spawn[1], spawn[2]]);
+        if (svTestEntityPosition(m.sv.world, ent) !== null) {
+          for (let k = 0; k < 3; k++) ent.v.origin[0] += sign;
+          found = svTestEntityPosition(m.sv.world, ent) !== null;
+          break;
+        }
+      }
+    }
+    assert(found, "a wall to be stuck in");
+    const stuck = Float32Array.from(ent.v.origin);
+    ent.v.oldorigin.set(spawn);
+    // the box is the same: nobody checks (pmove's own nudge is all there is)
+    queue.push(move({ sequence: 2, msec: 50 }));
+    m.svRunClients();
+    const stayed = svTestEntityPosition(m.sv.world, ent) !== null;
+    assert(stayed, "control: pmove alone leaves a deep player stuck");
+    // the box changes: the NetQuake check puts it back at .oldorigin
+    ent.v.origin.set(stuck);
+    ent.v.oldorigin.set(spawn);
+    setBox([-16, -16, -24, 16, 16, 12]);
+    queue.push(move({ sequence: 3, msec: 50 }));
+    m.svRunClients();
+    assert(
+      svTestEntityPosition(m.sv.world, ent) === null,
+      "stuck after the box changed; same box stayed stuck: " + stayed,
+    );
+    setBox(standard);
   });
 });

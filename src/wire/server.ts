@@ -18,6 +18,7 @@ import {
   svPauseF,
   svPingF,
   svRateF,
+  svSetpauseF,
   svStatusF,
 } from "../server/commands/client.ts";
 import {
@@ -72,6 +73,7 @@ import {
   svAllocClients,
   svHostInit,
   svShutdownServer,
+  svToShutdown,
 } from "../server/host.ts";
 import {
   svAddGameCommands,
@@ -123,7 +125,7 @@ export function wireServerCalls(): void {
     allocClients: svAllocClients,
     initCommands: svInitCommands,
     addGameCommands: (game) => svAddGameCommands(serverModule(game)),
-    active: svActive,
+    toShutdown: svToShutdown,
     shutdown: svShutdownServer,
   };
   hostServerCmdsInstall({
@@ -131,6 +133,7 @@ export function wireServerCalls(): void {
     status: svStatusF,
     name: svNameF,
     pause: svPauseF,
+    setpause: svSetpauseF,
     rate: svRateF,
     color: svColorF,
     ping: svPingF,

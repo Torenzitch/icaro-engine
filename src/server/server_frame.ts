@@ -4,7 +4,9 @@
 import { conPrintf } from "../console/print.ts";
 import { cbufExecute } from "../console/cmd.ts";
 import { HostEndGame, HostError } from "../util/host_error.ts";
+import { comRunFetched } from "../fs/late_files.ts";
 import { netPoll } from "../net/driver.ts";
+import { svShutdownServer, svToShutdown } from "./host.ts";
 import { svCheckForNewClients } from "./signon.ts";
 import { svClearDatagram, svSendClientMessages } from "./datagram.ts";
 import { svRunClients } from "./player.ts";
@@ -64,6 +66,7 @@ export function hostWorkerFrame(frametime: number): boolean {
     hostTiming.hostFrametime = frametime;
     hostTiming.hostNetframetime = frametime;
     cbufExecute();
+    comRunFetched(); // after the commands: an error here mustn't delay a map
     netPoll();
     if (sv.active) hostServerFrame();
     hostTiming.hostTime += frametime;
@@ -74,6 +77,11 @@ export function hostWorkerFrame(frametime: number): boolean {
       return false;
     }
     if (e instanceof HostEndGame) return false;
+    // a map too damaged to load (Sys_Error): hostError has told the clients of
+    // one that it stopped at
+    if (sv.active === false && svToShutdown()) {
+      svShutdownServer(false, () => {});
+    }
     throw e;
   }
 }

@@ -34,12 +34,7 @@ import {
   right,
   up,
 } from "./pmove_state.ts";
-import {
-  nudgePosition,
-  stillAndStuck,
-  STUCK_NONE,
-  unroundOrigin,
-} from "./pmove_position.ts";
+import { nudgePosition } from "./pmove_position.ts";
 
 /** Whether a playerMove is running (pmMoveRunning) */
 let moving = false;
@@ -69,14 +64,12 @@ function runPlayerMove(): void {
   angleVectors(pmove.angles, forward, right, up);
 
   if (pmove.spectator) {
+    pmove.work.onladder = false; // a spectator climbs nothing; nothing stale
     spectatorMove();
     return;
   }
 
-  // a step that starts still and in a solid moves from the wire's origin
-  // (a plat's push rounded the player into its floor)
-  const stuck = stillAndStuck();
-  nudgePosition(stuck !== STUCK_NONE);
+  nudgePosition();
 
   // take angles directly from command
   vectorCopy(pmove.cmd.angles, pmove.angles);
@@ -239,21 +232,6 @@ export function pmTestPlayerPosition(
   pmBind(state, prevVars);
   try {
     return testPlayerPosition(pos) && !(outsideHoles && testInHole);
-  } finally {
-    pmBind(prevState, prevVars);
-  }
-}
-
-/** Unrounds a wire origin against state's physents (unroundOrigin) */
-export function pmUnroundOrigin(
-  state: PlayerMove,
-  origin: Float32Array,
-): void {
-  const prevState = pmove;
-  const prevVars = movevars;
-  pmBind(state, prevVars);
-  try {
-    unroundOrigin(origin);
   } finally {
     pmBind(prevState, prevVars);
   }

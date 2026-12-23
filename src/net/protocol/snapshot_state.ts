@@ -11,6 +11,7 @@ import {
   MAX_SERVER_CLIENTS,
 } from "../../sim/limits.ts";
 import { DEFAULT_VIEWHEIGHT } from "./protocol_defs.ts";
+import { playerMaxs, playerMins } from "../../sim/pmove/pmove_state.ts";
 
 // A player's delta fields, in svc_playerinfo's order
 export const PS_ORIGIN = 0; // three float32s, in the Float32Array view
@@ -23,7 +24,7 @@ export const PS_BUTTONS = 10; // byte
 export const PS_IMPULSE = 11; // byte
 export const PS_VELOCITY = 12; // three signed shorts
 export const PS_WEAPONFRAME = 15; // unsigned short
-export const PS_EFFECTS = 16; // byte
+export const PS_EFFECTS = 16; // long
 export const PS_MODEL = 17; // unsigned short
 export const PS_SKIN = 18; // byte
 export const PS_ALPHA = 19; // byte
@@ -31,8 +32,11 @@ export const PS_SCALE = 20; // byte
 export const PS_LERPFINISH = 21; // unsigned short
 export const PS_TRAILEFFECT = 22; // unsigned short
 export const PS_EMITEFFECT = 23; // unsigned short
+export const PS_COLORMOD = 24; // packed r, g, b bytes (colormodEncode), 0 for none
+export const PS_MINS = 25; // three float32s: the player's box
+export const PS_MAXS = 28; // three float32s
 /** The fields of one player's state */
-export const PS_FIELDS = 24;
+export const PS_FIELDS = 31;
 
 /**
  * The players of one snapshot: each slot's fields at slot * PS_FIELDS, and
@@ -58,6 +62,10 @@ export function psSetDefault(to: SnapshotPlayers, model: number): void {
   to.ints[PS_MODEL] = model;
   to.ints[PS_ALPHA] = ENTALPHA_DEFAULT;
   to.ints[PS_SCALE] = ENTSCALE_DEFAULT;
+  for (let i = 0; i < 3; i++) {
+    to.floats[PS_MINS + i] = playerMins[i];
+    to.floats[PS_MAXS + i] = playerMaxs[i];
+  }
 }
 
 // The quake profile's client data fields, as the wire carries them
@@ -73,7 +81,7 @@ export const CD_ARMOR = 11; // unsigned short
 export const CD_WEAPON = 12; // unsigned short, the weapon model
 export const CD_AMMO = 13; // unsigned short
 export const CD_SHELLS = 14; // four unsigned shorts, shells to cells
-export const CD_ACTIVEWEAPON = 18; // byte
+export const CD_ACTIVEWEAPON = 18; // long, the weapon whole
 export const CD_WEAPONALPHA = 19; // byte
 /** The quake profile's client data fields */
 export const QUAKE_CLIENTDATA_FIELDS = 20;

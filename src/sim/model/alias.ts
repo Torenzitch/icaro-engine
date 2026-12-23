@@ -50,13 +50,15 @@ import {
   modGetNoLerpList,
   modGetNoShadowList,
   modHasUploader,
+  modKnown,
+  modKnownCount,
   modLoadClientAssets,
   modLoadExternalSkinHook,
   modLoadMD5MeshModelHook,
   modMakeAliasModelDisplayListsHook,
 } from "./known.ts";
 import { readString } from "./cache.ts";
-import { sysError, urlCfgAssetPathIsSafe } from "../../platform/sys.ts";
+import { urlCfgAssetPathIsSafe } from "../../platform/sys.ts";
 import { comHostError } from "../../net/sizebuf.ts";
 import { conDPrintf, conPrintf } from "../../console/print.ts";
 import { comStripExtension } from "../../fs/path.ts";
@@ -219,7 +221,7 @@ function modLoadAliasFrame(
 
   // Deliberate deviation (QuakeSpasm): the C has no check
   if (ctx.posenum >= MAXALIASFRAMES) {
-    sysError("posenum >= MAXALIASFRAMES");
+    comHostError(ctx.mod.name + ": posenum >= MAXALIASFRAMES");
   }
 
   // TriVertx data follows the header
@@ -246,7 +248,10 @@ function modLoadAliasGroup(
 
   const numframes = view.getInt32(offset, true);
   if (numframes < 1) {
-    comHostError("Mod_LoadAliasGroup: Invalid # of frames: " + numframes);
+    comHostError(
+      "Mod_LoadAliasGroup: Invalid # of frames: " + numframes + " in " +
+        mod.name,
+    );
   }
 
   const intervalsEnd = offset + SIZEOF_DALIASGROUP +
@@ -279,7 +284,7 @@ function modLoadAliasGroup(
   for (let i = 0; i < numframes; i++) {
     // Deliberate deviation (QuakeSpasm): the C has no check
     if (ctx.posenum >= MAXALIASFRAMES) {
-      sysError("posenum >= MAXALIASFRAMES");
+      comHostError(ctx.mod.name + ": posenum >= MAXALIASFRAMES");
     }
 
     poseOffsets[ctx.posenum] = ptemp + SIZEOF_DALIASFRAME;
@@ -398,7 +403,9 @@ function modLoadAllSkins(
   const { mod, view, bytes, byteLength, header } = ctx;
   const numskins = header.numskins;
   if (numskins < 1 || numskins > MAX_SKINS) {
-    sysError("Mod_LoadAliasModel: Invalid # of skins: " + numskins);
+    comHostError(
+      "Mod_LoadAliasModel: Invalid # of skins: " + numskins + " in " + mod.name,
+    );
   }
 
   const s = header.skinwidth * header.skinheight;
@@ -481,7 +488,9 @@ function modLoadAllSkins(
         const groupskins = view.getInt32(pos, true); // daliasskingroup_t.numskins
         if (groupskins < 1) {
           comHostError(
-            "Mod_LoadAllSkins: Invalid # of group skins: " + groupskins,
+            "Mod_LoadAllSkins: Invalid # of group skins: " + groupskins +
+              " in " +
+              mod.name,
           );
         }
 
@@ -534,7 +543,10 @@ function modLoadAllSkins(
 
       default: {
         const exhaustive: never = skintype;
-        sysError("Mod_LoadAllSkins: invalid skin type " + exhaustive);
+        comHostError(
+          "Mod_LoadAllSkins: invalid skin type " + exhaustive + " in " +
+            mod.name,
+        );
       }
     }
   }
@@ -568,7 +580,7 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
   //   68: numframes, 72: synctype, 76: flags, 80: size
   const version = view.getInt32(4, true);
   if (version !== ALIAS_VERSION) {
-    sysError(
+    comHostError(
       mod.name + " has wrong version number (" + version + " should be " +
         ALIAS_VERSION + ")",
     );
@@ -597,10 +609,10 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
     );
   }
   if (header.numverts <= 0) {
-    sysError("model " + mod.name + " has no vertices");
+    comHostError("model " + mod.name + " has no vertices");
   }
   if (header.numverts > MAXALIASVERTS) {
-    sysError("model " + mod.name + " has too many vertices");
+    comHostError("model " + mod.name + " has too many vertices");
   }
   if (header.numverts > MAXALIASVERTS_QS) {
     conDPrintf(
@@ -609,7 +621,7 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
     );
   }
   if (header.numtris <= 0) {
-    sysError("model " + mod.name + " has no triangles");
+    comHostError("model " + mod.name + " has no triangles");
   }
   // Ironwail: no triangle limit. The file's length bounds it (checked before
   // the buffers grow).
@@ -623,7 +635,10 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
   // takes a pose and more than MAXALIASFRAMES poses is its Sys_Error. Checked
   // here, before the frames are allocated, not after millions of them.
   if (header.numframes < 1 || header.numframes > MAXALIASFRAMES) {
-    sysError("Mod_LoadAliasModel: Invalid # of frames: " + header.numframes);
+    comHostError(
+      "Mod_LoadAliasModel: Invalid # of frames: " + header.numframes + " in " +
+        mod.name,
+    );
   }
 
   header.size = view.getFloat32(80, true) * ALIAS_BASE_SIZE_RATIO;
@@ -695,7 +710,15 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
         const o = pos + i * SIZEOF_DTRIANGLE;
         triangles[i].facesfront = view.getInt32(o, true);
         for (let j = 0; j < 3; j++) {
-          triangles[i].vertindex[j] = view.getInt32(o + 4 + j * 4, true);
+          const index = view.getInt32(o + 4 + j * 4, true);
+          // Not in the C, which reads past the vertices
+          if (index < 0 || index >= header.numverts) {
+            comHostError(
+              "Mod_LoadAliasModel: triangle " + i + " has bad vertex " + index +
+                " in " + mod.name,
+            );
+          }
+          triangles[i].vertindex[j] = index;
         }
       }
     }
@@ -730,7 +753,10 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
           break;
         default: {
           const exhaustive: never = frametype;
-          sysError("Mod_LoadAliasModel: invalid frame type " + exhaustive);
+          comHostError(
+            "Mod_LoadAliasModel: invalid frame type " + exhaustive + " in " +
+              mod.name,
+          );
         }
       }
     }
@@ -740,7 +766,8 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
 
     // Deviation from id ("FIXME: do this right", then +/-16): the bounds of
     // every pose, as QuakeSpasm and Ironwail. Outside the uploader block, so
-    // a dedicated or headless server's setmodel gets them too.
+    // a dedicated or headless server has them; its setmodel uses them only under
+    // sv_gameplayfix_setmodelrealbox 1, else +/-16 as id's.
     calcAliasBounds(mod, header, bytes, ctx.poseOffsets);
 
     // Not in the C: a host with no renderer never draws, and nothing else reads
@@ -792,8 +819,8 @@ export function modLoadAliasModel(mod: Model, buffer: ArrayBuffer): void {
 /**
  * Deliberate deviation, from Ironwail (`gl_model.c`): draw the 2021 rerelease's
  * MD5 replacement models (`md5_mesh.ts`) where there is one. Ironwail defaults it
- * to `1`, and so does this port: only rerelease data has `.md5mesh` files, so it
- * changes nothing for the original game. Ironwail reloads every alias model
+ * to `1`, and so does this port: the original game has no `.md5mesh` files, so it
+ * changes nothing for it; a mod's may have them. Ironwail reloads every alias model
  * when it changes; here the `.mdl` is always loaded and the choice is made when
  * an entity is drawn (`modEnhancedAliasHeader`). Ironwail's
  * `r_enhancedmodels_priority` picks between MD3 and MD5; the port has no MD3
@@ -949,11 +976,11 @@ export function nameInList(list: string, name: string): boolean {
  * `gl_model.c` `Mod_SetExtraFlags`, johnfitz).
  *
  * `MOD_NOLERP` and `MOD_NOSHADOW` are ported (the fullbright hack is
- * `mod.fulllight`). QuakeSpasm reruns this from a cvar callback when
- * `r_nolerp_list` or `r_noshadow_list` changes; because cvars here have no
- * callbacks, `mesh.ts` `rSetupAliasFrame` reruns it when a list string
- * differs from `mod.extraFlagsList` or `mod.extraNoShadowList`. Also sets `mod.doublesize` and `mod.fulllight` from
- * the game's client assets so drawing compares no model names.
+ * `mod.fulllight`). QuakeSpasm reruns this for every known model from a cvar
+ * callback when `r_nolerp_list` or `r_noshadow_list` changes
+ * (`modSetAllExtraFlags`, set in render/frontend/startup.ts). Also sets
+ * `mod.doublesize` and `mod.fulllight` from the game's client assets so
+ * drawing compares no model names.
  * @see QuakeSpasm Quake/gl_model.c Mod_SetExtraFlags
  */
 export function modSetExtraFlags(mod: Model | null | undefined): void {
@@ -965,22 +992,28 @@ export function modSetExtraFlags(mod: Model | null | undefined): void {
   mod.flags &= ~(MOD_NOLERP | MOD_NOSHADOW);
 
   // nolerp flag
-  const nolerpList = modGetNoLerpList();
-  if (nameInList(nolerpList, mod.name) === true) {
+  if (nameInList(modGetNoLerpList(), mod.name) === true) {
     mod.flags |= MOD_NOLERP;
   }
 
-  mod.extraFlagsList = nolerpList;
-
   // noshadow flag
-  const noshadowList = modGetNoShadowList();
-  if (nameInList(noshadowList, mod.name) === true) {
+  if (nameInList(modGetNoShadowList(), mod.name) === true) {
     mod.flags |= MOD_NOSHADOW;
   }
-
-  mod.extraNoShadowList = noshadowList;
 
   const assets = aliasDeps.modelAssets();
   mod.doublesize = assets.doubleSizeModels.includes(mod.name);
   mod.fulllight = assets.fullLightModels.includes(mod.name);
+}
+
+/**
+ * Reruns modSetExtraFlags on every known model: the callback of
+ * `r_nolerp_list` and `r_noshadow_list`.
+ * @see QuakeSpasm Quake/gl_model.c Mod_SetExtraFlags, called by its callbacks
+ */
+export function modSetAllExtraFlags(): void {
+  const count = Math.min(modKnownCount(), modKnown.length);
+  for (let i = 0; i < count; i++) {
+    modSetExtraFlags(modKnown[i]);
+  }
 }

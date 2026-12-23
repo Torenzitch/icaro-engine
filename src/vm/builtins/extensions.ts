@@ -53,7 +53,9 @@ type QcExtensionGate =
   /** when entities carry scale (PR_Can_Ent_Scale) */
   | 3
   /** while the rerelease's effect bits are translated (PR_Can_EX_EXTENDED_EF) */
-  | 4;
+  | 4
+  /** when entities carry a colormod (PR_Can_Ent_ColorMod): Icaro's protocol */
+  | 5;
 
 /** One extension checkextension offers */
 interface QcExtension {
@@ -92,6 +94,7 @@ export const prQcextensions: readonly QcExtension[] = [
   qcExtension("DP_EF_RED", []),
   qcExtension("DP_INPUTBUTTONS", []),
   qcExtension("DP_ENT_ALPHA", [], 2),
+  qcExtension("DP_ENT_COLORMOD", [], 5),
   qcExtension("DP_ENT_SCALE", [], 3),
   qcExtension("DP_ENT_TRAILEFFECTNUM", []),
   qcExtension("DP_QC_AUTOCVARS", []),
@@ -142,6 +145,7 @@ export const prQcextensions: readonly QcExtension[] = [
   qcExtension("DP_SV_CUSTOMIZEENTITYFORCLIENT", []),
   qcExtension("DP_SV_DRAWONLYTOCLIENT", []),
   qcExtension("DP_SV_NODRAWTOCLIENT", []),
+  qcExtension("DP_SV_PRECACHEANYTIME", []),
   qcExtension("DP_SV_SETCOLOR", [401]),
   qcExtension("DP_SV_SPAWNFUNC_PREFIX", []),
   // drawn by the scripted particles, once r_particledesc names a config
@@ -205,6 +209,7 @@ export const prClientQcextensions: readonly QcExtension[] = [
   qcExtension("EXT_CSQC", [300, 301, 302, 303, 304]),
   qcExtension("EXT_CSQC_1", [300, 301, 302, 303, 304, 371]),
   qcExtension("DP_GFX_FONTS", [356, 357]),
+  qcExtension("DP_CSQC_SETPAUSE", [531]),
   qcExtension("FTE_QC_CUSTOMSKINS", [376, 377, 378, 379]),
   // the client's common builtins (shared.ts)
   // the server list (host_cache.ts)
@@ -237,6 +242,8 @@ function prExtensionGateOpen(gate: QcExtensionGate): boolean {
         qcvm.protocol === PROTOCOL_ICARO;
     case 4:
       return qcvm.brokenEffects;
+    case 5:
+      return qcvm.protocol === PROTOCOL_ICARO;
   }
 }
 
@@ -260,7 +267,9 @@ function prExtensionGateOpen(gate: QcExtensionGate): boolean {
  * trusts it would get rotating doors that collide unrotated.
  *
  * Asking for DP_EF_RED or DP_EF_BLUE says the progs means those lights by
- * bits 128 and 64, so the server stops translating the rerelease's bits.
+ * bits 128 and 64, so the server stops translating those. A rerelease progs
+ * still has its 16 and 32 sent as blue and red (svWireEffects; Quakespasm-Spiked
+ * sends them raw).
  * @see Quakespasm-Spiked Quake/pr_ext.c PF_checkextension
  * @see Quakespasm-Spiked Quake/pr_ext.c PR_CanPushRotate
  * @see Quakespasm-Spiked Quake/pr_ext.c PR_Can_EF_Red_Blue
@@ -270,6 +279,9 @@ export function pfCheckextension(): void {
   const name = prGlobalString(OFS_PARM0);
   if (name === "DP_SV_ROTATINGBMODEL") {
     qcvm.rotatingBmodel = true;
+  }
+  if (name === "DP_SV_PRECACHEANYTIME") {
+    qcvm.precacheAnyTime = true;
   }
   if (name === "DP_EF_RED" || name === "DP_EF_BLUE") {
     qcvm.brokenEffects = false;

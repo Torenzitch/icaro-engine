@@ -68,6 +68,7 @@ const { msgWriteShort } = msgIo;
 await import("../../../support/model_bind.ts");
 const { comFileUnfetched } = await import("../../../../src/fs/game_files.ts");
 const { addStoredPak } = await import("../../../support/stored_pak.ts");
+const { comRunFetched } = await import("../../../../src/fs/late_files.ts");
 
 /** Runs fn as during demo playback, the only stream 15, 666 and 999 come in */
 function inDemo(fn) {
@@ -307,6 +308,7 @@ Deno.test("a stored pak is read for what a precache names, then let go", async (
     clParseServerMessage();
     for (let i = 0; i < 200 && cl.modelPrecache[3] === null; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
+      comRunFetched(); // the next frame
     }
     assertEqual(cl.modelPrecache[3]?.name, late, "late model loaded");
   });
@@ -522,9 +524,9 @@ function serverCorpus(fuzz, protocol, flags, defs) {
   const long = (v) => (m) => msgWriteLong(m, v);
   const text = (v) => (m) => msgWriteString(m, v);
   const float = (v) => (m) => msgIo.msgWriteFloat(m, v);
-  const coord = icaro ? long(64 * 8) : int32 ? long(64 * 16) : short(64 * 8);
+  const coord = icaro ? float(64) : int32 ? long(64 * 16) : short(64 * 8);
   const coord3 = [coord, coord, coord];
-  const angle = shortAngle ? short(8192) : byte(32);
+  const angle = shortAngle || icaro ? short(8192) : byte(32);
   const angle3 = [angle, angle, angle];
   const command = (...fields) =>
     fuzz.FZ_Bytes((m) => fields.flat().forEach((field) => field(m)));
@@ -551,6 +553,7 @@ function serverCorpus(fuzz, protocol, flags, defs) {
     svc("svc_lightstyle", byte(255), text("m")),
     svc("svc_sound", byte(3), byte(200), byte(64), short(8), byte(1), coord3),
     svc("svc_stopsound", short(8)),
+    ...(icaro ? [svc("svc_icaro_stopsound", short(8), byte(1))] : []),
     svc("svc_updatename", byte(0), text("fuzz")),
     svc("svc_updatefrags", byte(0), short(3)),
     svc("svc_updatecolors", byte(0), byte(0x4d)),

@@ -14,8 +14,14 @@ import {
   cvarFindVar,
   cvarRegisterVariable,
   cvarSet,
+  cvarSetChangeListener,
 } from "../../../src/console/cvar.ts";
-import { Cvar } from "../../../src/console/cvar_registry.ts";
+import { Cvar, MAX_PROGRAM_CVARS } from "../../../src/console/cvar_registry.ts";
+import { cvarState } from "../../../src/console/cvar_state.ts";
+import { cvarWriteVariables } from "../../../src/console/cvar.ts";
+import { storageRegisterSettings } from "../../../src/platform/ports/storage_port.ts";
+import { setLocalClient } from "../../../src/host/local_player.ts";
+import { swIsServerKey } from "../../../src/host/server_worker_protocol.ts";
 import { pfFixme } from "../../../src/vm/builtins/core.ts";
 import {
   prExtnames,
@@ -1184,7 +1190,7 @@ const PROBED_NAMES = [
 
 const OFFERED = "DP_CON_SET DP_CON_SETA DP_EF_NOSHADOW DP_EF_BLUE DP_EF_RED " +
   "DP_INPUTBUTTONS DP_ENT_ALPHA " +
-  "DP_ENT_SCALE DP_ENT_TRAILEFFECTNUM DP_QC_AUTOCVARS DP_QC_ASINACOSATANATAN2TAN " +
+  "DP_ENT_COLORMOD DP_ENT_SCALE DP_ENT_TRAILEFFECTNUM DP_QC_AUTOCVARS DP_QC_ASINACOSATANATAN2TAN " +
   "DP_QC_CVAR_DEFSTRING DP_QC_CVAR_STRING DP_QC_CVAR_TYPE DP_QC_ETOS " +
   "DP_QC_COPYENTITY DP_QC_FINDCHAIN DP_QC_FINDCHAINFLAGS DP_QC_FINDCHAINFLOAT " +
   "DP_QC_FINDFLAGS DP_QC_FINDFLOAT DP_QC_TRACEBOX " +
@@ -1196,7 +1202,7 @@ const OFFERED = "DP_CON_SET DP_CON_SETA DP_EF_NOSHADOW DP_EF_BLUE DP_EF_RED " +
   "DP_QC_STRREPLACE DP_QC_TOKENIZEBYSEPARATOR DP_QC_TRACETOSS " +
   "DP_QC_VECTOANGLES_WITH_ROLL DP_QC_VECTORVECTORS " +
   "DP_SV_CUSTOMIZEENTITYFORCLIENT DP_SV_DRAWONLYTOCLIENT " +
-  "DP_SV_NODRAWTOCLIENT DP_SV_SETCOLOR DP_SV_SPAWNFUNC_PREFIX " +
+  "DP_SV_NODRAWTOCLIENT DP_SV_PRECACHEANYTIME DP_SV_SETCOLOR DP_SV_SPAWNFUNC_PREFIX " +
   "DP_TE_PARTICLERAIN DP_TE_PARTICLESNOW EXT_BITSHIFT EXT_CSQC EXT_CSQC_1 " +
   "FRIK_FILE " +
   "FTE_MEMALLOC FTE_MULTITHREADED " +
@@ -1332,9 +1338,15 @@ Deno.test("checkextension offers alpha and scale only where entities carry them"
   try {
     const ask = (protocol) => {
       qcvm.protocol = protocol;
-      return offered(["DP_ENT_ALPHA", "DP_ENT_SCALE"]).join(" ");
+      return offered(["DP_ENT_ALPHA", "DP_ENT_COLORMOD", "DP_ENT_SCALE"]).join(
+        " ",
+      );
     };
-    assertEqual(ask(PROTOCOL_ICARO), "DP_ENT_ALPHA DP_ENT_SCALE", "icaro");
+    assertEqual(
+      ask(PROTOCOL_ICARO),
+      "DP_ENT_ALPHA DP_ENT_COLORMOD DP_ENT_SCALE",
+      "icaro",
+    );
     assertEqual(ask(PROTOCOL_RMQ), "DP_ENT_ALPHA DP_ENT_SCALE", "999");
     assertEqual(ask(PROTOCOL_FITZQUAKE), "DP_ENT_ALPHA", "666");
     assertEqual(ask(PROTOCOL_VERSION), "", "15");
@@ -1834,17 +1846,28 @@ Deno.test("the server's getmodelindex and stopsound", () => {
       3,
     );
     assertEqual(
-      Array.from(sv.reliableDatagram.data.subarray(0, 3)).join(),
-      "16,19,0",
-      "svc_stopsound",
+      Array.from(sv.reliableDatagram.data.subarray(0, 4)).join(),
+      "105,2,0,3",
+      "svc_icaro_stopsound: the entity a short, the channel a byte",
+    );
+    // any channel sound() can start: Icaro's own message has the room
+    call(
+      qcvm.prBuiltins.indexOf(stop),
+      { int: prEdictToProg(sv.edicts[2]) },
+      200,
+    );
+    assertEqual(
+      Array.from(sv.reliableDatagram.data.subarray(4, 8)).join(),
+      "105,2,0,200",
+      "channel 200",
     );
     const sent = sv.reliableDatagram.cursize;
     call(
       qcvm.prBuiltins.indexOf(stop),
       { int: prEdictToProg(sv.edicts[2]) },
-      9,
+      256,
     );
-    assertEqual(sv.reliableDatagram.cursize, sent, "no channel 9");
+    assertEqual(sv.reliableDatagram.cursize, sent, "no channel 256");
   } finally {
     sv.modelPrecache = oldPrecache;
     sv.reliableDatagram = oldDatagram;
@@ -1883,7 +1906,7 @@ Deno.test("the server's te_ builtins write the temp entity they name", () => {
     };
     assertEqual(
       sent(421, [1, 0, 0]).join(),
-      "23,3,8,0,0,0,0,0,0,0,0,0,0,0",
+      "23,3,0,0,128,63,0,0,0,0,0,0,0,0",
       "te_explosion",
     );
     assertEqual(
@@ -1961,6 +1984,237 @@ Deno.test("findradius_list lists what is in reach, and isbackbuffered a full cli
     sv.maxEdicts = saved.maxEdicts;
     svs.clients = saved.clients;
     svs.maxclients = saved.maxclients;
+    restore();
+  }
+});
+
+// registercvar's saved flag (DarkPlaces' 1<<5): a cvar a program of the
+// player's own keeps in the settings, under keys of its own
+function memorySettings() {
+  const map = new Map();
+  storageRegisterSettings({
+    get: (key) => map.get(key) ?? null,
+    set: (key, value) => void map.set(key, value),
+    remove: (key) => void map.delete(key),
+    keys: () => [...map.keys()],
+  });
+  return map;
+}
+
+const forget = (...names) =>
+  names.forEach((name) => cvarState.cvarVars.delete(name));
+
+const SAVE = 32;
+
+Deno.test("registercvar's saved flag keeps a server program's setting, and a new run reads it back", () => {
+  const restore = setup();
+  const map = memorySettings();
+  setLocalClient({ present: true });
+  try {
+    call(93, "sv_savetest_a", "5", SAVE);
+    assertEqual(retF(), 1, "made");
+    assertEqual(cvarFindVar("sv_savetest_a").program, true, "a saved one");
+    assertEqual(map.size, 0, "nothing stored until it changes");
+    cvarSet("sv_savetest_a", "8");
+    assertEqual(map.get("quake_progcvar_sv_savetest_a"), "8", "stored");
+    assertEqual(
+      [...map.keys()].some((key) => key.startsWith("quake_cvar_")),
+      false,
+      "not under an engine cvar's key",
+    );
+
+    // another run: the cvar is made again with the program's value
+    forget("sv_savetest_a");
+    call(93, "sv_savetest_a", "5", SAVE);
+    assertEqual(retF(), 1, "made again");
+    assertEqual(cvarFindVar("sv_savetest_a").string, "8", "read back");
+    assertEqual(cvarFindVar("sv_savetest_a").defaultString, "5", "its default");
+    cmd.cmdExecuteString("reset sv_savetest_a");
+    assertEqual(cvarFindVar("sv_savetest_a").string, "5", "reset");
+    assertEqual(map.get("quake_progcvar_sv_savetest_a"), "5", "reset is saved");
+    assertEqual(
+      cvarWriteVariables().includes("sv_savetest_a"),
+      false,
+      "not in the written config",
+    );
+
+    // without the flag, with only two arguments: not saved, and no value read
+    call(93, "sv_savetest_plain", "1");
+    cvarSet("sv_savetest_plain", "2");
+    assertEqual(cvarFindVar("sv_savetest_plain").program, false, "unsaved");
+    assertEqual(map.has("quake_progcvar_sv_savetest_plain"), false, "unsaved");
+    call(93, "sv_savetest_flag", "1", 0);
+    assertEqual(cvarFindVar("sv_savetest_flag").program, false, "flag 0");
+    call(93, "sv_savetest_other", "1", 16 + 256 + 512 + 2048);
+    assertEqual(cvarFindVar("sv_savetest_other").program, false, "other flags");
+  } finally {
+    forget(
+      "sv_savetest_a",
+      "sv_savetest_plain",
+      "sv_savetest_flag",
+      "sv_savetest_other",
+    );
+    setLocalClient(null);
+    storageRegisterSettings(null);
+    restore();
+  }
+});
+
+Deno.test("registercvar's saved flag tells a Worker's page: the change listener sees the new cvar with its default", () => {
+  const restore = setup();
+  memorySettings();
+  setLocalClient({ present: true });
+  const seen = [];
+  cvarSetChangeListener((v) => seen.push([v.name, v.string, v.defaultString]));
+  try {
+    call(93, "sv_savetest_tell", "5", SAVE);
+    call(93, "sv_savetest_tell_plain", "5", 0);
+    assertEqual(seen.length, 1, "told of the saved one only");
+    assertEqual(seen[0].join(), "sv_savetest_tell,5,5", "with its default");
+  } finally {
+    cvarSetChangeListener(null);
+    forget("sv_savetest_tell", "sv_savetest_tell_plain");
+    setLocalClient(null);
+    storageRegisterSettings(null);
+    restore();
+  }
+});
+
+Deno.test("registercvar's saved flag: a dedicated room, a bad name and a remote server's change are not saved", () => {
+  const restore = setup();
+  const map = memorySettings();
+  try {
+    setLocalClient({ present: false });
+    map.set("quake_progcvar_sv_savetest_room", "7");
+    call(93, "sv_savetest_room", "1", SAVE);
+    assertEqual(retF(), 1, "made for the run");
+    assertEqual(cvarFindVar("sv_savetest_room").program, false, "no player");
+    assertEqual(cvarFindVar("sv_savetest_room").string, "1", "no value read");
+    cvarSet("sv_savetest_room", "3");
+    assertEqual(map.get("quake_progcvar_sv_savetest_room"), "7", "no write");
+
+    setLocalClient({ present: true });
+    for (const name of ["a/b", "x y", "a".repeat(65), "\xe9"]) {
+      call(93, name, "1", SAVE);
+      const made = cvarFindVar(name);
+      assert(made === null || made.program === false, name + " saved");
+    }
+    call(93, "zz_qc_command", "1", SAVE);
+    assertEqual(retF(), 0, "a command's name");
+
+    call(93, "sv_savetest_srv", "1", SAVE);
+    cvarSet("sv_savetest_srv", "4");
+    assertEqual(map.get("quake_progcvar_sv_savetest_srv"), "4", "the player's");
+    cvarSet("sv_savetest_srv", "9", { fromServer: true });
+    assertEqual(cvarFindVar("sv_savetest_srv").string, "9", "the server's");
+    assertEqual(map.get("quake_progcvar_sv_savetest_srv"), "4", "not saved");
+
+    // too long a value is not stored
+    cvarSet("sv_savetest_srv", "x".repeat(2000));
+    assertEqual(map.get("quake_progcvar_sv_savetest_srv"), "4", "too long");
+  } finally {
+    forget(
+      "sv_savetest_room",
+      "sv_savetest_srv",
+      "a/b",
+      "a".repeat(65),
+      "\xe9",
+    );
+    setLocalClient(null);
+    storageRegisterSettings(null);
+    restore();
+  }
+});
+
+Deno.test("registercvar's saved flag is capped in count and in stored keys, and an engine cvar made later takes the name", () => {
+  const restore = setup();
+  const map = memorySettings();
+  setLocalClient({ present: true });
+  const names = [];
+  try {
+    let saved = 0;
+    for (let i = 0; i < MAX_PROGRAM_CVARS + 8; i++) {
+      names.push("sv_savetest_n" + i);
+      call(93, names[i], "1", SAVE);
+      assertEqual(retF(), 1, "still made");
+      if (cvarFindVar(names[i]).program === true) saved++;
+    }
+    assert(saved <= MAX_PROGRAM_CVARS && saved < names.length, "capped");
+    forget(...names);
+
+    // a full store
+    for (let i = 0; i < 300; i++) map.set("quake_progcvar_fill" + i, "1");
+    map.set("quake_other", "kept");
+    call(93, "sv_savetest_full", "1", SAVE);
+    cvarSet("sv_savetest_full", "2");
+    assertEqual(map.has("quake_progcvar_sv_savetest_full"), false, "full");
+    assertEqual(map.get("quake_other"), "kept", "another key is left");
+    map.clear();
+
+    // an engine cvar registered later has the name, not the program's key
+    call(93, "sv_savetest_late", "1", SAVE);
+    cvarSet("sv_savetest_late", "6");
+    const engine = new Cvar("sv_savetest_late", "0", true);
+    cvarRegisterVariable(engine);
+    assertEqual(cvarFindVar("sv_savetest_late"), engine, "the engine's");
+    assertEqual(engine.program, false, "no longer a program's");
+    cvarSet("sv_savetest_late", "7");
+    assertEqual(map.get("quake_cvar_sv_savetest_late"), "7", "its own key");
+    assertEqual(map.get("quake_progcvar_sv_savetest_late"), "6", "left alone");
+    assertEqual(
+      swIsServerKey("quake_progcvar_sv_savetest_late"),
+      true,
+      "worker",
+    );
+    assertEqual(
+      swIsServerKey("quake_cvar_sv_savetest_late"),
+      false,
+      "engine's",
+    );
+  } finally {
+    forget(...names, "sv_savetest_full", "sv_savetest_late");
+    setLocalClient(null);
+    storageRegisterSettings(null);
+    restore();
+  }
+});
+
+Deno.test("the server's setattachment sets tag_entity and tag_index, and the world detaches", () => {
+  const restore = setup();
+  const sv = server.sv;
+  const oldState = serverState.sv;
+  const { edicts: oldEdicts, numEdicts, maxEdicts } = sv;
+  const saved = [qcvm.extfields.tag_entity, qcvm.extfields.tag_index];
+  try {
+    serverState.sv = sv;
+    sv.edicts = prAllocEdicts(4, 105);
+    sv.numEdicts = sv.maxEdicts = 4;
+    qcvm.extfields.tag_entity = 100;
+    qcvm.extfields.tag_index = 101;
+    const [, builtin] = prExtbuiltins.find(([n]) => n === "setattachment");
+    const at = qcvm.prBuiltins.indexOf(builtin);
+    assertEqual(at, 443, "its number is DarkPlaces's");
+    const [, child, parent] = sv.edicts;
+    child._floatView[101] = 5;
+    call(at, { int: prEdictToProg(child) }, { int: prEdictToProg(parent) }, "");
+    assertEqual(child._intView[100], prEdictToProg(parent), "attached");
+    assertEqual(child._floatView[101], 0, "a tag name is not looked up");
+    call(at, { int: prEdictToProg(child) }, {
+      int: prEdictToProg(sv.edicts[0]),
+    }, "");
+    assertEqual(child._intView[100], 0, "the world detaches");
+    call(at, { int: prEdictToProg(child) }, { int: prEdictToProg(child) }, "");
+    assertEqual(child._intView[100], 0, "not to itself");
+    qcvm.extfields.tag_entity = -1;
+    qcvm.extfields.tag_index = -1;
+    call(at, { int: prEdictToProg(child) }, { int: prEdictToProg(parent) }, "");
+    assertEqual(child._intView[100], 0, "a progs without the fields: nothing");
+  } finally {
+    [qcvm.extfields.tag_entity, qcvm.extfields.tag_index] = saved;
+    sv.edicts = oldEdicts;
+    sv.numEdicts = numEdicts;
+    sv.maxEdicts = maxEdicts;
+    serverState.sv = oldState;
     restore();
   }
 });

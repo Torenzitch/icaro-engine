@@ -8,9 +8,11 @@ import { conPrintf } from "../console/print.ts";
 import {
   msgWriteByte,
   msgWriteFloat,
+  msgWriteLong,
   msgWriteShort,
 } from "../net/msg_write.ts";
 import {
+  colormodEncode,
   ENTALPHA_ZERO,
   ENTSCALE_DEFAULT,
   entScaleEncode,
@@ -28,6 +30,7 @@ import {
   momentToWire,
   PE_UPDATE_MASK,
   PF_ALPHA,
+  PF_COLORMOD,
   PF_COMMAND,
   PF_DEAD,
   PF_EFFECTS,
@@ -44,6 +47,7 @@ import {
   PF_NOPREDICT,
   PF_ORIGIN1,
   PF_SCALE,
+  PF_SIZE,
   PF_SKINNUM,
   PF_TELEPORT,
   PF_TRAILEFFECT,
@@ -64,7 +68,7 @@ import {
 import { prExtfields } from "../vm/edict.ts";
 import { type Edict, prEdictToProg } from "../vm/edict_mem.ts";
 import { qcvm } from "../vm/progs.ts";
-import { svNoDrawToClient, svTouchesPVS } from "./pvs.ts";
+import { svNoDrawToClient, svTagEntity, svTouchesPVS } from "./pvs.ts";
 import { svCsqcActive, svCsqcIsEntity } from "./csqc.ts";
 import { svPlayerTickOrigin } from "./client_move.ts";
 import { svModelIndex } from "./precache.ts";
@@ -92,6 +96,7 @@ import {
   PS_ALPHA,
   PS_ANGLES,
   PS_BUTTONS,
+  PS_COLORMOD,
   PS_EFFECTS,
   PS_EMITEFFECT,
   PS_FIELDS,
@@ -99,6 +104,8 @@ import {
   PS_FRAME,
   PS_IMPULSE,
   PS_LERPFINISH,
+  PS_MAXS,
+  PS_MINS,
   PS_MODEL,
   PS_ORIGIN,
   PS_SCALE,
@@ -137,15 +144,24 @@ function svHiddenFromClient(ent: Edict, viewer: number): boolean {
  * The effect bits an entity is sent with. For the 2021 rerelease's progs, quad
  * and pent become blue and red and the other bits from 16 to 128 go, as in
  * Quakespasm-Spiked; otherwise Ironwail's effects mask applies.
+ * Deviation: a rerelease progs that also asked for `DP_EF_RED` or
+ * `DP_EF_BLUE` keeps its raw 64 and 128 but still has 16 and 32 translated.
+ * Quakespasm-Spiked sends them raw, where a client reads 32 as EF_ADDITIVE and
+ * draws a pent player with no glow.
  * @see Quakespasm-Spiked Quake/sv_main.c SV_WriteEntitiesToClient
  */
-function svWireEffects(value: number): number {
+export function svWireEffects(value: number): number {
   let effects = value | 0;
+  const mask = qcvm.prEffectsMask;
   if (qcvm.brokenEffects === false) {
-    return effects & qcvm.prEffectsMask;
-  }
-  if ((effects & 0xf0) !== 0) {
+    if (mask !== -1) return effects & mask;
+    // the rerelease's progs, with its 64 and 128 meant as the extension says
+    if ((effects & 0x30) === 0) return effects;
+    effects &= ~0x30;
+  } else if ((effects & 0xf0) !== 0) {
     effects &= ~0xf0;
+  }
+  if ((value | 0) & (EF_QEX_QUADLIGHT | EF_QEX_PENTALIGHT)) {
     if (((value | 0) & EF_QEX_QUADLIGHT) !== 0) effects |= EF_BLUE;
     if (((value | 0) & EF_QEX_PENTALIGHT) !== 0) effects |= EF_RED;
   }
@@ -238,6 +254,9 @@ export function svWriteEntitiesToClient(
     // the rest are fields of the delta (svWriteDelta), whatever they were
     // for the entity before: _state is reused
     state.scale = svEntScale(ent); // QuakeSpasm sv_main.c: ent->scale
+    state.colormod = svEntColormod(ent);
+    state.tagEntity = svTagEntityWire(ent);
+    state.tagIndex = state.tagEntity === 0 ? 0 : svTagIndexWire(ent);
     state.lerpFinish = svLerpFinishWire(ent);
     state.trailEffect = svTrailEffect(ent);
     state.emitEffect = svEmitEffect(ent);
@@ -275,6 +294,41 @@ export function svEntScale(ent: Edict): number {
     return ENTSCALE_DEFAULT;
   }
   return entScaleEncode(ent._fieldAccessor.getFloat(prExtfields.scale));
+}
+
+/**
+ * `.tag_entity` as an entity number for PE_TAGINFO, 0 for none. A number past
+ * what the wire holds (a short) is none.
+ */
+function svTagEntityWire(ent: Edict): number {
+  const num = svTagEntity(ent);
+  return num > 0 && num <= 0xFFFF ? num : 0;
+}
+
+/** `.tag_index` as the byte PE_TAGINFO holds, 0 for none */
+function svTagIndexWire(ent: Edict): number {
+  const at = prExtfields.tag_index;
+  if (at < 0) return 0;
+  const index = ent._fieldAccessor.getFloat(at);
+  return index >= 0 && index <= 255 ? index | 0 : 0;
+}
+
+/**
+ * Quakespasm-Spiked sv_main.c SV_BuildEntityState: the "colormod" field as
+ * colormodEncode packs it, or 0 (untinted) when the progs lacks it or it is
+ * 0 0 0.
+ */
+export function svEntColormod(ent: Edict): number {
+  const at = prExtfields.colormod;
+  if (at < 0) {
+    return 0;
+  }
+  const fields = ent._fieldAccessor;
+  return colormodEncode(
+    fields.getFloat(at),
+    fields.getFloat(at + 1),
+    fields.getFloat(at + 2),
+  );
 }
 
 /**
@@ -361,7 +415,25 @@ export function svWritePlayersToClient(
   const ti = record.ints;
   const tf = record.floats;
 
+  // The slot of the player this snapshot is for, or -1. A player is only
+  // written if the player's own entry, when it comes later, still has its
+  // room: prediction needs it, so the others are left out of this snapshot.
+  // The loop starts at a different slot each snapshot (a slot byte names each
+  // player, so the order is free), so it is not always the same slots that
+  // are left out when the datagram is full.
+  let selfSlot = -1;
   for (let j = 0; j < svs.maxclients; j++) {
+    if (svs.clients[j].edict === clent) {
+      selfSlot = j;
+      break;
+    }
+  }
+
+  const count = svs.maxclients;
+  const start = client.outgoingSequence % count;
+  const selfPos = selfSlot >= 0 ? (selfSlot - start + count) % count : -1;
+  for (let n = 0; n < count; n++) {
+    const j = start + n < count ? start + n : start + n - count;
     const cl = svs.clients[j];
     const ent = cl.edict;
     if (ent == null || ent.v == null) {
@@ -395,13 +467,22 @@ export function svWritePlayersToClient(
 
     // leave room for this player and an empty packetentities after it;
     // C has no playerinfo, so this mirrors its per-entity overflow check.
-    // The players after it are not in this snapshot.
-    if (
-      msg.maxsize - msg.cursize <
-        MAX_PLAYERINFO_BYTES + MIN_PACKETENTITIES_BYTES
-    ) {
+    // The players after it are not in this snapshot, and a player's own
+    // entry, if it comes after this one, keeps its room.
+    const room = msg.maxsize - msg.cursize;
+    if (room < MAX_PLAYERINFO_BYTES + MIN_PACKETENTITIES_BYTES) {
       conPrintf("packet overflow\n");
       return;
+    }
+    // no room for this player and the player's own entry after it: this
+    // one is left out, as the one above leaves out the rest, and the loop
+    // goes on to the own entry
+    if (
+      selfPos > n &&
+      room < 2 * MAX_PLAYERINFO_BYTES + MIN_PACKETENTITIES_BYTES
+    ) {
+      conPrintf("packet overflow\n");
+      continue;
     }
 
     // the base: the player's state in it, or the default if not there
@@ -458,7 +539,7 @@ export function svWritePlayersToClient(
       ti[tat + PS_VELOCITY + i] = wireShort(ent.v.velocity[i] | 0);
     }
     ti[tat + PS_WEAPONFRAME] = self ? (ent.v.weaponframe | 0) & 0xFFFF : 0;
-    ti[tat + PS_EFFECTS] = svWireEffects(ent.v.effects) & 0xFF;
+    ti[tat + PS_EFFECTS] = svWireEffects(ent.v.effects);
     ti[tat + PS_MODEL] = (ent.v.modelindex | 0) & 0xFFFF;
     ti[tat + PS_SKIN] = (ent.v.skin | 0) & 0xFF;
     svUpdateEntAlpha(ent);
@@ -469,6 +550,12 @@ export function svWritePlayersToClient(
     ti[tat + PS_LERPFINISH] = svLerpFinishWire(ent) & 0xFFFF;
     ti[tat + PS_TRAILEFFECT] = svTrailEffect(ent) & 0xFFFF;
     ti[tat + PS_EMITEFFECT] = svEmitEffect(ent) & 0xFFFF;
+    ti[tat + PS_COLORMOD] = svEntColormod(ent);
+    // the box prediction moves and clips this player by, exactly
+    for (let i = 0; i < 3; i++) {
+      tf[tat + PS_MINS + i] = ent.v.mins[i];
+      tf[tat + PS_MAXS + i] = ent.v.maxs[i];
+    }
 
     // the delta bits: what differs from the base
     let pflags = 0;
@@ -503,6 +590,19 @@ export function svWritePlayersToClient(
     }
     if (ti[tat + PS_EMITEFFECT] !== fi[fat + PS_EMITEFFECT]) {
       pflags |= PF_EMITEFFECT;
+    }
+    if (ti[tat + PS_COLORMOD] !== fi[fat + PS_COLORMOD]) {
+      pflags |= PF_COLORMOD;
+    }
+
+    for (let i = 0; i < 3; i++) {
+      if (
+        tf[tat + PS_MINS + i] !== ff[fat + PS_MINS + i] ||
+        tf[tat + PS_MAXS + i] !== ff[fat + PS_MAXS + i]
+      ) {
+        pflags |= PF_SIZE;
+        break;
+      }
     }
 
     // the value bits: the state, in every message
@@ -569,7 +669,7 @@ export function svWritePlayersToClient(
     if (pflags & PF_WEAPONFRAME) {
       msgWriteShort(msg, ti[tat + PS_WEAPONFRAME]); // QW: a byte
     }
-    if (pflags & PF_EFFECTS) msgWriteByte(msg, ti[tat + PS_EFFECTS]);
+    if (pflags & PF_EFFECTS) msgWriteLong(msg, ti[tat + PS_EFFECTS]);
     if (pflags & PF_MODEL) {
       msgWriteShort(msg, ti[tat + PS_MODEL]); // QW: a byte (MAX_MODELS 4096 here)
     }
@@ -580,6 +680,16 @@ export function svWritePlayersToClient(
     if (pflags & PF_LERPFINISH) msgWriteShort(msg, ti[tat + PS_LERPFINISH]);
     if (pflags & PF_TRAILEFFECT) msgWriteShort(msg, ti[tat + PS_TRAILEFFECT]);
     if (pflags & PF_EMITEFFECT) msgWriteShort(msg, ti[tat + PS_EMITEFFECT]);
+    if (pflags & PF_COLORMOD) {
+      const colormod = ti[tat + PS_COLORMOD];
+      msgWriteByte(msg, colormod & 0xFF);
+      msgWriteByte(msg, (colormod >> 8) & 0xFF);
+      msgWriteByte(msg, (colormod >> 16) & 0xFF);
+    }
+    if (pflags & PF_SIZE) {
+      for (let i = 0; i < 3; i++) msgWriteFloat(msg, tf[tat + PS_MINS + i]);
+      for (let i = 0; i < 3; i++) msgWriteFloat(msg, tf[tat + PS_MAXS + i]);
+    }
 
     record.present |= 1 << j;
   }

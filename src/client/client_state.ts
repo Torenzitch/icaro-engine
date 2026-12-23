@@ -103,16 +103,16 @@ interface ClState {
     ) => boolean)
     | null;
   /**
-   * Not in C: CSQC_Event_Sound (entity, channel, sample, volume 0 to 255,
-   * attenuation, origin, flags); true when the program swallowed the sound.
-   * @see Quakespasm-Spiked Quake/cl_parse.c CL_ParseStartSoundPacket
-   */
-  /**
    * Not in C: CSQC_Input_Frame, which sees the move about to be sent and may
    * change it (input.ts clSendMove).
    * @see Quakespasm-Spiked Quake/cl_input.c CL_SendMove
    */
   csqcInputFrame: ((cmd: InputCmd) => void) | null;
+  /**
+   * Not in C: CSQC_Event_Sound (entity, channel, sample, volume 0 to 255,
+   * attenuation, origin, flags); true when the program swallowed the sound.
+   * @see Quakespasm-Spiked Quake/cl_parse.c CL_ParseStartSoundPacket
+   */
   csqcEventSound:
     | ((
       entnum: number,
@@ -143,12 +143,13 @@ interface ClState {
   /**
    * Not in C: the frame's engine entities offered to the program's
    * `deltalisten` listeners (delta.ts): the start, each entity about
-   * to be added to the scene (true when the program draws it), the end.
+   * to be added to the scene (0, or the DELTA_ bits: the program draws it),
+   * the end.
    * Set for a full program.
    * @see FTEQW engine/client/pr_csqc.c CSQC_DeltaStart
    */
   csqcDeltaStart: (() => void) | null;
-  csqcDeltaUpdate: ((ent: Entity, entnum: number) => boolean) | null;
+  csqcDeltaUpdate: ((ent: Entity, entnum: number) => number) | null;
   csqcDeltaEnd: (() => void) | null;
   /**
    * Not in C: CSQC_Parse_Event, which reads the rest of its svcfte_cgamepacket
@@ -162,6 +163,8 @@ interface ClState {
    * @see Quakespasm-Spiked Quake/cl_tent.c CL_ParseTEnt
    */
   csqcParseTempEntity: (() => boolean) | null;
+  /** Not in C: svc_setpause arrived, so `setpause`'s request has its answer */
+  csqcSetpause: ((paused: number) => void) | null;
   /**
    * scrUpdateScreen's view, in the program (CSQC_UpdateView): draws the frame's
    * view and returns true, or returns false when the engine has to
@@ -170,6 +173,11 @@ interface ClState {
 }
 
 function clNotInitialised(): void {}
+
+/** What `csqcDeltaUpdate` answers: the program draws the entity */
+export const DELTA_TAKEN = 1;
+/** The program draws it, and the engine draws no trail (RSES_NOTRAILS) */
+export const DELTA_NOTRAILS = 2;
 
 /** The client state (WinQuake cl_main.c and QW cl_parse.c globals). */
 export const clState: ClState = {
@@ -199,5 +207,6 @@ export const clState: ClState = {
   csqcDeltaEnd: null,
   csqcParseEvent: null,
   csqcParseTempEntity: null,
+  csqcSetpause: null,
   csqcUpdateView: null,
 };

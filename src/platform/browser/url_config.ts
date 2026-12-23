@@ -120,7 +120,7 @@ const PARTICLES_ARG = /^[0-9]+$/;
 export const URLCFG_PARTICLES_MAX = 262144;
 
 // ?listen=<n> stands in for -listen <n> (host.c Host_FindMaxClients): this tab
-// can host n players (MAX_SERVER_CLIENTS, 16, caps larger values; 0 means 8) and
+// can host n players (BROWSER_HOST_MAX_PLAYERS, 16, caps larger values; 0 means 8) and
 // starts in deathmatch mode when n > 1, as the C does with the flag. ?listen
 // with no value is -listen alone, 8 players.
 const LISTEN_ARG = /^[0-9]{1,3}$/;
@@ -196,6 +196,7 @@ const MENU_CVARS = [
   "gl_cshiftpercent_damage",
   "gl_cshiftpercent_bonus",
   "gl_cshiftpercent_powerup",
+  "gl_polyblend",
   "gl_nocolors",
   "gl_picmip",
   "gl_max_size",
@@ -266,8 +267,6 @@ const OWN_CVARS: Readonly<Record<string, URLCfgCvarSpec>> = {
   scr_crosshairscale: { type: "float", min: 0, max: 10 },
   r_particles:        { type: "int", min: 0, max: 2 },
   r_viewmodel_quake:  { type: "bool" },
-  // no menu row: the gamma pass applies tints for 0, gl_cshiftpercent drops them
-  gl_polyblend:       { type: "bool" },
   volume:             { type: "float", min: 0, max: 1 },
   bgmvolume:          { type: "float", min: 0, max: 1 },
   sensitivity:        { type: "float", min: 0.1, max: 30 },
