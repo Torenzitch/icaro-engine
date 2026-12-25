@@ -846,7 +846,7 @@ Deno.test("the player's body pitches a third of the view, and the view the whole
   }
 });
 
-Deno.test("a hit kicks by the view's whole pitch, also from an entity the view just moved to", () => {
+Deno.test("a hit kicks by the view's own angles, also from an entity the view just moved to", () => {
   if (cvarFindVar("cl_bobcycle") === null) view.vInit();
   const [, player, camera] = client.clEntities;
   const undo = [
@@ -888,10 +888,10 @@ Deno.test("a hit kicks by the view's whole pitch, also from an entity the view j
     cl.velocity.fill(0);
     cl.viewangles.set([60, 30, 0]);
     for (const ent of [player, camera]) ent.origin.fill(0);
-    player.angles.set([0, 0, 8]);
+    player.angles.set([0, 0, 8]); // its lean isn't the view's
     camera.angles.set([10, 200, 8]); // its own, until it has had a view
-    // id's model has the view's pitch the other way
-    angleVectors([-60, 30, 8], forward, right, up);
+    angleVectors(cl.viewangles, forward, right, up);
+    assertNear(forward[2], -Math.sin(Math.PI / 3), 1e-6, "looking down");
     for (const num of [1, 2]) {
       view.vResetEffects();
       cl.viewentity = 1;
