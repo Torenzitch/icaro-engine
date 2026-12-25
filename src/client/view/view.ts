@@ -820,21 +820,21 @@ function vAddIdle() {
 
 /**
  * Roll is induced by movement and damage
- * @param entangles the view entity's angles, with the view's whole pitch
  * @see WinQuake/view.c V_CalcViewRoll
  */
-function vCalcViewRoll(entangles: Vec3Read, frametime: number): void {
+function vCalcViewRoll(frametime: number): void {
   // In WebXR the headset owns the view orientation: rolling or kicking the
   // rig is a comfort problem, so skip strafe roll, damage kick and the dead
   // roll (the kick timer still runs down).
   const xr = isXRActive();
 
-  // QuakeWorld uses predicted angles and velocity for roll calculation;
-  // WinQuake uses cl_entities[cl.viewentity].angles and cl.velocity
+  // Deliberate deviation, from FTEQW (view.c V_CalcViewRoll, simangles): the
+  // view's own angles, also without prediction. id takes the model's, whose
+  // pitch is backward and which leans.
   if (xr === false) {
     const side = vUsePrediction() ?
       vCalcRoll(clSimangles, clSimvel) :
-      vCalcRoll(entangles, cl.velocity);
+      vCalcRoll(cl.viewangles, cl.velocity);
     rRefdef.viewangles[ROLL] += side;
     // a portal crossing's roll, easing back to level (prediction.ts)
     rRefdef.viewangles[ROLL] += clPortalRoll(frametime);
@@ -941,12 +941,6 @@ export function vCalcRefdef(): void {
   ent.angles[YAW] = cl.viewangles[YAW];
   ent.angles[PITCH] = -cl.viewangles[PITCH] / 3;
 
-  // the view's own angles with the model's roll, as id has them in the model
-  const angles = _calcrefdefAngles;
-  angles[PITCH] = -cl.viewangles[PITCH]; // because entity pitches are actually backward
-  angles[YAW] = ent.angles[YAW];
-  angles[ROLL] = ent.angles[ROLL];
-
   // no view bob in WebXR (comfort)
   const bob = xr ? 0 : vCalcBob(frametime);
 
@@ -962,7 +956,7 @@ export function vCalcRefdef(): void {
   rRefdef.vieworg[2] += 1.0 / 32;
 
   vectorCopy(cl.viewangles, rRefdef.viewangles);
-  vCalcViewRoll(angles, frametime);
+  vCalcViewRoll(frametime);
   if (xr === false) {
     vAddIdle();
   }
@@ -974,8 +968,11 @@ export function vCalcRefdef(): void {
   if (usePrediction) {
     angleVectors(clSimangles, forward, right, up);
   } else {
-    // Use entity angles like WinQuake for local play
+    // the view's angles with the model's roll, as WinQuake for local play
+    const angles = _calcrefdefAngles;
     angles[PITCH] = cl.viewangles[PITCH];
+    angles[YAW] = cl.viewangles[YAW];
+    angles[ROLL] = ent.angles[ROLL];
     angleVectors(angles, forward, right, up);
   }
 

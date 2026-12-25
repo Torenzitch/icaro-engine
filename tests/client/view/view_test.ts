@@ -821,7 +821,7 @@ Deno.test("the player's body pitches a third of the view, and the view the whole
     cl.velocity.set([150, -100, 0]);
     ent.origin.fill(0);
     for (const pitch of [60, -60]) {
-      cl.viewangles.set([pitch, 70, 0]);
+      cl.viewangles.set([pitch, 70, 20]); // rolled, or the pitch has no part
       ent.angles.set([0, 0, 8]); // the relink's lean
       cvarSet("scr_ofsx", "0");
       view.vCalcRefdef();
@@ -829,8 +829,9 @@ Deno.test("the player's body pitches a third of the view, and the view the whole
       assertEqual(ent.angles[1], 70, "its yaw");
       assertEqual(ent.angles[2], 8, "its lean");
       assertNear(rRefdef.viewangles[0], pitch, 1e-4, "the view's pitch");
-      const lean = vCalcRoll([-pitch, 70, 8], cl.velocity);
-      assertNear(rRefdef.viewangles[2], lean, 1e-4, "the view's roll");
+      // the view rolls by its own angles, not the body's
+      const roll = 20 + vCalcRoll([pitch, 70, 20], cl.velocity);
+      assertNear(rRefdef.viewangles[2], roll, 1e-4, "the view's roll");
       // an offset along the view goes by its whole pitch
       const height = rRefdef.vieworg[2];
       cvarSet("scr_ofsx", "4");
