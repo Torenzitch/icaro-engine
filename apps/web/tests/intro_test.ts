@@ -1777,7 +1777,7 @@ Deno.test("Intro_LocalLibreQuake: HEAD for static/'s LibreQuake on a dev host or
 
 Deno.test("Intro_LocalLibreQuake: waits for a slow server, but not for good", async () => {
   // a dev server that is compiling the page's modules answers after seconds
-  const served = async (seconds) => {
+  const served = async (seconds: number) => {
     let limit = Infinity;
     const timeout = AbortSignal.timeout;
     AbortSignal.timeout = (ms) => {
@@ -1785,7 +1785,7 @@ Deno.test("Intro_LocalLibreQuake: waits for a slow server, but not for good", as
       return new AbortController().signal;
     };
     const f = headFetch({ "static/librequake/id1/pak0.pak": { status: 200 } });
-    const fetch = (path, init) =>
+    const fetch: typeof globalThis.fetch = (path, init) =>
       seconds < limit ?
         f.fetch(path, init) :
         Promise.reject(new DOMException("timed out", "TimeoutError"));
