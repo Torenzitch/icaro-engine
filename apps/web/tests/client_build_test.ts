@@ -99,7 +99,7 @@ import { EnginePak_Build } from "../../../content/base/gen/engine_pak.js";
 import {
   LauncherArt_Build,
   LauncherArt_Paths,
-} from "../../../content/base/gen/launcher_art.js";
+} from "../../../content/base/gen/launcher_art.ts";
 import { Base_ReadSources } from "../../../content/base/gen/sources.ts";
 import { Pak_Write } from "../../../tools/formats/pak.ts";
 import { COM_RESERVED_GAMEDIRS } from "../../../src/platform/sys.ts";
@@ -128,7 +128,7 @@ Deno.test("client build: allowlist takes the client and nothing else", () => {
       "server/cert.pem",
       "apps/web/tests/client_build_test.ts",
       "docs/README.md",
-      "content/base/gen/launcher_art.js",
+      "content/base/gen/launcher_art.ts",
       "apps/lobby/worker/wrangler.jsonc",
       "deno.json",
       "package.json",
