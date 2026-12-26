@@ -900,7 +900,7 @@ Deno.test("a hit kicks by the view's own angles, a camera's and a predicted play
     // what prediction has of the player, apart from the rest
     clSimangles.set([-40, 100, 0]);
     clSimorg.set([64, 0, 0]);
-    clSimvel.fill(0);
+    clSimvel.set([100, 0, 0]); // to the right of the predicted view
     for (const name of ["the player", "a camera", "a predicted player"]) {
       const predicts = name === "a predicted player";
       const num = name === "a camera" ? 2 : 1;
@@ -914,6 +914,9 @@ Deno.test("a hit kicks by the view's own angles, a camera's and a predicted play
       view.vResetEffects();
       cl.viewentity = 1;
       const still = draw();
+      const roll = predicts ? vCalcRoll(clSimangles, clSimvel) : 0;
+      assertEqual(roll !== 0, predicts, name + " strafes");
+      assertNear(still[2], roll, 1e-4, name + ": the still view's roll");
       cl.viewentity = num;
       // 20 of armour and 40 of blood, from (32, 0, 24): 0.8, 0, 0.6 away, or
       // -0.8, 0, 0.6 from where the player is predicted
