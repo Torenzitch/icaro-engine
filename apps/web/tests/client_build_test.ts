@@ -101,7 +101,7 @@ import {
   LauncherArt_Paths,
 } from "../../../content/base/gen/launcher_art.js";
 import { Base_ReadSources } from "../../../content/base/gen/sources.ts";
-import { Pak_Write } from "../../../tools/formats/pak.js";
+import { Pak_Write } from "../../../tools/formats/pak.ts";
 import { COM_RESERVED_GAMEDIRS } from "../../../src/platform/sys.ts";
 import { quakeProducts } from "../../../src/games/quake/products.ts";
 
