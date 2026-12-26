@@ -53,6 +53,38 @@ con.conSetExternals({
   drawGetVirtualHeight: drawGetVirtualHeight,
 });
 
+Deno.test("con_enginemenu 0 keeps the engine's menu and console shut", () => {
+  const { K_ESCAPE, key_console, key_game } = keyCodes;
+  const { client: was } = gameClientState;
+  let menus = 0;
+  gameClientState.client = {
+    ...was,
+    toggleMenu: () => menus++,
+    menuMain: () => menus++,
+    endLoadingPlaque() {},
+  };
+  const press = () => {
+    keys.keyEvent(K_ESCAPE, true);
+    keys.keyEvent(K_ESCAPE, false);
+  };
+  try {
+    keyState.keyDest = key_game;
+    cvar.cvarSet("con_enginemenu", "0");
+    press();
+    con.conToggleConsoleF();
+    assertEqual(menus, 0, "no menu");
+    assertEqual(keyState.keyDest, key_game, "no console");
+    cvar.cvarSet("con_enginemenu", "1");
+    press();
+    con.conToggleConsoleF();
+    assertEqual(menus, 1, "the menu opens again");
+    assertEqual(keyState.keyDest, key_console, "and the console");
+  } finally {
+    keyState.keyDest = key_game;
+    gameClientState.client = was;
+  }
+});
+
 const {
   K_ENTER,
   K_TAB,

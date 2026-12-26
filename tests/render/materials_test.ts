@@ -679,7 +679,7 @@ Deno.test({
         [spriteMesh(red), spriteMesh(green)],
         builds,
       );
-      assertEqual(builds.count, 2, "builds for two sprite materials");
+      assertEqual(builds.count, 1, "builds for two sprite materials");
       assert(
         sprites[0] > 0 && sprites[1] === 0 && sprites[2] === 0,
         "red sprite " + sprites,
@@ -701,7 +701,7 @@ Deno.test({
         [spriteMesh(blue, true), spriteMesh(red, true)],
         builds,
       );
-      assertEqual(builds.count, 2, "builds for two decal materials");
+      assertEqual(builds.count, 1, "builds for two decal materials");
       assert(
         decals[2] > 0 && decals[0] === 0 && decals[4] > 0 && decals[6] === 0,
         "decals " + decals,

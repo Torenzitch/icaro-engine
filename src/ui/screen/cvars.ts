@@ -47,6 +47,13 @@ export const scr_gamma2d = {
   string: "1",
   value: 1,
 };
+// Icaro: 0 never draws the "net" picture of a late server (SCR_DrawNet), for a
+// game whose players shouldn't see the engine's own pictures. Quake has no cvar
+export const scr_neticon = {
+  name: "scr_neticon",
+  string: "1",
+  value: 1,
+};
 export const scr_centertime = {
   name: "scr_centertime",
   string: "2",

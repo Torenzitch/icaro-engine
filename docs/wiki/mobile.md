@@ -81,6 +81,9 @@ default) follows the thumb once it passes the rim, so a reversal answers at once
 is fixed at one place. With no thumb on it, a faint stick shows at that place for all
 three; only the fixed one has to be touched there.
 
+`touch_stick_straight` (degrees, off by default) makes a push that is nearly straight
+ahead or back walk dead straight, for games with narrow ways.
+
 DOWN shows only while it does something: in water, flying, in noclip or on a ladder, and
 for a second after. A mod's QuakeC may read `+movedown` for anything, so a game directory
 other than `id1`, `hipnotic` or `rogue` (or any game over Icaro's base) always shows it.

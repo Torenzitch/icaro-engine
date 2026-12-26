@@ -74,6 +74,7 @@ import {
   shiftLeft,
   shiftRight,
   sin,
+  smoothstep,
   sqrt,
   sRGBTransferEOTF,
   sRGBTransferOETF,
@@ -2283,6 +2284,8 @@ export function glCreateSpriteMaterial(
     alphaTest: 0.5,
     depthWrite: false,
     side: THREE.DoubleSide,
+    // one flat quad: three's second draw, for the other side, shows nothing
+    forceSinglePass: true,
     fog: true,
   });
   material.lights = false;
@@ -2328,6 +2331,9 @@ export function glCreateScriptParticleMaterial(
     depthWrite: false,
     transparent: true,
     side: THREE.DoubleSide,
+    // three would draw them all twice, for each side in turn. Only the flat ones
+    // wind either way, by whether the eye is above or below them
+    forceSinglePass: true,
     // QSS draws every scripted particle and decal with fog off
     fog: false,
   });
@@ -2521,6 +2527,7 @@ export interface GammaUniforms {
   uFxaa: FloatUniform;
   uTexel: ReturnType<typeof _vec2Uniform>;
   uVignette: FloatUniform;
+  uGrade: FloatUniform;
 }
 
 /**
@@ -2546,6 +2553,7 @@ export function glCreateGammaUniforms(): GammaUniforms {
     uFxaa: uniform(0.0),
     uTexel: _vec2Uniform(1, 1),
     uVignette: uniform(0.0),
+    uGrade: uniform(0.0),
   };
 }
 
@@ -2635,9 +2643,11 @@ function _tslFineView(uniforms: GammaUniforms) {
   const smooth = select(lf.lessThan(lo).or(lf.greaterThan(hi)), near, far);
   const edge = hi.sub(lo).greaterThan(max(float(0.03), hi.mul(0.1)));
   const base = select(edge.and(uniforms.uFxaa.greaterThan(0.5)), smooth, mid);
-  const lit = base.add(
-    uniforms.bloomTexNode.sample(at).rgb.mul(uniforms.uBloom),
-  ).toVar();
+  // the glow falls round what is bright and hardly on it, so what is painted
+  // on a lamp or a moon can still be read
+  const glow = uniforms.bloomTexNode.sample(at).rgb.mul(uniforms.uBloom);
+  const lit = base.add(glow.mul(float(1.0).sub(smoothstep(0.3, 0.78, m))))
+    .toVar();
   // light past white keeps its hue, and pales a little, where each channel
   // clipping by itself would turn gold to lemon
   const peak = max(lit.r, max(lit.g, lit.b)).toVar();
@@ -2718,6 +2728,19 @@ export function glCreateGammaMaterial(
     }
 
     if (kind === "fine") {
+      // graded (r_grade): colour drawn out a little, a soft curve, and the
+      // shadows cooler than the lights
+      const g = uniforms.uGrade;
+      const l = dot(rgb, vec3(0.299, 0.587, 0.114)).toVar();
+      rgb.assign(max(mix(vec3(l), rgb, g.mul(0.14).add(1.0)), vec3(0.0)));
+      const curved = rgb.mul(rgb).mul(vec3(3.0).sub(rgb.mul(2.0)));
+      // most in the lights: a dark room stays one that can be seen
+      rgb.assign(mix(rgb, curved, g.mul(smoothstep(0.1, 0.7, l)).mul(0.45)));
+      const dark = float(1.0).sub(clamp(l.mul(2.2), 0.0, 1.0));
+      rgb.addAssign(vec3(-0.004, 0.005, 0.02).mul(dark.mul(dark)).mul(g));
+      rgb.mulAssign(
+        mix(vec3(1.0), vec3(1.05, 1.0, 0.92), g.mul(smoothstep(0.3, 0.9, l))),
+      );
       // darker towards the corners, as a lens is
       const off = uv().sub(0.5);
       const edge = clamp(dot(off, off).mul(2.0), 0.0, 1.0);
@@ -3153,6 +3176,10 @@ export function glCreateDraw2DMaterial(
   material.toneMapped = false;
   material.fog = false;
   material.side = THREE.DoubleSide;
+  // three draws a two-sided transparent mesh twice, its back faces first: a
+  // batch's lines and polygons can wind the other way from its pictures, and
+  // would leave the list's order
+  material.forceSinglePass = true;
 
   const p = attribute("position", "vec2");
   material.vertexNode = vec4(
@@ -3206,6 +3233,9 @@ export function glCreateShadowMaterial(): MeshBasicNodeMaterial {
     opacity: 0.5,
     depthWrite: false,
     side: THREE.DoubleSide,
+    // flat and all one colour: the order of its faces doesn't show, so three
+    // needn't draw the back ones first in a draw of their own
+    forceSinglePass: true,
     fog: true,
   });
   material.lights = false;
@@ -3234,6 +3264,10 @@ export function glCreateScenePolyMaterial(
   // Quake's faces are clockwise seen from the front, which three's BackSide
   // draws (GLQuake culls GL_FRONT)
   material.side = twoSided ? THREE.DoubleSide : THREE.BackSide;
+  // three draws a two-sided transparent mesh twice, its back faces first: a
+  // run's polygons can wind either way, and would leave the order of the
+  // program's calls, which FTEQW keeps
+  material.forceSinglePass = true;
   if (blend === 1) {
     _additive(material);
   } else if (blend === 2) {

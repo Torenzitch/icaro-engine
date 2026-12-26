@@ -22,6 +22,7 @@ import {
 import {
   r_bloom,
   r_fxaa,
+  r_grade,
   r_vignette,
   rBloom,
   rBloomContextRestored,
@@ -129,7 +130,7 @@ export function rGammaWarmup(): {
   }
   if (warmupScene === null) {
     warmupScene = new THREE.Scene();
-    for (const kind of ["view", "warp"] as const) {
+    for (const kind of ["view", "warp", "fine"] as const) {
       const mesh = new THREE.Mesh(
         pass.mesh.geometry,
         rGammaMaterial(pass, kind, 0),
@@ -224,6 +225,7 @@ export function rGammaCorrect(time: number): void {
     if (glow !== null) gammaUniforms.bloomTexNode.value = glow;
     gammaUniforms.uBloom.value = glow === null ? 0 : r_bloom.value;
     gammaUniforms.uVignette.value = r_vignette.value;
+    gammaUniforms.uGrade.value = r_grade.value;
     gammaUniforms.uFxaa.value = r_fxaa.value !== 0 ? 1 : 0;
     gammaUniforms.uTexel.value.set(1 / image.width, 1 / image.height);
   }

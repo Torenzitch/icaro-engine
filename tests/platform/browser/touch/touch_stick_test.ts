@@ -48,3 +48,26 @@ Deno.test("stick: fixed stays at its place wherever the thumb lands", () =>
     assertNear(touch.touchGetMoveInput().right, 1, 1e-9, "full right");
     assertEqual(base.style.transform, at, "the base stays");
   }));
+
+Deno.test("stick: touch_stick_straight walks straight near ahead and back, with no step beyond", () =>
+  withTouchControls(
+    { touch_stick: "0", touch_stick_straight: "12" },
+    ({ touch, touched }) => {
+      const at = (degrees) => {
+        const a = degrees * Math.PI / 180;
+        touched.move(1, 150 + 60 * Math.sin(a), 300 - 60 * Math.cos(a));
+        const { forward, right } = touch.touchGetMoveInput();
+        return { forward, right };
+      };
+      touched.down(1, 150, 300);
+      for (const [degrees, forward] of [[0, 1], [10, 1], [-11, 1], [170, -1]]) {
+        const got = at(degrees);
+        assertNear(got.right, 0, 1e-9, `straight at ${degrees}`);
+        assertNear(got.forward, forward, 1e-9, `full speed at ${degrees}`);
+      }
+      assertEqual(at(13).right > 0 && at(13).right < 0.05, true, "eases in");
+      assertEqual(at(-45).right < -0.5, true, "a diagonal is one");
+      assertNear(at(90).right, 1, 1e-9, "sideways is sideways");
+      assertNear(at(90).forward, 0, 1e-9, "and nothing else");
+    },
+  ));

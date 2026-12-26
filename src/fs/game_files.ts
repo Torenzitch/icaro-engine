@@ -15,6 +15,7 @@ import {
   pakReadBody,
   pakTakePrefetched,
 } from "../platform/pak_prefetch.ts";
+import { pakLateReader } from "../platform/pak_late.ts";
 import { comGameDirIsValid, sysError, sysPrintf } from "../platform/sys.ts";
 import { comCheckParm } from "../console/args.ts";
 import { comArgsState } from "../console/args_state.ts";
@@ -327,6 +328,19 @@ export function comSetOnDemandBlobs(on: boolean): void {
 /** Whether `filename` is in a pak that `comEnsureFile` has yet to read it from. */
 export function comFileUnfetched(filename: string): boolean {
   return defaultPakFs.isUnfetched(filename);
+}
+
+/**
+ * Whether `filename` may still be downloading behind the game, in its late pak
+ * (`src/platform/pak_late.ts`): nothing should hold a level for it.
+ */
+export function comFileLate(filename: string): boolean {
+  return defaultPakFs.isLate(filename);
+}
+
+/** Mounts games' late paks from now on: for a page, not for a server. */
+export function comMountLatePaks(): void {
+  defaultPakFs.setLatePaks(pakLateReader);
 }
 
 /** Drops what a map's precache fetched, once it is all decoded. */

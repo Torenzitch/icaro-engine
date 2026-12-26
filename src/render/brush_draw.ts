@@ -22,23 +22,38 @@ import {
   type SkySurface,
 } from "./definitions.ts";
 import {
+  glCreateWorldArrayMaterial,
   glCreateWorldMaterial,
   glWorldMaterialDiffuse,
   type WorldNodeMaterial,
 } from "./materials.ts";
-import type { InstanceTable } from "../platform/ports/scene_port.ts";
+import {
+  INSTANCE_OUT,
+  type InstanceTable,
+} from "../platform/ports/scene_port.ts";
 import { rState } from "./render_state.ts";
 import { rReadFrameClock } from "./surface_anim.ts";
-import { type BrushSkyFace, rBrushModelMeshes } from "./brush_meshes.ts";
+import {
+  type BrushJoinedGroup,
+  type BrushSkyFace,
+  rBrushModelMeshes,
+} from "./brush_meshes.ts";
+import {
+  brushBatchBegin,
+  brushBatchDispose,
+  brushBatchDraw,
+} from "./brush_batch.ts";
 import { BACKFACE_EPSILON } from "./shared/tables.ts";
 import { _skySurfaces, rSetStatic } from "./surface_state.ts";
 import {
   lightmapGpuUsed,
   lightmapTextures,
+  rArrayLightmap,
   rNeedLightmapBlock,
 } from "./lightmap.ts";
 import {
   createQuakeLightmapMaterial,
+  FENCE_ALPHATEST,
   rSurfaceAlphaTest,
 } from "./world_meshes.ts";
 import { rBuildBrushLiquids, rUpdateBrushLiquids } from "./water.ts";
@@ -96,6 +111,35 @@ function rBrushMaterial(
   return material;
 }
 
+// The materials of the joined groups (brush_meshes.ts), by texture array, then
+// lightmap array and fence
+const _joinedMaterialCache = new Map<
+  BrushJoinedGroup["cls"],
+  Map<number, WorldNodeMaterial>
+>();
+
+/** The material that draws a joined group: a world batch's of the same arrays. */
+function rJoinedMaterial(group: BrushJoinedGroup): WorldNodeMaterial {
+  let byLight = _joinedMaterialCache.get(group.cls);
+  if (byLight === undefined) {
+    byLight = new Map();
+    _joinedMaterialCache.set(group.cls, byLight);
+  }
+  const key = group.lightmapArray * 2 + (group.cutout ? 1 : 0);
+  let material = byLight.get(key);
+  if (material === undefined) {
+    material = glRegisterCullMaterial(glCreateWorldArrayMaterial({
+      diffuseArray: group.cls.diffuseArray!, // built: worldarraysFind gave it
+      fullbrightArray: group.cls.fullbrightArray,
+      layerMap: null, // no animated texture is joined
+      lightmapArray: rArrayLightmap(group.lightmapArray),
+      alphaTest: group.cutout ? FENCE_ALPHATEST : 0,
+    }));
+    byLight.set(key, material);
+  }
+  return material;
+}
+
 // Every brush group built, for disposal at clearWorld
 const _allBrushEntityGroups = new Set<QuakeObject3D<THREE.Group>>();
 
@@ -117,6 +161,13 @@ export function rDrawBrushModel(
   cache: DrawCache,
 ): void {
   const meshes = rBrushModelMeshes(t.firstSurface[row]);
+  // one that stands still is drawn with the others that do (brush_batch.ts)
+  const out = (t.flags[row] & INSTANCE_OUT) !== 0;
+  if (
+    brushBatchDraw(t, row, cache, meshes, rJoinedMaterial, rState.scene) ||
+    out
+  ) return;
+
   const o3 = row * 3;
   const frame = t.frame[row];
   const scale = t.scale[row];
@@ -175,8 +226,24 @@ export function rDrawBrushModel(
       }
 
       // after the solid meshes: childIdx above indexes those
+      for (let g = 0; g < meshes.joined.length; g++) {
+        const group = meshes.joined[g];
+        brushGroup.add(rSetStatic(
+          new THREE.Mesh(group.geometry, rJoinedMaterial(group)),
+        ));
+      }
+
       liquids = rBuildBrushLiquids(meshes.liquids, brushGroup);
     }
+
+    // the ball it fits in, for rGlossHide
+    const ball = new THREE.Sphere().makeEmpty();
+    for (const child of brushGroup.children) {
+      const { geometry } = child as THREE.Mesh;
+      if (geometry.boundingSphere === null) geometry.computeBoundingSphere();
+      if (geometry.boundingSphere !== null) ball.union(geometry.boundingSphere);
+    }
+    brushGroup.userData.ball = ball;
 
     // Cache in the key's record and track for disposal on map change
     cache.brushGroup = brushGroup;
@@ -383,6 +450,32 @@ function rDrawBrushSky(
   rDrawSkySurfaces(_brushSkyShown, count);
 }
 
+const _glossBall = new THREE.Vector3();
+/** Smaller than this (its radius over its distance), a polished floor leaves it out. */
+const GLOSS_LEAST = 0.15;
+
+/**
+ * r_gloss: adds to `hide` the drawn brush entities too small, from `eye`, to be
+ * made out in a polished floor's blurred reflection. Each is a draw or more, and
+ * a room full of props is mostly of these.
+ */
+export function rGlossHide(
+  hide: (THREE.Object3D | null | undefined)[],
+  eye: Float32Array,
+): void {
+  for (let i = 0; i < brushEntityGroups.length; i++) {
+    const group = brushEntityGroups[i];
+    const ball = group.userData.ball as THREE.Sphere;
+    // where its middle is: many models are built in place, with no origin
+    const { x, y, z } = _glossBall.copy(ball.center)
+      .multiplyScalar(group.scale.x).applyQuaternion(group.quaternion)
+      .add(group.position);
+    const dx = x - eye[0], dy = y - eye[1], dz = z - eye[2];
+    const least = ball.radius * group.scale.x / GLOSS_LEAST;
+    if (dx * dx + dy * dy + dz * dz > least * least) hide.push(group);
+  }
+}
+
 /** rDrawWorld: takes last frame's brush entity groups out of the scene. */
 export function rRemoveBrushEntityGroups(): void {
   // Remove brush entity groups from scene (don't dispose - they're cached by key)
@@ -392,6 +485,7 @@ export function rRemoveBrushEntityGroups(): void {
   }
 
   brushEntityGroups.length = 0;
+  brushBatchBegin();
 }
 
 // Takes a brush group out of the scene. Its geometries are its model's
@@ -414,6 +508,7 @@ export function rReleaseBrushCache(cache: DrawCache): void {
   cache.brushGroupFrame = -1;
   cache.brushAnimSurfaces = null;
   cache.brushLiquids = null;
+  cache.brushSettled = null;
   const sky = cache.brushSky;
   if (sky !== null) rDisposeBrushSky(sky);
   cache.brushSky = null;
@@ -424,11 +519,16 @@ export function rReleaseBrushCache(cache: DrawCache): void {
  * entity group.
  */
 export function rDisposeBrushEntities(): void {
+  brushBatchDispose();
   // Clear brush entity material cache (dispose old materials first)
   for (const byLightmap of _brushMaterialCache.values()) {
     for (const mat of byLightmap.values()) mat.dispose();
   }
   _brushMaterialCache.clear();
+  for (const byLight of _joinedMaterialCache.values()) {
+    for (const mat of byLight.values()) mat.dispose();
+  }
+  _joinedMaterialCache.clear();
 
   // the records still held, then any group whose record has gone
   const caches = drawCaches();

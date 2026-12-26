@@ -161,7 +161,16 @@ Deno.test("imageHeaderSize reads a png's or a tga's size from its first bytes, a
   const size = (head, name) => JSON.stringify(imageHeaderSize(head, name));
   assertEqual(size(png, "a.png"), '{"width":256,"height":128}', "png");
   assertEqual(size(png.subarray(0, 20), "a.png"), "null", "a short one");
-  assertEqual(size(png, "a.jpg"), "null", "a jpg is not read");
+  assertEqual(size(png, "a.jpg"), "null", "not a jpg");
+  // start, a four-byte table, padding, and the frame header: 128 down, 256 across
+  const jpg = new Uint8Array([
+    ...[0xff, 0xd8, 0xff, 0xdb, 0, 6, 1, 2, 3, 4, 0xff],
+    ...[0xff, 0xc0, 0, 17, 8, 0, 128, 1, 0, 3],
+  ]);
+  assertEqual(size(jpg, "a.jpg"), '{"width":256,"height":128}', "jpg");
+  assertEqual(size(jpg.subarray(0, 16), "a.jpg"), "null", "a short jpg");
+  jpg[12] = 0xda;
+  assertEqual(size(jpg, "a.jpg"), "null", "a jpg's picture before its frame");
   png[1] = 0;
   assertEqual(size(png, "a.png"), "null", "not a png");
 

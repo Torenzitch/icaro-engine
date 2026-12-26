@@ -45,7 +45,7 @@ import {
 import { gameClientState } from "../../host/game_client.ts";
 import { sysError } from "../../platform/sys.ts";
 import { cbufAddText, cmdAddCommand } from "../cmd.ts";
-import { conPrintf, conToggleConsoleF } from "../console.ts";
+import { con_enginemenu, conPrintf, conToggleConsoleF } from "../console.ts";
 import { conState } from "../console_state.ts";
 import { type KeyState, keyState } from "./key_state.ts";
 import { KEY_COUNT, keyKeynumToString } from "./tables.ts";
@@ -157,6 +157,8 @@ function menuKeyRepeats(key: number): boolean {
 }
 
 function menuToggle(): void {
+  // a game whose program has the only menu: the engine's never opens
+  if (con_enginemenu.value === 0 && keyState.keyDest === key_game) return;
   const client = gameClientState.client;
   if (client !== null) client.toggleMenu();
 }

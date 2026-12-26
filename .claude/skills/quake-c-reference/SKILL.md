@@ -5,8 +5,8 @@ description: Fetch the C source of Quake's reference engines (id Software's Quak
 
 # Compare against the reference C
 
-Each layer has its own reference (AGENTS.md, Compatibility and fidelity). Pick
-the one for the code you touch; Icaro's own features have none.
+Each layer has its own reference. Pick the one for the code you touch; Icaro's
+own features have none.
 
 | Layer                                                                                   | Reference                                    | Local copy           |
 | --------------------------------------------------------------------------------------- | -------------------------------------------- | -------------------- |
@@ -86,6 +86,6 @@ mark those claims unverified.
 Cite the C file and function in your notes or PR body (e.g.
 `WinQuake/sv_phys.c SV_Physics_Toss`, or `Quake/gl_fog.c Fog_ParseWorldspawn`
 with Ironwail's commit). A file ported from QuakeSpasm or Ironwail cites its
-reference in its header (AGENTS.md, Code style & engine gotchas);
+reference in its header;
 `THIRD_PARTY.md` credits the engines ported from, so add a line there if you
 port from a new one.

@@ -13,7 +13,11 @@ import {
 } from "../platform/vid_state.ts";
 import { cvarSetValue } from "../console/cvar.ts";
 import { conPrintf } from "../console/print.ts";
-import { comReleaseFile } from "../fs/game_files.ts";
+import {
+  comEnsureFile,
+  comFileLate,
+  comReleaseFile,
+} from "../fs/game_files.ts";
 import { gl_max_size } from "./shared/cvars.ts";
 import {
   type DecodedImage,
@@ -410,7 +414,7 @@ const NO_GLOW = new Uint8Array([0, 0, 0, 0]);
  *   client waits for before the map is built (glExternalSizesReady, a ranged
  *   read each); the image is written into its layer when it arrives
  *   (world_arrays.ts worldarraysArrive). A texture whose size can't be
- *   read (a .jpg or .pcx, a glow image of another size) keeps a batch of
+ *   read (a .pcx, a glow image of another size) keeps a batch of
  *   its own.
  * - A glow image on a texture with no fullbright pixels gets a blank
  *   fullbright layer now, for the same reason.
@@ -621,6 +625,13 @@ function _loadImage(
   return entry.load;
 }
 
+// How many images are decoded at once. Each is held at its full size, three
+// times over, until it is shrunk: all of a map's together are more than a
+// phone may have.
+const IMAGES_AT_ONCE = 6;
+let _imagesBusy = 0;
+const _imagesWaiting: (() => void)[] = [];
+
 async function _readImage(
   filename: string,
   use: ImageUse,
@@ -629,11 +640,18 @@ async function _readImage(
   forget: () => void,
 ): Promise<DecodedImage | null> {
   let shrunk = false;
+  // one still downloading behind the game doesn't keep the others waiting
+  if (comFileLate(filename)) await comEnsureFile(filename);
+  if (_imagesBusy >= IMAGES_AT_ONCE) {
+    await new Promise<void>((go) => _imagesWaiting.push(go));
+  } else _imagesBusy++;
   try {
     const image = await imageLoadExternal(filename);
     if (image === null) return null;
     const small = glShrinkImage(image, use === "cutout", mip, maxSize);
     shrunk = small !== image;
+    // the full-size pixels go now, not when they are next collected
+    if (shrunk && image.data.buffer !== small.data.buffer) _letGo(image.data);
     // an uncompressed .tga kept in memory is as big as the pixels just saved
     if (shrunk) {
       comReleaseFile(filename);
@@ -642,8 +660,19 @@ async function _readImage(
     if (use === "glow") _worldGlow(small.data);
     return small;
   } finally {
+    const next = _imagesWaiting.shift();
+    if (next === undefined) _imagesBusy--;
+    else next(); // it takes this one's turn
     if (shrunk === false) forget();
   }
+}
+
+// Frees a view's memory at once, where the browser can (ArrayBuffer.transfer)
+function _letGo(view: Uint8Array): void {
+  const { buffer } = view;
+  if (!(buffer instanceof ArrayBuffer)) return;
+  if (buffer.byteLength !== view.byteLength) return; // part of something else
+  if (typeof buffer.transfer === "function") buffer.transfer(0);
 }
 
 // Lets go of the images no model has asked for since the last map was built

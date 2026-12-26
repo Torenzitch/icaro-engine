@@ -438,7 +438,8 @@ function _loadExternalPic(
       if (_qcpics.get(name) !== entry) return;
       entry.pending = false;
       if (found) {
-        _qcpics.delete(name); // the next lookup loads it
+        _qcpics.delete(name);
+        drawCachePicQC(name); // decoded now, not when it is first drawn
       } else {
         conPrintf("Draw_CachePicQC: no pic %s\n", name);
       }
@@ -563,11 +564,15 @@ export function drawSetTargetPic(name: string, pic: GLPic | null): void {
 }
 
 /**
- * pr_cmds.c PR_ReloadPics(true): forgets the CSQC pics and the tinted copies,
- * when the client program is loaded or unloaded.
+ * pr_cmds.c PR_ReloadPics(true): forgets the CSQC names that had no pic, when
+ * the client program is loaded or unloaded. Deviation: the pics themselves
+ * stay for the next program. A pic keeps its 2D page (draw2d.ts pages), so
+ * forgetting them would load every one again, and leak it, at each restart.
  */
 export function drawClearCachePicQC(): void {
-  _qcpics.clear();
+  for (const [name, entry] of _qcpics) {
+    if (entry.pic === null) _qcpics.delete(name);
+  }
 }
 
 /**

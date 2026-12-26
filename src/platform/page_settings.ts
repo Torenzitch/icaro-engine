@@ -27,6 +27,12 @@ export const PAGE_SOLO_META = "icaro-solo";
 export const PAGE_ITCH_META = "icaro-itch";
 
 /**
+ * The <meta name> of a page whose game has a late pak (platform/pak_late.ts):
+ * its file name, beside the game's others.
+ */
+export const PAGE_LATE_META = "icaro-late";
+
+/**
  * The <meta name> of a page whose start screen asks one thing before the game
  * starts, such as how hard it is to be. It holds JSON, a PageChoice.
  */
@@ -52,6 +58,55 @@ export function pageChoice(
   doc: Document | undefined = globalThis.document,
 ): PageChoice | null {
   const text = pageSetting(PAGE_CHOICE_META, doc);
+  return text === null ? null : JSON.parse(text);
+}
+
+/**
+ * The <meta name> of a page whose game has films (browser/film.ts). It holds
+ * JSON: each film's name, and its PageFilm. The one named "open" is shown when
+ * a game is started from the start screen.
+ */
+export const PAGE_FILM_META = "icaro-film";
+
+/** One of a game's films (PAGE_FILM_META) */
+export interface PageFilm {
+  readonly src: string;
+  /** What is told in it, for a screen reader */
+  readonly text: string;
+}
+
+/** The page's film of that name, or null */
+export function pageFilm(
+  name: string,
+  doc: Document | undefined = globalThis.document,
+): PageFilm | null {
+  const text = pageSetting(PAGE_FILM_META, doc);
+  if (text === null) return null;
+  const films: Record<string, PageFilm> = JSON.parse(text);
+  return Object.hasOwn(films, name) ? films[name] : null;
+}
+
+/**
+ * The <meta name> of a page with its own words for a game that stopped
+ * (browser/error_display.ts). It holds JSON, a PageStop.
+ */
+export const PAGE_STOP_META = "icaro-stop";
+
+/** What a page says when its game stops (PAGE_STOP_META) */
+export interface PageStop {
+  readonly title: string;
+  readonly text: string;
+  /** The button that loads the page again */
+  readonly button: string;
+  /** What opens the error's details */
+  readonly more: string;
+}
+
+/** The page's own words for a game that stopped, or null for the engine's. */
+export function pageStop(
+  doc: Document | undefined = globalThis.document,
+): PageStop | null {
+  const text = pageSetting(PAGE_STOP_META, doc);
   return text === null ? null : JSON.parse(text);
 }
 

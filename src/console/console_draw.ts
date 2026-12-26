@@ -180,7 +180,11 @@ export function conDrawNotify(
     // Ironwail console.c Con_NotifyAlpha: past notifyTime a line fades out
     // over fadeTime
     const left = time + notifyTime + fadeTime - realtime;
-    if (left < 0 || (fadeTime > 0 && left === 0)) {
+    // C draws a line in the frame it came, even with con_notifytime 0, and a
+    // level that loads in that frame leaves it up
+    if (
+      left < 0 || notifyTime + fadeTime <= 0 || (fadeTime > 0 && left === 0)
+    ) {
       continue;
     }
 

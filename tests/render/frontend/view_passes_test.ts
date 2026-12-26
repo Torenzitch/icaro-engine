@@ -21,6 +21,7 @@ import {
   INSTANCE_ALIAS,
   INSTANCE_BRUSH,
   INSTANCE_MIRROR_ONLY,
+  INSTANCE_OUT,
   INSTANCE_VIEWMODEL,
   type Scene,
   type ScenePass,
@@ -333,6 +334,7 @@ function rowNames(): string[] {
   return Array.from({ length: t.count }, (_, i) => {
     if ((t.flags[i] & INSTANCE_VIEWMODEL) !== 0) return "weapon";
     if ((t.flags[i] & INSTANCE_MIRROR_ONLY) !== 0) return "mirror body";
+    if ((t.flags[i] & INSTANCE_OUT) !== 0) return "out of view";
     if (t.kind[i] === INSTANCE_BRUSH) return "brush";
     return t.kind[i] === INSTANCE_ALIAS ? "alias" : "other";
   });
@@ -672,7 +674,11 @@ it("culls the brush entities by each pass's camera", () => {
   frame.visedicts[0] = entity(brushModel, [500, 8, 24]);
   frame.visedicts[1] = entity(brushModel, [-500, 8, 24]);
   const [room, main] = draw();
-  assertEquals([room.rows, main.rows], [[], ["brush"]]);
+  // (one out of the view only keeps its place in its batch)
+  assertEquals([room.rows, main.rows], [
+    ["out of view", "out of view"],
+    ["brush", "out of view"],
+  ]);
   assertEquals([room.polys, main.polys], [1, 3], "a wall each, and its face");
 });
 

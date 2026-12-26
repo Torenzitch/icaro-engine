@@ -200,12 +200,12 @@ Deno.test("a client in the game gets the new level's serverinfo at once", () => 
   assert(peer.client.spawned);
 });
 
-/** Whether what the server sent since the last call tells the client of a pause */
-function toldOfPause(): boolean {
+/** Whether what the server sent since the last call tells the client of a pause, or its end */
+function toldOfPause(paused = 1): boolean {
   let told = false;
   for (const sent of peer.reliable.splice(0) as Uint8Array[]) {
     for (let i = 0; i + 1 < sent.length; i++) {
-      if (sent[i] === svc_setpause && sent[i + 1] === 1) told = true;
+      if (sent[i] === svc_setpause && sent[i + 1] === paused) told = true;
     }
   }
   return told;
@@ -233,6 +233,49 @@ Deno.test("a player who joins a room that isn't paused isn't told it is", () => 
   send("spawn");
   step(1);
   assert(!toldOfPause());
+});
+
+Deno.test("a pause that ends between spawn and begin has ended for the player", () => {
+  sv.paused = true;
+  try {
+    connectUpTo(2);
+    send("spawn");
+    step(1);
+    assert(toldOfPause(), "the pause");
+  } finally {
+    sv.paused = false;
+  }
+  send("begin");
+  step(1);
+  assert(peer.client.spawned);
+  assert(toldOfPause(0), "its end");
+});
+
+Deno.test("a pause that ends just before spawn has ended for the player", () => {
+  connectUpTo(2);
+  peer.client.privileged = true;
+  try {
+    send("setpause 1");
+    step(1);
+    assert(sv.paused, "the pause, while joining");
+    send("setpause 0");
+    step(1);
+    send("spawn"); // which clears what was still to be sent
+    step(1);
+  } finally {
+    peer.client.privileged = false;
+    sv.paused = false;
+  }
+  // the last thing before signonnum 3 (a light style's number may be 24 too)
+  const end = String.fromCharCode(svc_setpause, 0, svc_signonnum, 3);
+  assert(
+    (peer.reliable.splice(0) as Uint8Array[])
+      .some((sent) => String.fromCharCode(...sent).includes(end)),
+    "its end",
+  );
+  send("begin");
+  step(1);
+  assert(peer.client.spawned);
 });
 
 Deno.test("a player lost between spawn and begin leaves no solid body", () => {

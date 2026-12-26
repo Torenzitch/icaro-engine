@@ -13,6 +13,8 @@ interface CvarValueRef {
 
 /** The slice of ClientState the browser input modules read and write */
 export interface InputClientLike {
+  /** the level's clock */
+  time: number;
   viewangles: Float32Array;
   /** svc_setpause's byte: the game is paused */
   paused: number;

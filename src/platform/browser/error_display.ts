@@ -15,6 +15,7 @@
 
 /// <reference lib="dom" />
 
+import { type PageStop, pageStop } from "../page_settings.ts";
 import { sysIsFatalError } from "../sys.ts";
 import { vidState } from "../vid_state.ts";
 
@@ -201,6 +202,45 @@ function crashStopEvent(event: Event): void {
   event.stopPropagation();
 }
 
+/**
+ * A page's own words (page_settings.ts PAGE_STOP_META): no launcher and no
+ * engine to report to, and what went wrong kept under `more`. The page styles
+ * it by the ids.
+ */
+function crashBuildOwn(own: PageStop, screen: HTMLElement, details: string) {
+  const panel = crashElement("main", "", "", screen);
+  panel.setAttribute("role", "alertdialog");
+  panel.setAttribute("aria-labelledby", "crash-title");
+  panel.setAttribute("aria-describedby", "crash-text");
+  crashElement("h1", "", own.title, panel).id = "crash-title";
+  crashElement("p", "", own.text, panel).id = "crash-text";
+  const reload = crashElement("button", "", own.button, panel);
+  reload.type = "button";
+  reload.id = "crash-reload";
+  reload.addEventListener("click", () => location.reload());
+  const more = crashElement("details", "", "", panel);
+  more.id = "crash-more";
+  crashElement("summary", "", own.more, more);
+  const text = crashElement("textarea", "", "", more);
+  text.value = details;
+  text.readOnly = true;
+  text.rows = 8;
+  text.setAttribute("aria-label", own.more);
+  return reload;
+}
+
+function crashShow(screen: HTMLElement, first: HTMLElement): void {
+  for (const type of CRASH_GAME_EVENTS) {
+    globalThis.addEventListener(type, crashStopEvent, true);
+  }
+  // the page's own styles may be in its body (a game's page)
+  const styles = document.querySelectorAll?.("body style") ?? [];
+  document.body.replaceChildren(...styles, screen);
+  crashScreen = screen;
+  document.exitPointerLock?.();
+  first.focus();
+}
+
 function crashBuild(error: string): void {
   const message = "Sys_Error: " + error;
   // read the page before replacing it
@@ -212,6 +252,12 @@ function crashBuild(error: string): void {
     "background:#111;color:#eee;color-scheme:dark;" +
     "font:16px/1.5 system-ui,sans-serif;text-align:left;" +
     "user-select:text;-webkit-user-select:text;touch-action:auto;";
+  screen.id = "crash";
+
+  const own = pageStop();
+  if (own !== null) {
+    return crashShow(screen, crashBuildOwn(own, screen, details));
+  }
 
   const panel = crashElement(
     "main",
@@ -317,13 +363,7 @@ function crashBuild(error: string): void {
     );
   });
 
-  for (const type of CRASH_GAME_EVENTS) {
-    globalThis.addEventListener(type, crashStopEvent, true);
-  }
-  document.body.replaceChildren(screen);
-  crashScreen = screen;
-  document.exitPointerLock?.();
-  reload.focus();
+  crashShow(screen, reload);
 }
 
 /**

@@ -13,11 +13,12 @@ import type {
 import { isXRActive } from "../../platform/vid_state.ts";
 import { vectorCopy } from "../../sim/mathlib.ts";
 import { rLitWaterActive } from "./lightmap.ts";
-import { gl_texsort, r_novis, rOrigin } from "./refdef.ts";
+import { gl_texsort, r_novis, r_worldwalk, rOrigin } from "./refdef.ts";
 import { isGlossTexture, r_gloss, r_mirroralpha } from "../shared/cvars.ts";
 import { modelorg } from "./view_frustum.ts";
 import {
   worldMarkLeaves,
+  worldSift,
   type WorldVisState,
   worldWalk,
   worldWalkGloss,
@@ -163,14 +164,17 @@ export function worldFill(
     glossTextures(worldmodel) :
     null;
   worldWalkGloss(gloss);
-  state.cBrushPolys += worldWalk(
-    worldmodel,
-    state,
-    frame,
-    table,
-    reflects && textures ? textures[state.mirrortexturenum] ?? null : null,
-    rLitWaterActive(worldmodel),
-  );
+  const litWater = rLitWaterActive(worldmodel);
+  state.cBrushPolys += r_worldwalk.value === 0 && !reflects ?
+    worldSift(worldmodel, state, frame, table, litWater) :
+    worldWalk(
+      worldmodel,
+      state,
+      frame,
+      table,
+      reflects && textures ? textures[state.mirrortexturenum] ?? null : null,
+      litWater,
+    );
   if (gloss !== null && table.mirror.count > 0) {
     glossPlaneFill(table.mirror, worldmodel, view.origin, view.mirrorPlane);
   } else if (table.mirror.count > 0) {

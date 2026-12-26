@@ -157,6 +157,41 @@ export async function imageLoadExternal(
 
 /** Bytes enough for a `.png`'s IHDR or a `.tga`'s header. */
 const IMAGE_HEAD_BYTES = 32;
+/**
+ * And for a `.jpg`'s frame header, which comes after its tables. One with more
+ * before it than this (a camera's EXIF block, a colour profile) isn't read.
+ */
+const JPG_HEAD_BYTES = 1024;
+
+/** A `.jpg`'s size from its frame header (SOF), or null if head has none. */
+function jpgHeaderSize(
+  head: Uint8Array,
+): { width: number; height: number } | null {
+  if (head.length < 4 || head[0] !== 0xff || head[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 <= head.length) {
+    if (head[i] !== 0xff) return null;
+    const marker = head[i + 1];
+    if (marker === 0xff) { // padding before a marker
+      i++;
+      continue;
+    }
+    // SOF0 to SOF15, but for the three that are tables: DHT, JPG and DAC
+    if (
+      marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 &&
+      marker !== 0xc8 && marker !== 0xcc
+    ) {
+      const height = (head[i + 5] << 8) | head[i + 6];
+      const width = (head[i + 7] << 8) | head[i + 8];
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (marker === 0xda || marker === 0xd9) return null; // the picture, the end
+    const length = (head[i + 2] << 8) | head[i + 3];
+    if (length < 2) return null;
+    i += 2 + length;
+  }
+  return null;
+}
 
 /**
  * Whether an 18-byte targa header names a type `imageLoadTGA` decodes: 8-bit
@@ -179,8 +214,9 @@ function tgaHeaderOk(head: Uint8Array): boolean {
 
 /**
  * Not in the C: the size an image file's first bytes (`IMAGE_HEAD_BYTES`)
- * give, for a `.png` or a `.tga` that `imageLoadTGA` would decode (`.jpg` and
- * `.pcx` give null, as does anything it would refuse).
+ * give, for a `.png`, a `.jpg` (`JPG_HEAD_BYTES` of it) or a `.tga` that
+ * `imageLoadTGA` would decode (`.pcx` gives null, as does anything it would
+ * refuse).
  */
 export function imageHeaderSize(
   head: Uint8Array,
@@ -203,6 +239,7 @@ export function imageHeaderSize(
       { width, height } :
       null;
   }
+  if (filename.endsWith(".jpg")) return jpgHeaderSize(head);
   if (filename.endsWith(".tga")) {
     if (head.length < 18) return null;
     const width = head[12] | (head[13] << 8);
@@ -222,7 +259,10 @@ export function imageHeaderSize(
 export async function imageSizeExternal(
   filename: string,
 ): Promise<{ width: number; height: number } | null> {
-  const head = await comReadHead(filename, IMAGE_HEAD_BYTES);
+  const head = await comReadHead(
+    filename,
+    filename.endsWith(".jpg") ? JPG_HEAD_BYTES : IMAGE_HEAD_BYTES,
+  );
   return head === null ? null : imageHeaderSize(head, filename);
 }
 
@@ -269,6 +309,9 @@ async function imageDecodeBrowser(
     }
     ctx.drawImage(bitmap, 0, 0);
     const pixels = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    // its memory now, not when it is collected: Safari allows a page only so
+    // much canvas, and a map decodes hundreds
+    canvas.width = canvas.height = 0;
     return {
       data: new Uint8Array(pixels.data.buffer),
       width: bitmap.width,

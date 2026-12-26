@@ -13,7 +13,12 @@
 import {
   PAK_BASE_URL,
   PAK_ENGINE_URL,
+  pakPrefetched,
 } from "../../../src/platform/pak_prefetch.ts";
+import {
+  pakLateStart,
+  pakLateWantWhole,
+} from "../../../src/platform/pak_late.ts";
 import { productsGet } from "../../../src/platform/ports/products_port.ts";
 import { ICARO_SOURCE_URL } from "../../../src/platform/source_url.ts";
 import {
@@ -50,9 +55,16 @@ import {
 } from "../../../src/platform/browser/pad_nav.ts";
 import { urlCfgGames } from "../../../src/platform/browser/url_config.ts";
 import {
+  filmLoad,
+  filmPlay,
+  filmPrime,
+} from "../../../src/platform/browser/film.ts";
+import {
   PAGE_GAME_META,
+  PAGE_LATE_META,
   PAGE_NAME_META,
   pageChoice,
+  pageFilm,
   pageHasRooms,
   pageSetting,
 } from "../../../src/platform/page_settings.ts";
@@ -633,6 +645,18 @@ function addChoice(page: Launcher): void {
   );
 }
 
+// The game's opening film, started in the press that starts the game. A game
+// that is gone on with has none, but a later film is to be heard all the same.
+function openingFilm(doc: Document, fresh: boolean): void {
+  const film = pageFilm("open", doc);
+  if (film === null) return;
+  if (fresh) filmPlay({ name: "open", volume: 0.8, ...film }, doc);
+  else {
+    filmPrime(film.src, doc);
+    pakLateWantWhole(); // it may go on anywhere in the game
+  }
+}
+
 // A link's page, with its content here or free to download
 function linkMenu(page: Launcher, r: LauncherRequest): HTMLButtonElement {
   const { params, want } = r;
@@ -680,12 +704,14 @@ function linkMenu(page: Launcher, r: LauncherRequest): HTMLButtonElement {
     why,
     () => {
       if (dir !== null && waiting) autosaveAnswer(dir, true, Date.now());
+      if (dir !== null) openingFilm(page.doc, waiting === false);
       page.finish(want.base);
     },
   ).button;
   if (dir !== null && waiting) {
     uiButton(page.doc, page.menu, "Start again", () => {
       autosaveAnswer(dir, false, Date.now());
+      openingFilm(page.doc, true);
       page.finish(want.base);
     }, "intro-again");
   } else if (dir !== null) {
@@ -1243,6 +1269,8 @@ function prefetch(page: Launcher, want: IntroWanted): void {
   const { env } = page;
   env.afterPaint(() => {
     if (page.started || env.saveData()) return;
+    const film = pageFilm("open", page.doc);
+    if (film !== null) filmLoad(film.src, page.doc);
     env.prefetch(PAK_ENGINE_URL);
     if (want.named === false || want.base === "icaro") {
       env.prefetch(PAK_BASE_URL);
@@ -1250,8 +1278,14 @@ function prefetch(page: Launcher, want: IntroWanted): void {
     // and the paks of the game this page was built for
     const own = pageSetting(PAGE_GAME_META, page.doc);
     if (own !== null) {
-      for (let i = 0; i < 3; i++) {
-        env.prefetch(`static/icaro/${own}/pak${i}.pak`);
+      const paks = [0, 1, 2].map((i) => `static/icaro/${own}/pak${i}.pak`);
+      for (const pak of paks) env.prefetch(pak);
+      // what can come later does, once these are in
+      const late = pageSetting(PAGE_LATE_META, page.doc);
+      if (late !== null) {
+        pakPrefetched([PAK_ENGINE_URL, PAK_BASE_URL, ...paks]).then(() =>
+          pakLateStart(`static/icaro/${own}/${late}`)
+        );
       }
     }
   });

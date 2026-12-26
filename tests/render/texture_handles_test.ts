@@ -40,6 +40,10 @@ const { DrawCache } = await import("../../src/render/draw_cache.ts");
 const { rSetAnimatedMaterialDiffuse } = await import(
   "../../src/render/surface_anim.ts"
 );
+const { rBrushModelMeshes } = await import("../../src/render/brush_meshes.ts");
+const { brushModelFirstRow } = await import(
+  "../../src/render/frontend/brush_models.ts"
+);
 const { drawBrush } = await import("../support/brush_draw.ts");
 const sky = await import("../../src/render/sky_chain.ts");
 const { Entity } = await import("../../src/sim/entity_types.ts");
@@ -380,9 +384,20 @@ function withBrushMap(
 // deno-lint-ignore no-explicit-any
 function brushMaps(e: any): unknown[] {
   const children = brushCache(e).brushGroup!.children as THREE.Mesh[];
-  return children.map((child) =>
-    glWorldMaterialDiffuse(child.material as THREE.Material)
-  );
+  return children.flatMap((child) => {
+    // joined surfaces (brush_meshes.ts) name their textures by layer
+    const layerPage = child.geometry.attributes.layerPage;
+    if (layerPage === undefined) {
+      return [glWorldMaterialDiffuse(child.material as THREE.Material)];
+    }
+    const { joined } = rBrushModelMeshes(brushModelFirstRow(e.model))!;
+    const { cls } = joined.find((j) => j.geometry === child.geometry)!;
+    const layers = new Set<number>();
+    for (let v = 0; v < layerPage.count; v++) {
+      layers.add(layerPage.array[v * 2]);
+    }
+    return [...layers].map((layer) => cls.layers[layer]);
+  });
 }
 
 Deno.test("a brush entity draws a texture at handle 0", () => {

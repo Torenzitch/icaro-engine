@@ -3,6 +3,7 @@
 // it or the notify lines
 
 import {
+  con_enginemenu,
   conCheckResize,
   conDrawConsole,
   conDrawNotify,
@@ -19,12 +20,42 @@ import {
   key_game,
   key_message,
 } from "../../platform/key_codes.ts";
-import { SIGNONS } from "../../host/client_port.ts";
+import { ca_connected, SIGNONS } from "../../host/client_port.ts";
+import { localServer, localServerLink } from "../../host/local_server.ts";
+import { sysError } from "../../platform/sys.ts";
 import { scr_conspeed, scr_loadconsole } from "./cvars.ts";
 import { _vid } from "./view_size.ts";
 
 /** @see WinQuake/gl_screen.c scr_conlines */
 let scrConlines = 0; // lines of console to display
+
+/** Seconds a game may be gone before it counts as stopped, not as starting again */
+const STOPPED_SECONDS = 3;
+let played = false; // a level has been up on this page
+let goneSince = 0; // when the game was first seen gone; 0 while it is there
+
+/**
+ * Icaro: with the engine's own console and menu shut (con_enginemenu 0), a game
+ * that ends (a server that failed, a level that couldn't load) would leave the
+ * player in front of the full-screen console, with nothing to press. The page
+ * says that it stopped instead, and offers to start again.
+ */
+function scrCheckStopped(there: boolean): void {
+  if (con_enginemenu.value !== 0) return;
+  if (there) played = true;
+  if (
+    there || !played || cls.state === ca_connected || localServer().active ||
+    localServerLink()?.spawning === true
+  ) {
+    goneSince = 0;
+  } else if (goneSince === 0) {
+    goneSince = hostTiming.realtime;
+  } else if (hostTiming.realtime - goneSince > STOPPED_SECONDS) {
+    played = false;
+    goneSince = 0;
+    sysError("The game ended by itself");
+  }
+}
 
 let clearconsole = 0;
 let clearnotify = 0;
@@ -42,6 +73,7 @@ export function scrSetUpToDrawConsole(): void {
 
   // decide on the height of the console
   const forcedup = !cl.worldmodel || cls.signon !== SIGNONS;
+  scrCheckStopped(!forcedup);
   if (
     forcedup === false && conState.conForcedUp && scr_loadconsole.value === 0
   ) {

@@ -270,10 +270,13 @@ export function hostSpawnF(ctx: CmdExecutionContext) {
   // Deviation: NetQuake doesn't tell a joiner. QuakeWorld does. A loaded game
   // has unpaused the server above, so its client isn't told.
   // @see QW/server/sv_user.c SV_Spawn_f
-  if (sv.paused) {
+  // One that has heard of a pause while joining is told either way: the
+  // szClear above drops an end of the pause that was still to be sent.
+  if (sv.paused || hostClient.signon.toldPaused) {
     msgWriteByte(hostClient.message, svc_setpause);
-    msgWriteByte(hostClient.message, 1);
+    msgWriteByte(hostClient.message, sv.paused ? 1 : 0);
   }
+  hostClient.signon.toldPaused = sv.paused;
   if (rejoining) svSendRejoinState(hostClient);
 
   msgWriteByte(hostClient.message, svc_signonnum);
@@ -301,6 +304,13 @@ export function hostBeginF(ctx: CmdExecutionContext) {
   }
   client.signon.stage = 3;
   client.spawned = true;
+  // Not in C: a pause or its end between spawn and begin went only to the
+  // players already in (svSetPaused's broadcast)
+  if (sv.paused !== client.signon.toldPaused) {
+    client.signon.toldPaused = sv.paused;
+    msgWriteByte(client.message, svc_setpause);
+    msgWriteByte(client.message, sv.paused ? 1 : 0);
+  }
   client.hold.enteredGame = true;
   // Not in C: moves of the level before may still arrive after serverinfo,
   // and their sequences would hold back this level's, which start again at 0

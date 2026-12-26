@@ -243,6 +243,9 @@ export function svTouchLinks(world: World, ent: Edict): void {
 /**
  * Lists the leafs below `node` that the box `absmin`-`absmax` touches in
  * `ent.leafnums`, which a solid leaf never joins.
+ * Deviation: C walks the rest of the tree once the list is full, and records
+ * nothing. That took 2 to 4 ms for a box round a 45,000-node map, at every
+ * setorigin, so this stops there; the list is the same.
  * @see WinQuake/world.c SV_FindTouchedLeafs
  */
 export function svFindTouchedLeafs(
@@ -257,13 +260,12 @@ export function svFindTouchedLeafs(
   const sides = boxOnNodeSide(absmin, absmax, nodes, node);
   for (let side = 0; side < 2; side++) {
     if ((sides & (1 << side)) === 0) continue;
+    if (ent.numLeafs === 16) return; // MAX_ENT_LEAFS
 
     const child = nodes.children[node * 2 + side];
     if (child >= 0) {
       svFindTouchedLeafs(ent, nodes, leafs, child, absmin, absmax);
-    } else if (
-      leafs.contents[~child] !== CONTENTS_SOLID && ent.numLeafs !== 16 // MAX_ENT_LEAFS
-    ) {
+    } else if (leafs.contents[~child] !== CONTENTS_SOLID) {
       // leaf 0 is the solid leaf, and bit 0 of a PVS row is leaf 1
       ent.leafnums[ent.numLeafs] = ~child - 1;
       ent.numLeafs++;

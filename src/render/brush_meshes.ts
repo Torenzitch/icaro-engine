@@ -17,7 +17,14 @@ import {
   WORLD_SURF_WATER,
   type WorldDesc,
 } from "../platform/ports/scene_port.ts";
-import { rLightStylesAttribute } from "./lightmap.ts";
+import { lightmapTextures, rLightStylesAttribute } from "./lightmap.ts";
+import {
+  WORLD_ARRAY_MAX_LAYERS,
+  worldarraysFind,
+  type WorldTextureRef,
+} from "./world_arrays.ts";
+import { rTexture } from "./texture_handles.ts";
+import { threeTables } from "./scene_tables.ts";
 
 /** One merged geometry of a brush model: its surfaces of one texture and page. */
 export interface BrushModelGroup {
@@ -30,6 +37,18 @@ export interface BrushModelGroup {
   readonly geometry: THREE.BufferGeometry;
 }
 
+/**
+ * The surfaces of a brush model whose textures are layers of one texture array
+ * (world_arrays.ts) and whose pages are layers of one lightmap array: one
+ * geometry, whose layerPage names both, as a world batch's does.
+ */
+export interface BrushJoinedGroup {
+  readonly cls: WorldTextureRef["cls"];
+  readonly lightmapArray: number;
+  readonly cutout: boolean;
+  readonly geometry: THREE.BufferGeometry;
+}
+
 /** A sky face of a brush model, in the model's space. */
 export interface BrushSkyFace {
   readonly position: Float32Array; // triangle list
@@ -39,7 +58,9 @@ export interface BrushSkyFace {
 
 /** What the entities drawing one brush model share. */
 export interface BrushModelMeshes {
+  /** the solid surfaces that can't be joined, by texture and page */
   readonly solid: readonly BrushModelGroup[];
+  readonly joined: readonly BrushJoinedGroup[];
   readonly liquids: readonly BrushModelGroup[];
   readonly sky: readonly BrushSkyFace[];
 }
@@ -126,6 +147,73 @@ function rBrushGroupGeometry(
   return geometry;
 }
 
+/**
+ * Takes out of `solid` the groups a texture array and a lightmap array hold,
+ * and gives their geometries, joined. An animated texture's stay: an entity's
+ * frame picks its texture, not the map's.
+ */
+function rJoinBrushGroups(
+  desc: SurfaceRows,
+  solid: GroupRows[],
+): BrushJoinedGroup[] {
+  const joined: {
+    cls: WorldTextureRef["cls"];
+    lightmapArray: number;
+    cutout: boolean;
+    rows: number[];
+    /** texture layer and lightmap layer, by row */
+    layers: number[];
+  }[] = [];
+  let kept = 0;
+  for (const group of solid) {
+    const { material, lmPage, rows } = group;
+    const ref = worldarraysFind(material);
+    if (
+      ref === null || ref.code < 0 || _materialAnimated[material] ||
+      lmPage < 0 || lightmapTextures[lmPage] == null
+    ) {
+      solid[kept++] = group;
+      continue;
+    }
+    const lightmapArray = Math.floor(lmPage / WORLD_ARRAY_MAX_LAYERS);
+    const texture = rTexture(threeTables.materials.texture[material]) ?? null;
+    const cutout = texture !== null && texture._cutout === true;
+    let into = joined.find((j) =>
+      j.cls === ref.cls && j.lightmapArray === lightmapArray &&
+      j.cutout === cutout
+    );
+    if (into === undefined) {
+      into = { cls: ref.cls, lightmapArray, cutout, rows: [], layers: [] };
+      joined.push(into);
+    }
+    for (const row of rows) {
+      into.rows.push(row);
+      into.layers.push(ref.code, lmPage % WORLD_ARRAY_MAX_LAYERS);
+    }
+  }
+  solid.length = kept;
+
+  return joined.map(({ cls, lightmapArray, cutout, rows, layers }) => {
+    const geometry = rBrushGroupGeometry(desc, rows, true, true);
+    const layerPage = new Int16Array(geometry.attributes.position.count * 2);
+    let at = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const end = at + desc.vertexCount[rows[i]] * 2;
+      while (at < end) {
+        layerPage[at++] = layers[i * 2];
+        layerPage[at++] = layers[i * 2 + 1];
+      }
+    }
+    // normalised, as rWorldSurfaceGeometry's
+    geometry.setAttribute(
+      "layerPage",
+      new THREE.BufferAttribute(layerPage, 2, true),
+    );
+    _brushGeometries.add(geometry);
+    return { cls, lightmapArray, cutout, geometry };
+  });
+}
+
 /** Takes a descriptor's materials, the table's from row `first` on. */
 export function rAddBrushMaterials(first: number, desc: MaterialRows): void {
   for (let i = 0; i < desc.numMaterials; i++) {
@@ -196,7 +284,9 @@ export function rBuildBrushMeshes(
       geometry,
     };
   };
+  const joined = rJoinBrushGroups(desc, solid);
   _brushModels.set(firstSurface, {
+    joined,
     solid: solid.map((group) => build(group, true)),
     liquids: liquids.map((group) => build(group, false)),
     sky,

@@ -789,9 +789,11 @@ function vBoundOffsets(playerorg: Vec3Read): void {
   }
   if (rRefdef.vieworg[2] < playerorg[2] - 22) {
     rRefdef.vieworg[2] = playerorg[2] - 22;
-  } else if (rRefdef.vieworg[2] > playerorg[2] + 30) {
-    rRefdef.vieworg[2] = playerorg[2] + 30;
   }
+  // Icaro: 8 over the eye, which WinQuake's 30 is for its own eye height of 22,
+  // so a mod's higher view_ofs is drawn from where its server traces
+  const top = playerorg[2] + Math.max(30, cl.viewheight + 8);
+  if (rRefdef.vieworg[2] > top) rRefdef.vieworg[2] = top;
 }
 
 /**

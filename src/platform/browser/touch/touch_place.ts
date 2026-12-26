@@ -18,6 +18,7 @@ import { touchState } from "./touch_state.ts";
 import {
   touch_down,
   touch_fire,
+  touch_jump,
   touch_lefthanded,
   touch_opacity,
   touch_size,
@@ -98,7 +99,7 @@ let weaponsShown = true;
 function touchLayoutKey(): string {
   return touch_size.string + "|" + touch_opacity.string + "|" +
     touch_lefthanded.string + "|" + touch_stick.string + "|" +
-    touch_fire.string;
+    touch_fire.string + "|" + touch_jump.string;
 }
 
 /**
@@ -260,9 +261,11 @@ export function touchLayout() {
       b.el.style.display = "none";
       if (b.touches !== undefined && b.touches.size > 0) touchReleaseHold(b);
     }
-    // Nor FIRE in a game that has no use for it (touch_fire 0)
+    // Nor FIRE or JUMP while the game has no use for it (touch_fire 0, touch_jump 0)
     if (
-      d.id === "touch-fire" && touch_fire.value === 0 && !touchState.editing
+      !touchState.editing &&
+      (d.id === "touch-fire" && touch_fire.value === 0 ||
+        d.id === "touch-jump" && touch_jump.value === 0)
     ) {
       b.el.style.display = "none";
       if (b.touches !== undefined && b.touches.size > 0) touchReleaseHold(b);

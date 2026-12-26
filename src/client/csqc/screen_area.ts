@@ -7,6 +7,8 @@
 //
 //   vector screen_safe_min, screen_safe_max;   // nothing hides what is inside
 //   vector screen_touch_min, screen_touch_max; // the top buttons; equal with none
+//   float  screen_host_top;                    // how far down the right corner a host
+//                                              // page's own buttons reach, or 0
 //   float  screen_message_top;                 // written by the program: the
 //                                              // engine's messages start below
 //
@@ -27,6 +29,7 @@ const ofs = {
   safeMax: -1,
   touchMin: -1,
   touchMax: -1,
+  hostTop: -1,
   messageTop: -1,
 };
 
@@ -41,6 +44,7 @@ export function csqcAreaLoad(): void {
   ofs.safeMax = globalOfs("screen_safe_max", ev_vector);
   ofs.touchMin = globalOfs("screen_touch_min", ev_vector);
   ofs.touchMax = globalOfs("screen_touch_max", ev_vector);
+  ofs.hostTop = globalOfs("screen_host_top", ev_float);
   ofs.messageTop = globalOfs("screen_message_top", ev_float);
 }
 
@@ -50,6 +54,7 @@ export function csqcAreaClear(): void {
     ofs.safeMax =
     ofs.touchMin =
     ofs.touchMax =
+    ofs.hostTop =
     ofs.messageTop =
       -1;
   conState.conHudTop = 0;
@@ -74,6 +79,7 @@ export function csqcAreaSet(): void {
   setXY(ofs.safeMax, w - s.insetRight * x, h - s.insetBottom * y);
   setXY(ofs.touchMin, s.barLeft * x, s.barTop * y);
   setXY(ofs.touchMax, s.barRight * x, s.barBottom * y);
+  if (ofs.hostTop >= 0) qcvm.prGlobalsFloat[ofs.hostTop] = s.hostTop * y;
   if (ofs.messageTop >= 0) qcvm.prGlobalsFloat[ofs.messageTop] = 0;
 }
 

@@ -14,6 +14,7 @@
  */
 
 import { hostAskLoadLastSave } from "./ask_load.ts";
+import { hostAutoSaveStored } from "./commands/save_page.ts";
 import { conPrintf } from "../console/print.ts";
 import { cbufAddText } from "../console/cmd.ts";
 import {
@@ -86,9 +87,11 @@ interface ServerWorkerMounts {
 /**
  * How long a tick may go unanswered, in seconds of page frames, before the
  * Worker counts as hung; and while it starts or loads a map, as long as
- * gl_screen.c SCR_UpdateScreen keeps a loading plaque up.
+ * gl_screen.c SCR_UpdateScreen keeps a loading plaque up. The first ticks of a
+ * large map can take a slow phone more than 5 seconds, and giving up ends the
+ * game, so the wait errs long.
  */
-const SW_HUNG_S = 5;
+const SW_HUNG_S = 30;
 const SW_LOADING_HUNG_S = 60;
 
 /** The page's side of its server Worker. */
@@ -475,6 +478,7 @@ function createServerWorker(worker: Worker): ServerWorker {
       return;
     }
     lastSave = name;
+    hostAutoSaveStored(name);
     if (pruned.length > 0) post({ t: "pruned", names: pruned, by: name });
   };
 

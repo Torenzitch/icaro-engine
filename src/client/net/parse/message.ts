@@ -17,6 +17,7 @@ import { szClear } from "../../../net/sizebuf.ts";
 import {
   comEnsureFile,
   comFileExists,
+  comFileLate,
   comFileUnfetched,
   comFindFile,
   comReleaseDecoded,
@@ -532,7 +533,7 @@ export function clParseServerInfo(): void {
 }
 
 // Not in C: the precached files a pak has yet to be read for, but for those
-// already decoded
+// already decoded, and the sounds of a late pak, which play once they are here
 function clUnfetched(models: string[], sounds: string[]): string[] {
   const names: string[] = [];
   // the world (model 1) is the caller's
@@ -546,7 +547,7 @@ function clUnfetched(models: string[], sounds: string[]): string[] {
     if (sSoundCached(sounds[i])) continue;
     const path = "sound/" + sounds[i];
     const name = comFileExists(path) !== -1 ? path : sounds[i];
-    if (comFileUnfetched(name)) names.push(name);
+    if (comFileUnfetched(name) && !comFileLate(name)) names.push(name);
   }
   return names;
 }

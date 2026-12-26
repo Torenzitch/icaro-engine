@@ -38,6 +38,14 @@ import {
   rBuildBrushModelMeshes,
   rDisposeBrushModelMeshes,
 } from "../../src/render/brush_meshes.ts";
+import * as THREE from "three";
+import { lightmapTextures } from "../../src/render/lightmap.ts";
+import { rTextureAdd } from "../../src/render/texture_handles.ts";
+import {
+  worldarraysAdd,
+  worldarraysBuild,
+  worldarraysReset,
+} from "../../src/render/world_arrays.ts";
 
 const size = { width: 64, height: 64 };
 const vecs = [[1, 0, 0, 0], [0, 1, 0, 0]];
@@ -140,6 +148,55 @@ Deno.test("an inline model's solid groups from the WorldDesc are its merged poly
     rDisposeBrushModelMeshes();
   }
   assertEquals(rBrushModelMeshes(1), null, "cleared");
+});
+
+Deno.test("solid groups whose textures and pages are in arrays are joined", () => {
+  const s = [
+    surface(), // the world's
+    surface(), // *1: wall, page 0
+    surface({ texinfo: door }),
+    surface({ lightmaptexturenum: 1 }), // wall, page 1
+    surface({ texinfo: tex("odd") }), // in no array
+  ];
+  const m = world(s, [[0, 1], [1, 4]]);
+  const desc = worldDescBuild(m);
+  const pages = lightmapTextures.slice();
+  worldarraysReset();
+  for (const name of ["door", "wall"]) {
+    const pixels = new THREE.DataTexture(new Uint8Array(8 * 8 * 4), 8, 8);
+    const handle = rTextureAdd(
+      pixels as unknown as Parameters<typeof rTextureAdd>[0],
+    );
+    const material = desc.materialName.indexOf(name);
+    assert(worldarraysAdd(material, new Int32Array([handle]), false) !== null);
+  }
+  worldarraysBuild();
+  lightmapTextures[0] = lightmapTextures[1] = new THREE.DataTexture();
+  try {
+    load(desc);
+    const { solid, joined } = rBrushModelMeshes(1)!;
+    assertEquals(named(desc, solid), ["odd/0"], "the rest stay as they were");
+    assertEquals(joined.length, 1, "three groups in one");
+    const front = new Float32Array([0, 0.6, 0.8]);
+    const { geometry } = joined[0];
+    // by group, as the solid ones: wall page 0, door, wall page 1
+    assertEquals(
+      arrays(geometry),
+      arrays(merge(m, [1, 2, 3], [front, front, front])),
+    );
+    const corners = desc.vertexCount[1];
+    assertEquals(
+      Array.from(geometry.attributes.layerPage.array),
+      [[1, 0], [0, 0], [1, 1]].flatMap((pair) => Array(corners).fill(pair))
+        .flat(),
+      "each vertex names its texture's layer and its page's",
+    );
+  } finally {
+    rDisposeBrushModelMeshes();
+    worldarraysReset();
+    lightmapTextures.length = 0;
+    lightmapTextures.push(...pages);
+  }
 });
 
 Deno.test("a brush model's liquids and sky are its warp polygons and sky fans", () => {

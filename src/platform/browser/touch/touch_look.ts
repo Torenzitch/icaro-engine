@@ -6,6 +6,7 @@ import { HINT_LOOK, hintDid } from "./touch_hints.ts";
 import { type TouchControl, touchState } from "./touch_state.ts";
 import {
   touch_look_accel,
+  touch_look_pitch,
   touch_look_screen,
   touch_sensitivity,
 } from "./touch_cvars.ts";
@@ -74,7 +75,7 @@ export function addLook(dx: number, dy: number, dt: number): void {
     touchArea.dragLookScale *
     touchLookGain(dx, dy, dt, touch_look_accel.value);
   touchState.lookYaw -= dx * k;
-  touchState.lookPitch += dy * k;
+  touchState.lookPitch += dy * k * touch_look_pitch.value;
 }
 
 /** Drag anywhere that is not a button or the stick's side to look */

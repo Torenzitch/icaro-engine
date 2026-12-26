@@ -66,8 +66,14 @@ export function createRenderer(scene: Scene): Renderer {
       // johnfitz -- skybox in worldspawn
       skyNewMap(cl.worldmodel?.entities ?? null);
     },
-    /** A no-op in GLQuake too. @see WinQuake/gl_rmisc.c D_FlushCaches */
-    clearMemory() {},
+    /**
+     * A no-op in GLQuake. Here the last map is let go before the next one
+     * loads: a phone hasn't the memory for both.
+     * @see WinQuake/gl_rmisc.c D_FlushCaches
+     */
+    clearMemory() {
+      resources.clearWorld(true);
+    },
     externalSizesReady: () => resources.externalSizesReady(),
     cancelExternalSizes: () => resources.cancelExternalSizes(),
     warmup(frame) {

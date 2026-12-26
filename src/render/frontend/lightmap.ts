@@ -171,6 +171,31 @@ export function rLitWaterActive(worldmodel: Model | null | undefined): boolean {
     worldmodel.haslitwater === true && r_litwater.value !== 0;
 }
 
+/** The frame a dynamic light last marked a surface in (rMarkLights). */
+export const dynamicLit = { marked: -1 };
+
+/**
+ * Whether a surface of the table may need rUpdateSurfaceLightmap in frame
+ * `frameCount`: a light marked one, or some still hold light. Most frames none
+ * does, and going through them all to find that out is a tenth of a frame's
+ * work in a room of props.
+ */
+export function rAnyDynamicLight(
+  surfaces: SurfaceTable,
+  frameCount: number,
+): boolean {
+  return surfaces.dlit > 0 || dynamicLit.marked === frameCount;
+}
+
+function setCachedDlight(
+  surfaces: SurfaceTable,
+  surf: number,
+  lit: number,
+): void {
+  surfaces.dlit += lit - surfaces.cachedDlight[surf];
+  surfaces.cachedDlight[surf] = lit;
+}
+
 /**
  * The second half of R_RenderDynamicLightmaps: rewrites the surface's part of
  * the dlight plane when a dynamic light is on it or has just left. A changed
@@ -325,7 +350,7 @@ export function rBuildDynamicMask(
 ): boolean {
   const surfaces = model.surfaces!;
   const lit = surfaces.dlightframe[surf] === frameCount;
-  surfaces.cachedDlight[surf] = lit ? 1 : 0;
+  setCachedDlight(surfaces, surf, lit ? 1 : 0);
   const dest = lightmapShared[LM_DLIGHT];
   if (dest === null) return false;
 
@@ -383,7 +408,7 @@ export function rBuildDynamicLightmap(
 ): void {
   const surfaces = model.surfaces!;
   const lit = surfaces.dlightframe[surf] === frameCount;
-  surfaces.cachedDlight[surf] = lit ? 1 : 0;
+  setCachedDlight(surfaces, surf, lit ? 1 : 0);
   const dest = lightmapShared[LM_DLIGHT];
   if (dest === null) return;
 
@@ -611,7 +636,7 @@ export function glCreateSurfaceLightmap(
   surfaces.lightS[surf] = outX.value;
   surfaces.lightT[surf] = outY.value;
   // rFillSurfaceLightmap writes it once every block is allocated
-  surfaces.cachedDlight[surf] = 0;
+  setCachedDlight(surfaces, surf, 0);
 }
 
 export let lightmapPlanes = 1;

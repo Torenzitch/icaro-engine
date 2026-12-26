@@ -268,6 +268,17 @@ export const r_skyalpha: CvarDesc = {
 };
 
 /**
+ * Icaro's own: 1 walks the world's BSP tree for every view, as GLQuake does; 0
+ * goes straight to the surfaces a view needs listed (worldSift), which is much
+ * less work on a map of many small nodes. A real mirror still takes the walk.
+ */
+export const r_worldwalk: CvarDesc = {
+  name: "r_worldwalk",
+  string: "1",
+  value: 1,
+};
+
+/**
  * 0 doesn't draw the surfaces a sky leaf holds; 1 draws them, as GLQuake did.
  * @see QuakeSpasm Quake/r_world.c R_MarkSurfaces
  */

@@ -50,6 +50,17 @@ export const r_vignette = {
   archive: true,
 };
 
+/**
+ * How much the view is graded as a photograph is, 0 to 1: a soft curve, a
+ * little blue in the shadows and gold in the lights, and richer colour.
+ */
+export const r_grade = {
+  name: "r_grade",
+  string: "0",
+  value: 0,
+  archive: true,
+};
+
 const LEVELS = 5;
 
 function makePass(kind: "bright" | "down" | "up") {

@@ -14,6 +14,7 @@ import {
   crashWatchPage,
   sysBrowserErrorDisplay,
 } from "../../../src/platform/browser/error_display.ts";
+import type { PageStop } from "../../../src/platform/page_settings.ts";
 import { SysError } from "../../../src/platform/sys.ts";
 
 class FakeElement {
@@ -61,15 +62,17 @@ const SEARCH = "?room=ABCD2345&name=Ranger&map=start";
 async function withPage(
   clipboard: { writeText(text: string): Promise<void> } | undefined,
   fn: (body: FakeElement) => void | Promise<void>,
+  own: PageStop | null = null,
 ) {
   const body = new FakeElement("body");
   const globals = {
     document: {
       body,
       createElement: (tag: string) => new FakeElement(tag),
-      querySelector: () => ({
-        getAttribute: () => "./assets/index-a1B2c3D4.js",
-      }),
+      querySelector: (selector: string) =>
+        selector.startsWith("meta") ?
+          own === null ? null : { getAttribute: () => JSON.stringify(own) } :
+          { getAttribute: () => "./assets/index-a1B2c3D4.js" },
     },
     location: { pathname: "/icaro/", search: SEARCH, reload() {} },
     navigator: { userAgent: "TestBrowser/1.0.2.3", clipboard },
@@ -136,6 +139,21 @@ Deno.test("crash screen: shows the message as text, with its ways out", async ()
       assert(stopped, type);
       assertFalse(event.defaultPrevented, type);
     }
+  });
+});
+
+Deno.test("crash screen: a page's own words, with no launcher in them", async () => {
+  await withPage(undefined, (body) => {
+    sysBrowserErrorDisplay("the server stopped");
+    find(body, "h1", "The show has stopped");
+    find(body, "button", "Go back in");
+    assertStringIncludes(find(body, "textarea").value, "the server stopped");
+    assertEquals([...body.all()].filter((e) => e.tag === "a").length, 0);
+  }, {
+    title: "The show has stopped",
+    text: "Come back in.",
+    button: "Go back in",
+    more: "What went wrong",
   });
 });
 

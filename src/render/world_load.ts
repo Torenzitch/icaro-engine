@@ -43,10 +43,10 @@ export function rWorldWarmup(): WorldWarmup | null {
  * in GL_BuildLightmaps' order.
  * @see WinQuake/gl_rsurf.c GL_BuildLightmaps
  */
-export function rClearWorld(): void {
+export function rClearWorld(gone = false): void {
   rDisposeEntityMeshes();
   _warmup = null;
-  rDisposeWorldBatches();
+  rDisposeWorldBatches(gone);
   rDisposeSkyMeshes();
   rDisposeWaterMaterials();
   rDisposeBrushEntities();

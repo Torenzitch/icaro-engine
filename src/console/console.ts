@@ -98,6 +98,10 @@ interface ConExternalsResolved extends ConDrawExternals {
 }
 
 const notifytime = new Cvar("con_notifytime", "3", false, false, URL_SAFE);
+// Icaro: 0 for a game whose program has the only menu: the engine's own menu and
+// console stay shut, whatever the player presses (Escape, Shift+Escape and a
+// binding of toggleconsole). Quake has no cvar
+export const con_enginemenu = new Cvar("con_enginemenu", "1");
 const notifycenter = new Cvar("con_notifycenter", "0", true);
 const notifyfade = new Cvar("con_notifyfade", "0", true);
 const notifyfadetime = new Cvar("con_notifyfadetime", "0.5", true);
@@ -172,6 +176,7 @@ export function conSetExternals(externals: ConExternals): void {
  * @see WinQuake/console.c Con_ToggleConsole_f
  */
 export function conToggleConsoleF(): void {
+  if (con_enginemenu.value === 0 && keyState.keyDest !== key_console) return;
   const client = gameClientState.client;
   if (keyState.keyDest === key_console) {
     conState.conBackscroll = 0; // johnfitz -- toggleconsole should return you to the bottom of the scrollback
@@ -276,6 +281,7 @@ export function conInit(externals?: ConExternals): void {
 
   // register our commands
   cvarRegisterVariable(notifytime);
+  cvarRegisterVariable(con_enginemenu);
   cvarRegisterVariable(notifycenter);
   cvarRegisterVariable(notifyfade);
   cvarRegisterVariable(notifyfadetime);

@@ -3,7 +3,11 @@
 // server's registrar (server/commands/register.ts) too, through server_port.ts.
 
 import { CLIENT_OK, SERVER_OK } from "../../platform/trust.ts";
-import { cvarFindVar, cvarRegisterVariable } from "../../console/cvar.ts";
+import {
+  cvarFindVar,
+  cvarRegisterVariable,
+  cvarSetCallback,
+} from "../../console/cvar.ts";
 import { cmdAddCommand } from "../../console/cmd.ts";
 import { modPrint } from "../../sim/model/load.ts";
 import type { HostGame } from "../../game-api/game_module.ts";
@@ -41,7 +45,7 @@ import {
   hostSetPosF,
 } from "./cheats.ts";
 import { hostLoadgameF, hostSavegameF } from "./save.ts";
-import { web_autosave } from "./save_page.ts";
+import { hostAutosaveVisible, web_autosave } from "./save_page.ts";
 import { hostDemosF, hostStartdemosF, hostStopdemoF } from "./demo_loop.ts";
 import {
   hostVibrateF,
@@ -59,6 +63,10 @@ import {
 export function hostInitCommands(game: HostGame): void {
   if (cvarFindVar(web_autosave.name) === null) {
     cvarRegisterVariable(web_autosave);
+    // a game that turns it off has ended: nothing is left to go back to
+    cvarSetCallback(web_autosave, () => {
+      if (web_autosave.value === 0) hostAutosaveVisible();
+    });
   }
   const server = hostServerState.server;
   if (server !== null) server.initCommands();

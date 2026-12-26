@@ -3,7 +3,11 @@
 // read and fx/'s, and the timerefresh command's loop.
 
 import { conPrintf } from "../../console/print.ts";
-import { cvarRegisterVariable, cvarSetCallback } from "../../console/cvar.ts";
+import {
+  cvarRegisterVariable,
+  cvarSetCallback,
+  cvarSetValue,
+} from "../../console/cvar.ts";
 import type { Cvar } from "../../console/cvar_registry.ts";
 import { modSetAllExtraFlags } from "../../sim/model/alias.ts";
 import { r_decal_noperpendicular } from "../../fx/decal.ts";
@@ -23,6 +27,7 @@ import type {
 } from "../../platform/ports/view_port.ts";
 import type { Scene } from "../../platform/ports/scene_port.ts";
 import { sysFloatTime } from "../../platform/sys.ts";
+import { vidState } from "../../platform/vid_state.ts";
 import { Entity } from "../../sim/entity_types.ts";
 import { d2dFlushList } from "../../ui/draw2d.ts";
 import {
@@ -30,11 +35,13 @@ import {
   gl_max_size,
   gl_overbright,
   gl_overbright_models,
+  r_brushbatch,
   r_fullbright,
   r_gloss,
   r_glosstextures,
   r_mirroralpha,
   r_pos,
+  r_worldregion,
 } from "../shared/cvars.ts";
 import { dLightStyleValue } from "../shared/tables.ts";
 import { gl_dlightcap } from "./coronas.ts";
@@ -74,6 +81,7 @@ import {
   r_telealpha,
   r_wateralpha,
   r_waterstyle,
+  r_worldwalk,
   rRefdef,
 } from "./refdef.ts";
 import { skyInit } from "./sky.ts";
@@ -155,6 +163,8 @@ export function frontInit(): void {
   cvarRegisterVariable(r_shadows);
   cvarRegisterVariable(r_mirroralpha);
   cvarRegisterVariable(r_gloss);
+  cvarRegisterVariable(r_brushbatch);
+  cvarRegisterVariable(r_worldregion);
   cvarRegisterVariable(r_glosstextures);
   cvarRegisterVariable(r_wateralpha);
   cvarRegisterVariable(r_lavaalpha);
@@ -169,6 +179,7 @@ export function frontInit(): void {
   cvarRegisterVariable(r_dlightpixel); // Icaro: Ironwail-style clustered dlights
   cvarRegisterVariable(r_novis);
   cvarRegisterVariable(r_oldskyleaf);
+  cvarRegisterVariable(r_worldwalk);
   cvarRegisterVariable(r_oldwater);
   cvarRegisterVariable(r_fastsky);
   cvarRegisterVariable(r_skyalpha);
@@ -181,6 +192,8 @@ export function frontInit(): void {
   cvarRegisterVariable(gl_nocolors);
   cvarRegisterVariable(gl_keeptjunctions);
   cvarRegisterVariable(gl_max_size); // C's Draw_Init (gl_draw.c)
+  // a phone hasn't the memory for the largest images, nor the screen to show them
+  if (vidState.touchPrimary) cvarSetValue("gl_max_size", 768);
   // johnfitz -- lerping; QS registers r_lerpmodels and r_lerpmove here too,
   // but clInit registers them: the client's relink reads them, and a host
   // with no renderer (headless) still runs it

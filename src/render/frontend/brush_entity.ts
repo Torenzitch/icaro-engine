@@ -20,6 +20,7 @@ import {
   rMarkLights,
 } from "./dynamic_light.ts";
 import {
+  rAnyDynamicLight,
   rIsLitTurb,
   rLitWaterActive,
   rUpdateSurfaceLightmap,
@@ -88,6 +89,24 @@ function markLights(model: Model, frame: RenderFrame, world: Model | null) {
   }
 }
 
+const _hasSky = new WeakMap<Model, boolean>();
+
+/** Whether a surface of the model is sky, looked for once. */
+function hasSky(model: Model): boolean {
+  let sky = _hasSky.get(model);
+  if (sky === undefined) {
+    const { flags } = model.surfaces!; // the caller's
+    const first = model.firstmodelsurface;
+    const end = first + model.nummodelsurfaces;
+    sky = false;
+    for (let surf = first; surf < end; surf++) {
+      if ((flags[surf] & SURF_DRAWSKY) !== 0) sky = true;
+    }
+    _hasSky.set(model, sky);
+  }
+  return sky;
+}
+
 /** The viewer at `eye` in the entity's axes, into _eye. */
 function turnEye(e: Entity, eye: Float32Array): void {
   for (let i = 0; i < 3; i++) _eye[i] = eye[i] - e.origin[i];
@@ -138,6 +157,12 @@ export function brushEntityFill(
 
   const surfaces = model.surfaces;
   if (surfaces === null) return BRUSH_SHOWN;
+  if (
+    !rAnyDynamicLight(surfaces, state.rFrameCount) && !hasSky(model)
+  ) {
+    state.cBrushPolys += model.nummodelsurfaces;
+    return BRUSH_SHOWN;
+  }
   const litWater = rLitWaterActive(world);
   let sky = false;
   let eyeTurned = false;

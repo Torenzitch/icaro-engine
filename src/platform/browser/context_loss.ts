@@ -435,6 +435,22 @@ function glRebuildRenderer(rebuild: RendererRebuild, loading = false): void {
   });
 }
 
+// A phone short of memory may never give a lost context back: the picture
+// would stay black with nothing said. Time spent hidden doesn't count
+const RESTORE_WAIT_S = 10;
+let restoreWait: ReturnType<typeof setInterval> | undefined;
+
+function glAwaitRestore(): void {
+  let waited = 0;
+  clearInterval(restoreWait);
+  restoreWait = setInterval(() => {
+    if (globalThis.document?.visibilityState === "hidden") return;
+    if (++waited < RESTORE_WAIT_S && !glShutDown()) return;
+    clearInterval(restoreWait);
+    if (!glShutDown()) glGiveUp("The picture was lost and has not come back.");
+  }, 1000);
+}
+
 export function glContextLossInit(
   r: RendererLike | null | undefined,
   rebuild: RendererRebuild = browserRebuild,
@@ -477,10 +493,12 @@ export function glContextLossInit(
         released = true;
         releasing = rebuild.release(current);
       }
+      glAwaitRestore();
     },
   );
 
   canvas.addEventListener("webglcontextrestored", function () {
+    clearInterval(restoreWait);
     if (released) {
       glRebuildRenderer(rebuild);
       return;
@@ -492,6 +510,7 @@ export function glContextLossInit(
 
 // For tests: forget the hooked canvas/renderer and the lost flag
 export function glContextLossReset(): void {
+  clearInterval(restoreWait);
   contextLost = false;
   hookedCanvas = null;
   hookedRenderer = null;

@@ -29,7 +29,11 @@ import type {
   WorldVisibility,
 } from "../../platform/ports/scene_port.ts";
 import { rStoreEfrags } from "./efrags.ts";
-import { rIsLitTurb, rUpdateSurfaceLightmap } from "./lightmap.ts";
+import {
+  rAnyDynamicLight,
+  rIsLitTurb,
+  rUpdateSurfaceLightmap,
+} from "./lightmap.ts";
 import { modelorg, rCullBox } from "./view_frustum.ts";
 import { r_oldskyleaf } from "./refdef.ts";
 
@@ -161,6 +165,19 @@ export function worldMarkLeaves(
     st.rOldViewLeaf === st.rViewLeaf && novis === false && !portal &&
     !skyChanged
   ) {
+    return false;
+  }
+
+  // Web-only: detail brushes cut a cluster into many leaves with one PVS row
+  // between them. Going from one to another of them shows nothing new.
+  const old = st.rOldViewLeaf;
+  if (
+    novis === false && !portal && !skyChanged && old >= 0 &&
+    st.rViewLeaf >= 0 && leafs.liquid[old] === 0 &&
+    leafs.visofs[old] !== -1 &&
+    leafs.visofs[old] === leafs.visofs[st.rViewLeaf]
+  ) {
+    st.rOldViewLeaf = st.rViewLeaf;
     return false;
   }
 
@@ -433,4 +450,154 @@ function walkSurfaces(
       rUpdateSurfaceLightmap(worldmodel, surf, _walkFrame, framecount);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// The walk without the tree (r_worldwalk 0)
+
+// What the last marking shows, built once for each: the leaves, the surfaces
+// that a pass lists by itself with the leaf each is in, and the count of the
+// others. The arrays grow with the map and are then kept.
+let _siftModel: Model | null = null;
+let _siftVisframe = -1;
+let _siftGloss: ReadonlySet<Texture> | null = null;
+let _siftLeaves = new Int32Array(0);
+let _siftNumLeaves = 0;
+let _siftPairs = new Int32Array(0); // leaf, surface
+let _siftNumPairs = 0;
+let _siftPolys = 0;
+
+function siftBuild(
+  worldmodel: Model,
+  visframecount: number,
+  surfaceVisible: Uint8Array,
+): void {
+  const leafs = worldmodel.leafs!; // a loaded map has all of these
+  const marks = worldmodel.marksurfaces!;
+  const surfaces = worldmodel.surfaces!;
+  const textures = worldmodel.texinfo!.texture;
+  if (_siftLeaves.length <= worldmodel.numleafs) {
+    _siftLeaves = new Int32Array(worldmodel.numleafs + 1);
+  }
+  if (_siftPairs.length < marks.length * 2) {
+    _siftPairs = new Int32Array(marks.length * 2);
+  }
+  _siftNumLeaves = 0;
+  _siftNumPairs = 0;
+  const begin = worldmodel.firstmodelsurface;
+  const stop = begin + worldmodel.nummodelsurfaces;
+  for (let i = 1; i <= worldmodel.numleafs; i++) {
+    if (leafs.visframe[i] !== visframecount) continue;
+    if (leafs.contents[i] === CONTENTS_SOLID) continue;
+    _siftLeaves[_siftNumLeaves++] = i;
+    const first = leafs.firstmarksurface[i];
+    const end = first + leafs.nummarksurfaces[i];
+    for (let j = first; j < end; j++) {
+      const surf = marks[j];
+      if (surf < begin || surf >= stop || surfaceVisible[surf] === 0) continue;
+      if ((surfaces.flags[surf] & SURF_DRAWSKY) === 0) {
+        const texture = textures[surfaces.texinfo[surf]];
+        if (
+          _walkGloss === null || texture === null || !_walkGloss.has(texture)
+        ) continue;
+      }
+      _siftPairs[_siftNumPairs * 2] = i;
+      _siftPairs[_siftNumPairs * 2 + 1] = surf;
+      _siftNumPairs++;
+    }
+  }
+  _siftPolys = 0;
+  for (let surf = begin; surf < stop; surf++) {
+    if (
+      surfaceVisible[surf] !== 0 && (surfaces.flags[surf] & SURF_DRAWSKY) === 0
+    ) _siftPolys++;
+  }
+}
+
+/**
+ * What worldWalk does, without the BSP tree: the batches draw all that the PVS
+ * shows whatever the walk reaches, so on a map of many small nodes nearly all
+ * of the walk is for nothing. This goes through the surfaces a pass needs
+ * listed (the sky, the polished floors) and through those with a dynamic light
+ * on them. There are three differences. The order is the leaves', so a real
+ * mirror, which takes its plane from the last surface walked, needs the walk.
+ * Dynamic light is brought up to date out of view too, and static entities
+ * are stored out of view (instancesFillEntities culls them). And only the
+ * listed surfaces are marked with the frame count, which rain from a surface
+ * goes by (runSurfaceEmitters).
+ */
+export function worldSift(
+  worldmodel: Model,
+  st: WorldVisState,
+  frame: RenderFrame | null,
+  lists: Pick<WorldVisibility, "sky" | "mirror" | "surfaceVisible">,
+  litWater: boolean,
+): number {
+  const { surfaceVisible, sky, mirror } = lists;
+  if (
+    _siftModel !== worldmodel || _siftVisframe !== st.rVisFrameCount ||
+    _siftGloss !== _walkGloss
+  ) {
+    _siftModel = worldmodel;
+    _siftVisframe = st.rVisFrameCount;
+    _siftGloss = _walkGloss;
+    siftBuild(worldmodel, st.rVisFrameCount, surfaceVisible);
+  }
+
+  const framecount = st.rFrameCount;
+  const leafs = worldmodel.leafs!;
+  const surfaces = worldmodel.surfaces!;
+  const { visframe, flags, plane, dlightframe, cachedDlight } = surfaces;
+  const { normal, dist } = worldmodel.planes!;
+
+  // the pairs of one leaf follow each other: its box is tried once
+  let leaf = -1;
+  let culled = false;
+  for (let i = 0; i < _siftNumPairs; i++) {
+    const surf = _siftPairs[i * 2 + 1];
+    if (visframe[surf] === framecount) continue;
+    if (_siftPairs[i * 2] !== leaf) {
+      leaf = _siftPairs[i * 2];
+      culled = walkCullBox(leafs.minmaxs, leaf * 6);
+    }
+    if (culled) continue;
+    visframe[surf] = framecount;
+    const p = plane[surf] * 3;
+    const behind = modelorg[0] * normal[p] + modelorg[1] * normal[p + 1] +
+        modelorg[2] * normal[p + 2] - dist[plane[surf]] < 0;
+    if (
+      (flags[surf] & SURF_UNDERWATER) === 0 &&
+      behind !== ((flags[surf] & SURF_PLANEBACK) !== 0)
+    ) continue; // wrong side
+    const list = (flags[surf] & SURF_DRAWSKY) !== 0 ? sky : mirror;
+    list.index[list.count++] = surf;
+  }
+
+  const begin = worldmodel.firstmodelsurface;
+  const stop = begin + worldmodel.nummodelsurfaces;
+  const lit = rAnyDynamicLight(surfaces, framecount) ? stop : begin;
+  for (let surf = begin; surf < lit; surf++) {
+    if (dlightframe[surf] !== framecount && cachedDlight[surf] === 0) continue;
+    if (surfaceVisible[surf] === 0) continue;
+    const f = flags[surf];
+    if (
+      (f & SURF_DRAWSKY) === 0 &&
+      ((f & SURF_DRAWTURB) === 0 || (litWater && rIsLitTurb(f)))
+    ) rUpdateSurfaceLightmap(worldmodel, surf, frame, framecount);
+  }
+
+  if (leafs.efrags !== null && frame !== null) {
+    for (let i = 0; i < _siftNumLeaves; i++) {
+      const efrags = leafs.efrags[_siftLeaves[i]];
+      if (efrags === null || efrags === undefined) continue;
+      frame.numvisedicts = rStoreEfrags(
+        efrags,
+        frame.visedicts,
+        frame.numvisedicts,
+        MAX_VISEDICTS,
+        framecount,
+      );
+    }
+  }
+  return _siftPolys;
 }

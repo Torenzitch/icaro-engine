@@ -24,6 +24,7 @@ import {
   GAME_MODULE_FILE,
   isPack,
   isPakFormatError,
+  loadPackDirectory,
   loadPackFile,
   type LoadPackOptions,
   LOOSE_LISTING_FILE,
@@ -37,6 +38,8 @@ import {
   validatePack,
 } from "./pak_format.ts";
 import { type PakFileRead } from "../platform/ports/audio_port.ts";
+import { PAK_LATE_HEADS } from "../platform/pak_late.ts";
+import { pakIsZipped } from "../platform/pak_prefetch.ts";
 import { COM_GAMEDIR_NAME, sysIsFatalError } from "../platform/sys.ts";
 import { ByteSource, isDiskNotFound, isFallbackPage } from "./byte_source.ts";
 import {
@@ -56,6 +59,9 @@ import {
 
 /** Printf-style logging callback injected into `PakFileSystem`. */
 type PakPrintFn = (fmt: string, ...args: unknown[]) => void;
+
+/** Reads a late pak as it downloads (`src/platform/pak_late.ts`). */
+type LatePakReader = PakReader & { heads: (table: Uint8Array) => void };
 
 /** Mounted pak entry exposed by `PakFileSystem.mounts()`. */
 interface PakMountInfo {
@@ -293,6 +299,8 @@ interface LooseListing {
   files: [string, number][];
   /** `files` names every pak of the directory. */
   allPaks: boolean;
+  /** The pak that arrives while the game is played (`setLatePaks`), or "". */
+  late: string;
 }
 
 /**
@@ -322,7 +330,11 @@ function parseLooseListing(text: string): LooseListing | null {
     }
   }
   const allPaks = "allPaks" in json && json.allPaks === true;
-  return { files: out, allPaks };
+  const late = "late" in json && typeof json.late === "string" &&
+      /^\w+\.pak$/.test(json.late) ?
+    json.late :
+    "";
+  return { files: out, allPaks, late };
 }
 
 /**
@@ -389,6 +401,8 @@ export class PakFileSystem {
   #looseFileBasePaths: string[];
   #lazyPakSize: number;
   #deferSounds = false;
+  #latePaks: ((url: string) => LatePakReader) | null = null;
+  readonly #late = new WeakSet<Pack>();
   #userPaks: Map<string, Blob>;
   #userFiles: Map<string, Blob>;
   #modified = false;
@@ -1375,6 +1389,46 @@ export class PakFileSystem {
     this.#onDemandBlobs = on;
   }
 
+  /**
+   * What reads a listing's `late` pak as it downloads (`pakLateReader`), or
+   * `null` for a host that leaves it out: a server reads nothing of it.
+   */
+  setLatePaks(open: ((url: string) => LatePakReader) | null): void {
+    this.#latePaks = open;
+  }
+
+  /**
+   * Whether `filename` may still be on its way in a late pak: a level starts
+   * without it, and `ensureFile` waits for it.
+   */
+  isLate(filename: string): boolean {
+    const found = this.#locate(filename.toLowerCase(), filename);
+    return found !== null && found.kind === "pak" &&
+      this.#late.has(found.pack) && found.file.data === null;
+  }
+
+  // Its directory and its images' first bytes are read now, the rest later
+  async #mountLate(url: string, name: string, pathId: number): Promise<void> {
+    const reader = this.#latePaks!(url);
+    const header = await reader.read(0, 12);
+    if (!isPack(header)) throw new PakError("not_packfile", name);
+    const view = new DataView(header.buffer, header.byteOffset, 12);
+    const pack = loadPackDirectory(
+      name,
+      await reader.read(view.getInt32(4, true), view.getInt32(8, true)),
+      this.#packOptions,
+    );
+    pack.reader = reader;
+    for (const file of pack.files) {
+      file.onDemand = true;
+      if (file.name === PAK_LATE_HEADS) {
+        reader.heads(await reader.read(file.filepos, file.filelen));
+      }
+    }
+    this.#late.add(pack);
+    this.addPack(pack, pathId, url);
+  }
+
   /** Whether `filename` is in a pak whose bytes `ensureFile` has yet to read. */
   isUnfetched(filename: string): boolean {
     const found = this.#locate(filename.toLowerCase(), filename);
@@ -2212,6 +2266,28 @@ export class PakFileSystem {
     );
   }
 
+  /** #fetchPakInternal, four times over: a phone's network comes and goes */
+  async #fetchPakPatiently(
+    url: string,
+    filename: string,
+    onProgress?: ComProgress,
+  ): Promise<FetchPakResult> {
+    for (let tries = 1;; tries++) {
+      try {
+        const res = await this.#fetchPakInternal(
+          url,
+          filename,
+          onProgress,
+          true,
+        );
+        if (res.reason === undefined || tries === 4) return res;
+      } catch (e) {
+        if (sysIsFatalError(e) || isPakFormatError(e) || tries === 4) throw e;
+      }
+      await new Promise((done) => setTimeout(done, tries * 2000));
+    }
+  }
+
   /** A pak on disk (Deno): lazily above `lazyPakSize`, else read whole. */
   async #fetchPakDisk(
     url: string,
@@ -2284,6 +2360,8 @@ export class PakFileSystem {
     optional: boolean,
   ): Promise<FetchPakResult | Response> {
     const header = new Uint8Array(await response.arrayBuffer());
+    // stored compressed: only of use whole
+    if (pakIsZipped(header)) return await this.#fetchPak(url);
     if (!isPack(header)) {
       if (optional) return { pack: null, missing: false };
       this.#fatalError(url + " is not a packfile", "not_packfile");
@@ -2451,12 +2529,10 @@ export class PakFileSystem {
         break;
       }
       if (pak === null) {
-        const res = await this.#fetchPakInternal(
-          dir + name,
-          name,
-          onProgress,
-          true,
-        );
+        // only a pak the server says it has is worth asking for again
+        const res = listed?.has(name) === true ?
+          await this.#fetchPakPatiently(dir + name, name, onProgress) :
+          await this.#fetchPakInternal(dir + name, name, onProgress, true);
         pak = res.pack;
         missing = res.missing;
         reason = res.reason;
@@ -2472,7 +2548,9 @@ export class PakFileSystem {
           true,
         );
         pak = upperRes.pack;
-      } else if (pak === null && !missing && i === 0) {
+      } else if (
+        pak === null && !missing && (i === 0 || listed?.has(name) === true)
+      ) {
         // Deviation: C's COM_LoadPackFile skips a pak it can't open, and
         // Sys_Errors only for one that is not a pak. A server's 403 or 5xx or
         // a read error is neither "missing" nor a pak, so it is fatal for
@@ -2490,6 +2568,10 @@ export class PakFileSystem {
       mount(pak, name);
       // the base is one pak: no request to find that out
       if (this.#isBasePakUrl(dir + name)) break;
+    }
+
+    if (reply !== null && reply.late !== "" && this.#latePaks !== null) {
+      await this.#mountLate(dir + reply.late, reply.late, pathId);
     }
 
     if (this.#wildPaks()) {

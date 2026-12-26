@@ -298,6 +298,8 @@ export class SurfaceTable {
    * @see WinQuake/gl_model.h msurface_t.cached_dlight
    */
   declare readonly cachedDlight: Uint8Array;
+  /** How many of `cachedDlight` are 1 (render/frontend/lightmap.ts keeps it). */
+  dlit = 0;
   /** Lightmap atlas page. */
   declare readonly lightmaptexturenum: Int32Array;
   /** Lightmap atlas S origin in luxels. @see WinQuake/gl_model.h msurface_t.light_s */

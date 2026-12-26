@@ -32,7 +32,7 @@ const worldVisTable = {
 const { rOrigin, rRefdef, vpn, vright, vup } = await import(
   "../../../src/render/frontend/refdef.ts"
 );
-const { r_litwater, r_novis, r_oldskyleaf } = await import(
+const { r_litwater, r_novis, r_oldskyleaf, r_worldwalk } = await import(
   "../../../src/render/frontend/refdef.ts"
 );
 const { worldMarkLeaves } = await import(
@@ -523,6 +523,7 @@ Deno.test({
 }, () => {
   const world = loadPakMap(ID1_PAK!, "e1m1");
   assert(compareOnMap(world) > 100, "views compared");
+  assert(compareWalks(world, true) > 0, "sky was in view");
   compareSpecialCases(world);
 });
 
@@ -532,6 +533,7 @@ Deno.test({
 }, () => {
   const world = loadPakMap(LQ_PAK!, "lq_e1m1");
   assert(compareOnMap(world) > 100, "views compared");
+  assert(compareWalks(world, true) > 0, "sky was in view");
   compareSpecialCases(world);
 });
 
@@ -560,6 +562,63 @@ Deno.test("visibility matches the old rule on a synthetic map", () => {
   const world = syntheticMap();
   assert(compareOnMap(world) > 0, "views compared");
   compareSpecialCases(world);
+});
+
+/**
+ * Fills from each view with the walk and without: the same sky and polished
+ * floors, and no surface lit by the walk alone. Not `exact`, for a map whose
+ * surfaces are not on their nodes' planes: none missed. Returns what was listed.
+ */
+function compareWalks(world: Model, exact: boolean): number {
+  cl.worldmodel = world;
+  TR_BuildLightmaps();
+  const angles = new Float32Array(3);
+  threeScene.tables.view.fovX = 90;
+  threeScene.tables.view.fovY = 90;
+  let listed = 0;
+  const from = (leaf: number, walk: number) => {
+    r_worldwalk.value = walk;
+    frontState.rViewLeaf = leaf;
+    frontState.rOldViewLeaf = -1;
+    return fill(world);
+  };
+  try {
+    for (const leaf of views(world)) {
+      rOrigin.set(middle(world, leaf));
+      rRefdef.vieworg.set(rOrigin);
+      for (let yaw = 0; yaw < 360; yaw += 90) {
+        angles[1] = yaw;
+        angleVectors(angles, vpn, vright, vup);
+        rSetFrustum(threeScene.tables.view);
+        const want = from(leaf, 1);
+        const got = from(leaf, 0);
+        for (const list of ["sky", "mirror"] as const) {
+          const now = new Set(got[list]);
+          assertEquals(got[list].length, now.size, list + ": each once");
+          assert(want[list].every((x) => now.has(x)), list + ": none missed");
+          if (exact) assertEquals(now.size, want[list].length, list);
+        }
+        const lit = new Set(got.rest);
+        assert(want.rest.every((x) => lit.has(x)), "all the walk lights");
+        listed += want.sky.length + want.mirror.length;
+      }
+    }
+  } finally {
+    r_worldwalk.value = 1;
+  }
+  return listed;
+}
+
+Deno.test("r_worldwalk 0 lists what the walk lists", () => {
+  const world = syntheticMap();
+  const { flags } = world.surfaces!;
+  const old = flags.slice();
+  for (let i = 0; i < flags.length; i++) flags[i] |= SURF_DRAWSKY;
+  try {
+    assert(compareWalks(world, false) > 0, "sky was in view");
+  } finally {
+    flags.set(old);
+  }
 });
 
 Deno.test("a portal's pass marks a liquid leaf's fat PVS from its point", () => {

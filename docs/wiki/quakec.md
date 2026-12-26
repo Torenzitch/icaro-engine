@@ -99,6 +99,9 @@ stored, keeps the rule above. The engine decides this from where the file was re
 program that declines an Escape still gets the engine's menu, and Shift+Escape is always
 the console's.
 
+On the web, the cvar `web_pad` says whose controller is connected, so a program can call its
+buttons by the names on them: 0 none, 1 any other, 2 Sony's.
+
 A program that holds the cursor (`setcursormode(TRUE)`) has a screen of its own up, so the
 engine sends it no Escape of its own: not when the pointer lock is lost, which the
 program's own request causes, and not when the page is hidden. Hiding a single-player
@@ -192,6 +195,7 @@ before each drawing call (Icaro only):
 | --- | --- |
 | `vector screen_safe_min, screen_safe_max` | the corners of the area that no notch, rounded corner or home bar hides |
 | `vector screen_touch_min, screen_touch_max` | the corners of the row of touch buttons along the top; equal when there are none |
+| `float screen_host_top` | how far down the top right corner the buttons of the page the game is embedded in reach (itch.io's, in a narrow window); 0 when they are clear of it |
 | `float screen_message_top` | the program sets it: the engine's messages start below it |
 
 On a phone, thumbs cover the lower corners, so draw along the top.

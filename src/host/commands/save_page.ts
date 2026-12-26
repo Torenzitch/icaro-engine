@@ -87,6 +87,18 @@ export function hostAutosaveVisible() {
   autosaveLastName = "";
 }
 
+/**
+ * A save of the running game is stored. A phone short of memory ends a page
+ * with no notice, so the periodic save is on record while the game is played.
+ */
+export function hostAutoSaveStored(slot: string): void {
+  const server = localServer();
+  if (
+    web_autosave.value !== 0 && slot.startsWith("autosave/") &&
+    server.active && server.maxClients === 1
+  ) hostAutoSaveRecord(server.name, slot);
+}
+
 // hostSaveForReload
 //
 // Web-only. The page is about to reload into another renderer

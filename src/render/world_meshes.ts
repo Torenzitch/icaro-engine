@@ -21,6 +21,7 @@ import {
   type WorldTextureRef,
 } from "./world_arrays.ts";
 import { WorldBatch } from "./world_batch.ts";
+import { r_worldregion } from "./shared/cvars.ts";
 import {
   glCreateWorldArrayMaterial,
   glCreateWorldMaterial,
@@ -168,6 +169,7 @@ export function rBuildWorldMeshes(desc: WorldDesc): void {
   // block) as before
   rReadFrameClock();
   const merge = rMergeWorldBatchGroups(batchGroups, desc);
+  rAddBrushModelTextures(desc);
   worldarraysBuild();
   worldarraysAnimate(rWorldArrayFrame);
   // merged batches of one key (all but the map region) draw with one material
@@ -254,6 +256,27 @@ export function rBuildWorldMeshes(desc: WorldDesc): void {
 
   // Batches stay visible until rDrawWorld first runs for this map
   _worldBatchVisibleCount = new Uint32Array(worldBatchedMeshes.length);
+}
+
+/**
+ * The brush models' textures join the arrays too, after the world's, so that a
+ * model of many textures is one draw (brush_meshes.ts).
+ */
+function rAddBrushModelTextures(desc: WorldDesc): void {
+  const unlike = WORLD_SURF_SKY | WORLD_SURF_WATER;
+  for (let m = 1; m < desc.numModels; m++) {
+    const first = desc.modelFirstSurface[m];
+    const end = first + desc.modelSurfaceCount[m];
+    for (let k = first; k < end; k++) {
+      if (desc.vertexCount[k] === 0 || (desc.flags[k] & unlike) !== 0) continue;
+      const material = desc.material[k];
+      worldarraysAdd(
+        material,
+        desc.materialCycle[material],
+        (desc.materialFlags[material] & WORLD_MATERIAL_CYCLE) !== 0,
+      );
+    }
+  }
 }
 
 /** Registers a world instance for the PVS pass and, on a mirror, gl_rmirror. */
@@ -361,7 +384,7 @@ export function rMergeWorldBatchGroups(
 
   const longest = Math.max(max0 - min0, max1 - min1, max2 - min2);
   const edge = Math.max(
-    WORLD_REGION_MIN_EDGE,
+    r_worldregion.value || WORLD_REGION_MIN_EDGE,
     longest / WORLD_REGIONS_PER_SIDE,
   );
 
@@ -801,7 +824,7 @@ export function rSetWorldBatchVisibility(
  * clearWorld: disposes the world and water batches, the world group's
  * other meshes and the mirrors.
  */
-export function rDisposeWorldBatches(): void {
+export function rDisposeWorldBatches(gone = false): void {
   // Dispose the batches. World batches share materials and
   // textures (disposing one again does nothing). A water batch's material is
   // the water material caches' to dispose (rDisposeWaterMaterials).
@@ -814,7 +837,7 @@ export function rDisposeWorldBatches(): void {
   rClearWaterBatches();
   worldBatchedMeshes.length = 0;
   worldAnimatedMeshes.length = 0;
-  worldarraysReset();
+  worldarraysReset(gone);
 
   // Dispose any other children in worldGroup (water/sky meshes added dynamically)
   if (worldGroup) {

@@ -23,7 +23,7 @@ import { MAX_DLIGHTS } from "../../sim/limits.ts";
 import { DLight } from "../../sim/entity_types.ts";
 import { gl_flashblend, mod_lightgrid, r_dynamic, r_novis } from "./refdef.ts";
 import { dLightStyleValue } from "../shared/tables.ts";
-import { lightmapState } from "./lightmap.ts";
+import { dynamicLit, lightmapState } from "./lightmap.ts";
 import {
   MAXLIGHTMAPS,
   PLANE_X,
@@ -468,6 +468,7 @@ export function rMarkLights(
   const first = nodes.firstsurface[node];
   const end = first + nodes.numsurfaces[node];
   const dlightframecount = dlightState.dlightFrameCount;
+  dynamicLit.marked = dlightframecount;
   for (let surf = first; surf < end; surf++) {
     if (pvs !== null && surfaces.dlightpvs[surf] !== stamp) continue;
 

@@ -53,6 +53,8 @@ export const touchArea = {
   barTop: 0,
   barRight: 0,
   barBottom: 0,
+  /** How far down the top right corner a host page's own buttons reach (host_page.ts) */
+  hostTop: 0,
 };
 
 export interface TouchPort {

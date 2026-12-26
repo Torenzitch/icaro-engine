@@ -22,6 +22,14 @@ import {
   type TapButton,
 } from "./touch_controls.ts";
 import { addLook, touchUpdateLookScale } from "./touch_look.ts";
+import { tapButton } from "./touch_tap.ts";
+import { touch_tap } from "./touch_cvars.ts";
+
+// Does it act as the finger lifts (touch_tap)
+function onLift(b: HoldButton): boolean {
+  return touch_tap.value !== 0 &&
+    (b.id === "touch-fire" || b.id === "touch-fire2");
+}
 
 export function touchSetButtonPressed(b: HoldButton, pressed: boolean): void {
   if (b.el === null) return;
@@ -43,7 +51,7 @@ export function holdControl(b: HoldButton): TouchControl {
   return {
     down(e) {
       if (b.touches.size === 0) {
-        if (!heldByAnother(b)) {
+        if (!heldByAnother(b) && !onLift(b)) {
           b.getButton().state |= 1 + 2; // down + impulse down
         }
         touchSetButtonPressed(b, true);
@@ -69,8 +77,9 @@ export function holdControl(b: HoldButton): TouchControl {
       last.y = e.clientY;
       last.t = e.timeStamp;
     },
-    up(id) {
+    up(id, e) {
       if (b.id === "touch-fire" || b.id === "touch-fire2") hintDid(HINT_FIRE);
+      if (e !== null && onLift(b)) tapButton(id);
       b.lastPos.delete(id);
       // (not there if hiding the button already let go)
       if (b.touches.delete(id) && b.touches.size === 0) touchReleaseHold(b);

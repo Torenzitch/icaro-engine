@@ -295,6 +295,43 @@ Deno.test("stair smoothing is skipped in noclip", () => {
   }
 });
 
+Deno.test("the view is drawn from the mod's own eye height", () => {
+  if (cvarFindVar("cl_bobcycle") === null) {
+    view.vInit();
+  }
+  const ent = client.clEntities[1];
+  const saved = {
+    viewentity: cl.viewentity,
+    onground: cl.onground,
+    viewheight: cl.viewheight,
+    origin: Float32Array.from(ent.origin),
+    velocity: Float32Array.from(cl.velocity),
+    vieworg: Float32Array.from(rRefdef.vieworg),
+    refangles: Float32Array.from(rRefdef.viewangles),
+  };
+  try {
+    hostTiming.hostStepped = true; // V_UsePrediction() false: the WinQuake path
+    cl.viewentity = 1;
+    cl.onground = false;
+    cl.velocity.fill(0);
+    ent.origin.fill(0);
+    for (const height of [22, 46, 64]) {
+      cl.viewheight = height;
+      view.vCalcRefdef();
+      assertNear(rRefdef.vieworg[2], height + 1 / 32, 0.01, `eye ${height}`);
+    }
+  } finally {
+    hostTiming.hostStepped = false;
+    cl.viewentity = saved.viewentity;
+    cl.onground = saved.onground;
+    cl.viewheight = saved.viewheight;
+    ent.origin.set(saved.origin);
+    cl.velocity.set(saved.velocity);
+    rRefdef.vieworg.set(saved.vieworg);
+    rRefdef.viewangles.set(saved.refangles);
+  }
+});
+
 Deno.test("QuakeSpasm r_viewmodel_quake 0 drops id's gun height fudge", () => {
   if (cvarFindVar("cl_bobcycle") === null) {
     view.vInit();

@@ -80,6 +80,11 @@ export const INSTANCE_DOUBLESIZE = 64;
 export const INSTANCE_PORTAL = 128;
 /** Drawn with additive blending (Entity.additive, EF_ADDITIVE). */
 export const INSTANCE_ADDITIVE = 256;
+/**
+ * Brush: out of the view. The row is only there so that an entity in a batch
+ * (render/brush_batch.ts) keeps its place: as the view turns, no index changes.
+ */
+export const INSTANCE_OUT = 512;
 
 /**
  * The entities a view draws, as parallel columns of MAX_VISEDICTS + 2 rows
@@ -787,9 +792,11 @@ export interface SceneResources {
    * Frees what the last map built: what each entity keeps by its render key
    * (the keys start again, so the records go too), the sprites' materials, the
    * world batches, the liquids and sky, the brush entities' meshes and the
-   * lightmap pages' textures. Before the next map's lightmaps.
+   * lightmap pages' textures. Before the next map's lightmaps. gone: the map
+   * itself is going (its textures aren't used again), so its pixels' memory is
+   * given back at once.
    */
-  clearWorld(): void;
+  clearWorld(gone?: boolean): void;
   /**
    * The scrolling sky's two layers (texture handles). The backend keeps the
    * handles and makes the sky's materials from them at the next draw or

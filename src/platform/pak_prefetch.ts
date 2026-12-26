@@ -41,6 +41,23 @@ function pakDirectoryEnd(header: Uint8Array): number {
 }
 
 /**
+ * A pak that is stored compressed, unpacked: a game's page may ship its paks as
+ * gzip under their own names, as not every host compresses what it sends. Any
+ * other bytes are returned as they are.
+ */
+async function pakUnzip(buffer: ArrayBuffer): Promise<ArrayBuffer> {
+  if (pakIsZipped(new Uint8Array(buffer)) === false) return buffer;
+  const body = new Blob([buffer]).stream();
+  return await new Response(body.pipeThrough(new DecompressionStream("gzip")))
+    .arrayBuffer();
+}
+
+/** Whether bytes start as gzip's do. */
+export function pakIsZipped(bytes: Uint8Array): boolean {
+  return bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
  * Reads a pak's whole response, reporting progress as it arrives. The bytes
  * read are the decoded ones, so Content-Length measures them only when the
  * response is not compressed; a compressed one gives the compressed size, or
@@ -51,7 +68,7 @@ export async function pakReadBody(
   onProgress?: PakProgress,
 ): Promise<ArrayBuffer> {
   if (onProgress === undefined || response.body === null) {
-    const buffer = await response.arrayBuffer();
+    const buffer = await pakUnzip(await response.arrayBuffer());
     if (onProgress !== undefined) onProgress(1);
     return buffer;
   }
@@ -88,8 +105,9 @@ export async function pakReadBody(
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
+  const whole = await pakUnzip(bytes.buffer);
   onProgress(1);
-  return bytes.buffer;
+  return whole;
 }
 
 /**
@@ -124,6 +142,11 @@ export function pakPrefetch(url: string): void {
     })(),
   };
   pending.set(url, entry);
+}
+
+/** Resolves once what pakPrefetch started for urls has ended, either way. */
+export async function pakPrefetched(urls: readonly string[]): Promise<void> {
+  await Promise.all(urls.map((url) => pending.get(url)?.done));
 }
 
 /** Holds the bytes of a pak fetched elsewhere, for pakTakePrefetched. */

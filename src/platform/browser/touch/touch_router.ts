@@ -24,6 +24,7 @@ import {
 } from "./touch_wheel.ts";
 import { stickControl } from "./touch_stick.ts";
 import { lookControl } from "./touch_look.ts";
+import { tapDown, tapLift, tapMove } from "./touch_tap.ts";
 import { onGameTouchEnd } from "./touch_gesture.ts";
 import {
   programControl,
@@ -148,6 +149,7 @@ function touchReleasePointer(id: number, e: PointerEvent | null): void {
   if (control === undefined) return;
   pointers.delete(id);
   control.up(id, e);
+  tapLift(id, e, control === lookControl || control === stickControl);
   touchProgramLift(id, e, control === programControl);
 }
 
@@ -180,10 +182,12 @@ function onPointerDown(e: PointerEvent): void {
   } catch {
     // no such active pointer (a synthetic event)
   }
+  tapDown(e);
   control.down(e);
 }
 
 function onPointerMove(e: PointerEvent): void {
+  tapMove(e);
   pointers.get(e.pointerId)?.move(e);
 }
 

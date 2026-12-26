@@ -462,12 +462,15 @@ export class ClientSignon {
    * it (prespawn 0, spawn 1, begin 2); a serverinfo sets 0.
    */
   declare stage: number;
+  /** Not in C: the last it heard while joining was a pause; spawn and begin tell it of the end */
+  declare toldPaused: boolean;
   /** its serverinfo waits for that answer (svStartSignon) */
   declare serverinfoHeld: boolean;
 
   constructor() {
     this.owed = false;
     this.stage = 0;
+    this.toldPaused = false;
     this.serverinfoHeld = false;
   }
 }

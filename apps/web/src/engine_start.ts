@@ -36,11 +36,16 @@ import type {
   GameChoice,
 } from "../../../src/game-api/game_module.ts";
 import { hostGuardCreate } from "./host_guard.ts";
+import { Cvar } from "../../../src/console/cvar_registry.ts";
 import {
+  cvarRegisterVariable,
+  cvarSet,
+  cvarSetCallback,
   cvarSetTransient,
   cvarWriteVariables,
 } from "../../../src/console/cvar.ts";
 import { conPrintf } from "../../../src/console/console.ts";
+import { volume as sndVolume } from "../../../src/audio/channels.ts";
 import {
   COM_ENGINE_PAK_URL,
   comAddEnginePak,
@@ -51,6 +56,7 @@ import {
   comGameDirPathExists,
   comKeepModels,
   comLoadCsprogs,
+  comMountLatePaks,
   comSetLooseFileBasePaths,
   comSetOnDemandBlobs,
   comUserFiles,
@@ -71,6 +77,10 @@ import {
 } from "../../../src/platform/ports/storage_port.ts";
 import { saveKey, saveSetContent } from "../../../src/platform/save_names.ts";
 import { pakDropPrefetched } from "../../../src/platform/pak_prefetch.ts";
+import {
+  pakLateWait,
+  pakLateWantWhole,
+} from "../../../src/platform/pak_late.ts";
 import {
   serverWorkerPrintNotStarted,
   serverWorkerStart,
@@ -141,6 +151,13 @@ import {
   vidUncappedInterval,
 } from "../../../src/platform/browser/vsync.ts";
 import { drawCachePicFromPNG } from "../../../src/ui/pics.ts";
+import {
+  filmName,
+  filmOnChange,
+  filmPlay,
+} from "../../../src/platform/browser/film.ts";
+import { SONY_PAD } from "../../../src/platform/browser/web_input.ts";
+import { pageFilm } from "../../../src/platform/page_settings.ts";
 import { xrInit } from "../../../src/platform/browser/webxr.ts";
 import { hostHiddenInit } from "../../../src/platform/browser/host_hidden.ts";
 import { udMountPaks } from "../../../src/platform/browser/userdata.ts";
@@ -282,6 +299,45 @@ export function engineStartMapStep(): "wait" | "start" | "drop" {
     storageGetSetting(saveKey(autosaveReadSlot(now))) !== null
   ) return "wait";
   return "start";
+}
+
+// The game's frames behind a film (src/platform/browser/film.ts), 10 a second
+const FILM_FRAME_SECONDS = 0.1;
+
+// Web-only cvar (no Quake equivalent): the film that is on, by its name in the
+// page's icaro-film <meta>, or "". A game's program sets it to show one, and
+// waits for it to be "" again: at once, where the page has no such film.
+const web_film = new Cvar("web_film", "");
+
+// Web-only cvar (no Quake equivalent): whose controller is connected, for a
+// game's program to call its buttons by the names on it. 0 none, 1 any other,
+// 2 Sony's.
+const web_pad = new Cvar("web_pad", "0");
+
+function enginePad(): void {
+  cvarRegisterVariable(web_pad);
+  const look = () => {
+    const gp = navigator.getGamepads?.().find((g) => g?.connected);
+    cvarSet(web_pad.name, !gp ? "0" : SONY_PAD.test(gp.id) ? "2" : "1");
+  };
+  addEventListener("gamepadconnected", look);
+  addEventListener("gamepaddisconnected", look);
+  look(); // it may have worked the page's own buttons already
+}
+
+function engineFilms(): void {
+  cvarRegisterVariable(web_film);
+  cvarSetCallback(web_film, () => {
+    const name = web_film.string;
+    if (name === "" || name === filmName()) return;
+    const film = pageFilm(name);
+    if (film !== null) filmPlay({ name, volume: sndVolume.value, ...film });
+    // not here, inside the change that it answers
+    else queueMicrotask(() => cvarSet(web_film.name, ""));
+  });
+  filmOnChange((name) => cvarSet(web_film.name, name));
+  // the opening film began with the press of Play
+  if (filmName() !== "") cvarSet(web_film.name, filmName());
 }
 
 // What the accessibility mirror (src/platform/browser/a11y_mirror.ts) reads
@@ -481,6 +537,8 @@ export async function engineStart(
   // models and maps only while a level loads
   comSetOnDemandBlobs(typeof serverWorker !== "string");
   await udMountPaks(cdAudioSetStoredTracks);
+  // what a game's page fetches while its first room is played
+  comMountLatePaks();
   perfMark("paks-start");
 
   // Icaro's own files, below every game's (a missing one only warns)
@@ -530,6 +588,10 @@ export async function engineStart(
     }
     gameDirs.push(path);
   }
+
+  // all of a late pak, where the game goes on from somewhere past its start
+  if (resumesGame) pakLateWantWhole();
+  await pakLateWait(60000);
 
   // what the launcher fetched and this launch didn't use (another base)
   pakDropPrefetched();
@@ -600,6 +662,8 @@ export async function engineStart(
   // (?agent) keeps "player"
   if (urlCfg.agent === null) cl_name.string = playerNameRandom();
   await hostInit(parms, game, clhost);
+  engineFilms();
+  enginePad();
   // a host's mark stays until its room is back (loss_resume.ts)
   if (resume?.kind !== "host") glDropLossResume();
   if (typeof serverWorker !== "string") serverWorker.afterHostInit();
@@ -776,6 +840,7 @@ export async function engineStart(
     // switch between the vsync loops can hand over one a little older than
     // the last frame. Not false: the uncapped loop carries on.
     if (time < 0) return true;
+    const before = oldtime;
     oldtime = newtime;
 
     // Before the lockstep check: the menu is mirrored while an agent drives
@@ -784,6 +849,12 @@ export async function engineStart(
     // In lockstep the agent runs the frames
     // (apps/headless/agent/observe.ts agentStep)
     if (agentLockstep()) return false;
+
+    // nobody sees the game behind a film: it only loads, and gets ready
+    if (filmName() !== "" && time < FILM_FRAME_SECONDS) {
+      oldtime = before;
+      return true;
+    }
 
     const ran = guardedHostFrame(time);
     // after a frame, so quake.rc and the saved config have run

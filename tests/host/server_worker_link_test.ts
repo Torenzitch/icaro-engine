@@ -276,9 +276,9 @@ Deno.test("a Worker that stops answering is ended as one that crashed, and its a
         probeFailed = e.message
       );
 
-      const ran = await runFrames(worker, 30);
+      const ran = await runFrames(worker, 60);
       assert(worker.terminated, "still waiting after " + ran + " s");
-      assert(ran >= 5 && ran < 7, "ended after " + ran + " s");
+      assert(ran >= 30 && ran < 32, "ended after " + ran + " s");
       assertEqual(autosaved, null, "the autosave it never answered");
       assertEqual(probeFailed, "the server Worker stopped", "its probe");
     } finally {

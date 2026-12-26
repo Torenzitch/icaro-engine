@@ -157,6 +157,10 @@ Deno.test("a dynamic light writes the dlight plane and marks the page's rectangl
     const m = build([face([0, 0, 0, 0]), face([0, 0, 0, 0])], changes);
     const frame = lightAt(100);
 
+    const any = (n: number) => lm.rAnyDynamicLight(m.surfaces!, n);
+    assertEquals(any(5), false, "no light yet");
+    lm.dynamicLit.marked = 5; // as rMarkLights does
+    assertEquals(any(5), true, "marked this frame");
     light(m, 0, 5);
     lm.rUpdateSurfaceLightmap(m, 0, frame, 5);
     assertEquals(changes.dirty[0], DLIGHT, "only the dlight plane");
@@ -187,6 +191,9 @@ Deno.test("a dynamic light writes the dlight plane and marks the page's rectangl
     assertEquals(changes.dirty[0], DLIGHT, "marked to clear");
     assertEquals(texel(m, 0, 0, 0, LM_DLIGHT), 0, "cleared");
     assertEquals(m.surfaces!.cachedDlight[0], 0);
+    assertEquals(any(6), true, "the other face is still to clear");
+    lm.rUpdateSurfaceLightmap(m, 1, frame, 6);
+    assertEquals(any(6), false, "both dark");
     lightmapChangeClear(changes, 0);
     lm.rUpdateSurfaceLightmap(m, 0, frame, 7);
     assertEquals(changes.dirty[0], 0, "nothing more to clear");

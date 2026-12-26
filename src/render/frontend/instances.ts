@@ -16,6 +16,7 @@ import {
   INSTANCE_GUN,
   INSTANCE_HOLEY,
   INSTANCE_MIRROR_ONLY,
+  INSTANCE_OUT,
   INSTANCE_SHADOW,
   INSTANCE_SKELETAL,
   INSTANCE_SPRITE,
@@ -28,6 +29,8 @@ import type { Entity, EntityCustomSkin } from "../../sim/entity_types.ts";
 import {
   EFLAGS_EXTERIORMODEL,
   EFLAGS_VIEWMODEL,
+  ENTALPHA_DEFAULT,
+  ENTALPHA_ONE,
   ENTALPHA_ZERO,
   entScaleDecode,
   LERP_EXPLICIT,
@@ -37,6 +40,7 @@ import {
   LERP_RESETANIM2,
   LERP_RESETMOVE,
 } from "../../sim/limits.ts";
+import { r_brushbatch } from "../shared/cvars.ts";
 import { type AliasHdr, ST_FRAMETIME } from "../../sim/model/types_alias.ts";
 import {
   EF_NOSHADOW,
@@ -735,14 +739,17 @@ function writeBrush(
   state: BrushFillState,
 ): boolean {
   const shown = brushEntityFill(e, frame, world, state, rOrigin);
-  if (shown === BRUSH_CULLED) return false;
   // Icaro: a brush entity of skin 77 is seen in reflections only (r_gloss)
-  const row = beginRow(
-    t,
-    e,
-    INSTANCE_BRUSH,
-    e.skinnum === 77 ? INSTANCE_MIRROR_ONLY : 0,
-  );
+  let flags = e.skinnum === 77 ? INSTANCE_MIRROR_ONLY : 0;
+  if (shown === BRUSH_CULLED) {
+    // a solid one keeps its place in the batches (INSTANCE_OUT)
+    if (
+      r_brushbatch.value === 0 || flags !== 0 || e.additive === true ||
+      (e.alpha !== ENTALPHA_DEFAULT && e.alpha !== ENTALPHA_ONE)
+    ) return false;
+    flags = INSTANCE_OUT;
+  }
+  const row = beginRow(t, e, INSTANCE_BRUSH, flags);
   if (row < 0) return false;
   const model = e.model!;
   writeVec3(t.origin, row, e.origin);

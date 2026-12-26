@@ -1510,9 +1510,8 @@ Deno.test("buildLightmaps loads an external brush model's rows after the world's
     cl.modelPrecache[2] = box;
     TR_BuildLightmaps();
     assertEqual(worldDescFirstRow(box), world.numsurfaces, "after the world's");
-    const groups = brushMeshes.rBrushModelMeshes(
-      worldDescFirstRow(box),
-    )?.solid ?? [];
+    const meshes = brushMeshes.rBrushModelMeshes(worldDescFirstRow(box));
+    const groups = [...meshes?.solid ?? [], ...meshes?.joined ?? []];
     assertEqual(groups.length > 0, true, "its geometry");
 
     // one first drawn during the map: its materials go after the map's

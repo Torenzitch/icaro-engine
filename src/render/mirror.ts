@@ -254,7 +254,7 @@ function _ensureTarget(w: number, h: number): RenderTarget {
 // surfaces on `plane` (normal, dist). hide: objects to hide in the
 // reflection (the view weapon). Call rMirrorCleanup after the main render.
 // gloss above 0 is a polished floor (r_gloss): the surface itself stays, and
-// the overlay adds a soft reflection to it, from a target of half the size.
+// the overlay adds a soft reflection to it, from a target of a quarter of the size (it is blurred as it is).
 // Returns false when nothing was drawn.
 export function rMirrorPass(
   renderer: MirrorRenderer,
@@ -350,7 +350,7 @@ export function rMirrorPass(
 
   const vp = renderer.getViewport(_viewport);
   const ratio = renderer.getPixelRatio();
-  const size = gloss > 0 ? 0.5 * ratio : ratio;
+  const size = gloss > 0 ? 0.25 * ratio : ratio;
   const w = Math.max(1, Math.min(4096, Math.round(vp.width! * size)));
   const h = Math.max(1, Math.min(4096, Math.round(vp.height! * size)));
   const target = _ensureTarget(w, h);

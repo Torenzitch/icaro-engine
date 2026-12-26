@@ -18,7 +18,7 @@
 // waits for those reads). Its layer holds the 8-bit texture, resampled to that
 // size, until the image arrives (worldarraysArrive), which writes the layer
 // and marks it for upload (DataArrayTexture.addLayerUpdate), a few times a
-// second. One whose header couldn't be read (a .jpg or .pcx, a glow image of
+// second. One whose header couldn't be read (a .pcx, a glow image of
 // another size) stays out of the arrays, and its surfaces keep a batch of
 // their own per (texture, lightmap block), which samples the texture itself.
 // No array is padded: a size gets its own array.
@@ -229,6 +229,15 @@ export function worldarraysAdd(
   return ref;
 }
 
+/**
+ * Where worldarraysAdd put world material `material`, once the arrays are
+ * built; null when it is in none.
+ */
+export function worldarraysFind(material: number): WorldTextureRef | null {
+  const ref = _refs.get(material) ?? null;
+  return ref !== null && ref.cls.diffuseArray !== null ? ref : null;
+}
+
 /** The array texture for layers of one size, filtered like its textures. */
 function worldarraysMake(
   data: Uint8Array,
@@ -386,7 +395,9 @@ export function worldarraysArrive(
     const at = layer * layerBytes;
     cls.diffuseData.set(image.data, at);
     if (!worldarraysKept.has(image)) {
+      const decoded = image.data;
       image.data = cls.diffuseData.subarray(at, at + layerBytes);
+      worldarraysFreeImage(decoded);
     }
     const fb = cls.fullbrightData;
     if (fb !== null) {
@@ -396,7 +407,9 @@ export function worldarraysArrive(
       ) {
         fb.set(glow.data, at);
         if (!worldarraysKept.has(glow)) {
+          const decoded = glow.data;
           glow.data = fb.subarray(at, at + layerBytes);
+          worldarraysFreeImage(decoded);
         }
       } else {
         fb.fill(0, at, at + layerBytes);
@@ -460,14 +473,43 @@ export function worldarraysAnimate(
   }
 }
 
-/** Frees the arrays (a map change). The source textures keep their views. */
-export function worldarraysReset(): void {
+/**
+ * Gives pixels' memory back at once. Left to the browser's next collection,
+ * the last map's would still be there while the next one's load, twice as
+ * much as a phone has. (A browser without transfer leaves them.)
+ */
+function worldarraysFree(pixels: Uint8Array): void {
+  const { buffer } = pixels;
+  if (
+    buffer instanceof ArrayBuffer && pixels.byteLength === buffer.byteLength &&
+    typeof buffer.transfer === "function"
+  ) buffer.transfer(0);
+}
+
+/** Frees an image's own pixels, now that its array holds them. */
+function worldarraysFreeImage(pixels: Uint8Array): void {
+  for (const { diffuseData, fullbrightData } of _classes) {
+    // an array of one layer: these are the array's pixels, not the image's
+    if (diffuseData?.buffer === pixels.buffer) return;
+    if (fullbrightData?.buffer === pixels.buffer) return;
+  }
+  worldarraysFree(pixels);
+}
+
+/**
+ * Frees the arrays (a map change). The source textures keep their views,
+ * unless gone: then they go too, and so do the pixels.
+ */
+export function worldarraysReset(gone = false): void {
   for (const cls of _classes) {
     for (const t of [cls.diffuseArray, cls.fullbrightArray]) {
       if (t === null) continue;
       glUnregisterTexture(t);
       t.dispose();
     }
+    if (gone === false) continue;
+    if (cls.diffuseData !== null) worldarraysFree(cls.diffuseData);
+    if (cls.fullbrightData !== null) worldarraysFree(cls.fullbrightData);
   }
   _classes.length = 0;
   _open.clear();

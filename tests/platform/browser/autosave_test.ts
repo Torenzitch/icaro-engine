@@ -490,6 +490,24 @@ Deno.test("autosave: a page closed outright has recorded the game's newest save"
   hostAutosaveVisible();
 });
 
+Deno.test("autosave: a periodic save is on record while the game is played", async () => {
+  await startMap();
+  hostAutosaveVisible();
+  localStorage.removeItem(AUTOSAVE_META_KEY);
+  await cbufRun("save " + LEVEL_SLOT + " 0");
+  await served();
+  assert(recorded() === LEVEL_SLOT, "not recorded in play: " + recorded());
+  await cbufRun("web_autosave 0");
+  assert(
+    recorded() === null,
+    "still offered once the game is over: " + recorded(),
+  );
+  await cbufRun("save " + LEVEL_SLOT + " 0");
+  await served();
+  assert(recorded() === null, "offered after its end: " + recorded());
+  await cbufRun("web_autosave 1");
+});
+
 Deno.test("autosave: only this page's own single-player game records a save", async () => {
   await startMap();
   hostAutosaveVisible();

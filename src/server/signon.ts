@@ -172,6 +172,7 @@ export function svSendServerinfo(client: Client): void {
   client.sendsignon = PRESPAWN_FLUSH;
   client.signon.owed = true;
   client.signon.stage = 0;
+  client.signon.toldPaused = false; // its serverinfo clears what it was told
   client.signon.serverinfoHeld = false;
   client.spawned = false; // need prespawn, spawn, etc
   client.knowntoqc = false;

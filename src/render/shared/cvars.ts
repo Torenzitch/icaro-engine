@@ -141,6 +141,25 @@ export const r_gloss: CvarDesc = {
   value: 0,
   archive: true,
 };
+/**
+ * Icaro's own: brush entities that stand still are drawn together, a draw a
+ * material (render/brush_batch.ts). 0: each by itself.
+ */
+export const r_brushbatch: CvarDesc = {
+  name: "r_brushbatch",
+  string: "1",
+  value: 1,
+};
+/**
+ * Icaro's own: the least edge of the regions a map's walls are batched by, when
+ * it loads (render/world_meshes.ts); 0 for the usual one. A small map is drawn
+ * faster whole: fewer draws, for walls out of the view.
+ */
+export const r_worldregion: CvarDesc = {
+  name: "r_worldregion",
+  string: "0",
+  value: 0,
+};
 export const r_glosstextures: CvarDesc = {
   name: "r_glosstextures",
   string: "",

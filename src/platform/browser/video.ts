@@ -215,6 +215,13 @@ function vidIsAndroidPhone(userAgent: string): boolean {
   return userAgent.includes("Android") && userAgent.includes("Mobile Safari/");
 }
 
+// Safari, and every browser on an iPhone or iPad, which are Safari underneath
+// (CriOS, FxiOS and EdgiOS name themselves without "Chrome/")
+function vidIsSafari(userAgent: string): boolean {
+  return userAgent.includes("AppleWebKit/") &&
+    !userAgent.includes("Chrome/") && !userAgent.includes("Android");
+}
+
 /**
  * Web-only: whether to make the renderer on WebGL2. preferred is ?renderer=,
  * setting is Options > Video's. Under 'auto' a device with immersive VR gets
@@ -222,6 +229,10 @@ function vidIsAndroidPhone(userAgent: string): boolean {
  * "webgpu" session feature. It is asked before the renderer is made, since a
  * canvas can't switch backends afterwards. Android phones are not asked: their
  * Cardboard support would answer yes with no headset.
+ *
+ * Safari gets WebGL2 too: from 26.4 its WebGPU can leave a 3D view blank, with
+ * the 2D drawing right and no error to catch
+ * (https://bugs.webkit.org/show_bug.cgi?id=315186).
  */
 export async function vidChooseWebGL(
   preferred: string | null,
@@ -232,6 +243,7 @@ export async function vidChooseWebGL(
 ): Promise<boolean> {
   const chosen = preferred ?? setting;
   if (chosen !== "auto") return chosen === "webgl";
+  if (vidIsSafari(userAgent)) return true;
   if (xr === null || xr === undefined || vidIsAndroidPhone(userAgent)) {
     return false;
   }

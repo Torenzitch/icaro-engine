@@ -7,6 +7,7 @@ import {
   touch_lefthanded,
   touch_opacity,
   touch_stick,
+  touch_stick_straight,
   touchLayoutScale,
   touchUpright,
 } from "./touch_cvars.ts";
@@ -22,6 +23,7 @@ import { HINT_MOVE, hintDid } from "./touch_hints.ts";
 
 const JOYSTICK_SIZE = 120; // px, at touch_size 1
 const JOYSTICK_DEADZONE = 0.15; // fraction of the radius
+const STRAIGHT_MAX = 40; // degrees: the most touch_stick_straight can be
 const JOYSTICK_FULL = 0.9; // deflection that gives full speed (the thumb rarely reaches the rim)
 
 /** touch_stick: where the base goes */
@@ -214,6 +216,21 @@ export function touchSetJoystick(x: number, y: number): void {
   // Note: Y is inverted (up = forward = positive)
   moveRight = x * scale;
   moveForward = -y * scale;
+  straighten(t);
+}
+
+// touch_stick_straight: a thumb a little off straight ahead (or back) walks
+// straight, and what is left of the quarter turn is spread over the rest of it,
+// so a turning thumb meets no step. t: how far the stick is pushed, 0 to 1.
+function straighten(t: number): void {
+  const within = Math.min(touch_stick_straight.value, STRAIGHT_MAX);
+  if (!(within > 0)) return;
+  const quarter = Math.PI / 2;
+  const dead = within * Math.PI / 180;
+  const off = Math.atan2(Math.abs(moveRight), Math.abs(moveForward));
+  const turned = off <= dead ? 0 : (off - dead) * quarter / (quarter - dead);
+  moveRight = Math.sign(moveRight) * Math.sin(turned) * t;
+  moveForward = Math.sign(moveForward) * Math.cos(turned) * t;
 }
 
 /** Stops moving and ends a run lock */

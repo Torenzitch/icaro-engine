@@ -15,6 +15,7 @@
  * @module
  */
 
+import { filmName } from "../film.ts";
 import { audioPort } from "../../ports/audio_port.ts";
 import type {
   AudioDevice,
@@ -152,9 +153,10 @@ class WebAudioDevice implements AudioDevice {
 
   setMasterGain(gain: number): void {
     this.gain = gain;
-    if (!this.running || gain === this.writtenGain) return;
-    rampParam(this.masterGain.gain, gain, this.context.currentTime);
-    this.writtenGain = gain;
+    const heard = filmName() !== "" ? 0 : gain; // a film has its own sound
+    if (!this.running || heard === this.writtenGain) return;
+    rampParam(this.masterGain.gain, heard, this.context.currentTime);
+    this.writtenGain = heard;
   }
 
   /** @see Ironwail Quake/snd_mix.c S_SetUnderwaterIntensity */

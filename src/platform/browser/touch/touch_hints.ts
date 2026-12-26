@@ -7,7 +7,12 @@
 import { touchArea, touchPort } from "../../ports/touch_port.ts";
 import { ca_connected } from "../../key_codes.ts";
 import { touchButtonById } from "./touch_controls.ts";
-import { touch_hint_fire, touch_hints, touchUpright } from "./touch_cvars.ts";
+import {
+  touch_hint_after,
+  touch_hint_fire,
+  touch_hints,
+  touchUpright,
+} from "./touch_cvars.ts";
 import { makeDiv, touchEls } from "./touch_dom.ts";
 import { touchState } from "./touch_state.ts";
 
@@ -26,6 +31,7 @@ const HINT_TEXT = [
 const WHEEL_HINT = "Tap WPN▶ to pick a weapon";
 
 const HINT_MS = 6000; // on screen this long at most
+const HINT_LONG_MS = 30000; // the same with touch_hint_after
 const HINT_GAP = 8; // px between a label and its control
 // touch_hints: 0 seen, 1 show them, 2 only the weapons one is still to show
 const WEAPONS_OWED = 2;
@@ -69,12 +75,19 @@ export function hintsCreate(moveStick: HTMLElement): void {
 
 /** The player did what hint `which` asks, whether or not it has shown yet */
 export function hintDid(which: number): void {
+  if (hintsEarly()) return; // under the title, nobody has seen what it does
   done |= 1 << which;
 }
 
 function hide(): void {
   placedStep = -1;
   if (label !== null) label.style.display = "none";
+}
+
+// Before touch_hint_after, the title is still up
+function hintsEarly(): boolean {
+  return touch_hint_after.value > 0 &&
+    (touchPort.cl?.time ?? 0) < touch_hint_after.value;
 }
 
 /** In a level, alive, playing by touch with the controls in view */
@@ -84,7 +97,8 @@ export function hintsPlaying(): boolean {
   return touchState.enabled && !touchState.editing && !touchArea.gamepad &&
     cl !== null && cls !== null && cls.state === ca_connected &&
     cls.demoplayback === false && cl.intermission === 0 &&
-    cl.stats[0] > 0; // STAT_HEALTH: the level has started
+    cl.stats[0] > 0 && // STAT_HEALTH: the level has started
+    !hintsEarly();
 }
 
 // The control hint `which` is about, null when the layout hides it
@@ -217,7 +231,9 @@ export function hintsFrame(): void {
     step = HINT_WEAPONS;
   }
   if (placedStep === step) shownMs += dt;
-  if (shownMs >= HINT_MS) done |= 1 << step;
+  if (shownMs >= (touch_hint_after.value > 0 ? HINT_LONG_MS : HINT_MS)) {
+    done |= 1 << step;
+  }
   // past the ones done, and those about a button the layout hides
   while (
     step <= HINT_WEAPONS &&

@@ -37,7 +37,7 @@ import {
 import type { ViewRecord } from "../platform/ports/scene_port.ts";
 import type { WorldWarmup } from "./world_load.ts";
 
-export const R_WARMUP_MAX_WAIT_MS = 1500;
+export const R_WARMUP_MAX_WAIT_MS = 4000;
 
 /** Tests only (rWarmupSetTest): a stand-in renderer and scene. */
 interface WarmupTestHooks {

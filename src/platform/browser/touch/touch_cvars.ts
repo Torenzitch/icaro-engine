@@ -44,6 +44,13 @@ export const touch_gyro_deadzone = makeCvarDesc(
 export const touch_gyro_smooth = makeCvarDesc("touch_gyro_smooth", "0", true);
 // The move stick (touch_stick.ts): 0 floating, 1 trailing, 2 fixed
 export const touch_stick = makeCvarDesc("touch_stick", "1", true);
+// Within this many degrees of straight ahead or straight back, the stick walks
+// dead straight; 0 = off
+export const touch_stick_straight = makeCvarDesc(
+  "touch_stick_straight",
+  "0",
+  true,
+);
 // Lift on a target above a fully forward stick to keep running
 export const touch_runlock = makeCvarDesc("touch_runlock", "0", true);
 // The first-run hints (touch_hints.ts): 1 show them, 2 only the weapons one
@@ -58,6 +65,8 @@ export const touch_haptics = makeCvarDesc("touch_haptics", "1", true); // vibrat
 export const touch_look_screen = makeCvarDesc("touch_look_screen", "1", true);
 // Drag look acceleration: fast flicks turn further than slow drags; 0 = off
 export const touch_look_accel = makeCvarDesc("touch_look_accel", "0", true);
+// How far a drag up or down turns the view, as a part of one across
+export const touch_look_pitch = makeCvarDesc("touch_look_pitch", "1");
 
 // A game's own names for FIRE and JUMP (its autoexec.cfg sets them, such as
 // "USE" for a game without weapons); empty keeps the built-in name. Not archived.
@@ -70,6 +79,14 @@ export const touch_hint_fire = makeCvarDesc("touch_hint_fire", "");
 export const touch_down = makeCvarDesc("touch_down", "1");
 // 0: nor for FIRE
 export const touch_fire = makeCvarDesc("touch_fire", "1");
+// 0: nor for JUMP
+export const touch_jump = makeCvarDesc("touch_jump", "1");
+// 1: FIRE acts as the finger lifts, and not at all if it was dragged (that only
+// looks); 2: a tap on the view does what FIRE does, too (touch_tap.ts)
+export const touch_tap = makeCvarDesc("touch_tap", "0");
+// Seconds into a level before the first-run hints begin, for a game with a title
+// over them; each then stays until it is done, or half a minute
+export const touch_hint_after = makeCvarDesc("touch_hint_after", "0");
 // 1: client QuakeC is offered every finger, as in FTEQW, not only while it holds
 // the cursor: for a game that draws buttons of its own (touch_program.ts)
 export const touch_program = makeCvarDesc("touch_program", "0");
@@ -80,6 +97,10 @@ export function touchRegisterCvars(): void {
   touchPort.cvarRegisterVariable(touch_hint_fire);
   touchPort.cvarRegisterVariable(touch_down);
   touchPort.cvarRegisterVariable(touch_fire);
+  touchPort.cvarRegisterVariable(touch_look_pitch);
+  touchPort.cvarRegisterVariable(touch_jump);
+  touchPort.cvarRegisterVariable(touch_tap);
+  touchPort.cvarRegisterVariable(touch_hint_after);
   touchPort.cvarRegisterVariable(touch_program);
   touchPort.cvarRegisterVariable(touch_aimassist);
   touchPort.cvarRegisterVariable(touch_sensitivity);
@@ -88,6 +109,7 @@ export function touchRegisterCvars(): void {
   touchPort.cvarRegisterVariable(touch_gyro_deadzone);
   touchPort.cvarRegisterVariable(touch_gyro_smooth);
   touchPort.cvarRegisterVariable(touch_stick);
+  touchPort.cvarRegisterVariable(touch_stick_straight);
   touchPort.cvarRegisterVariable(touch_runlock);
   touchPort.cvarRegisterVariable(touch_hints);
   touchPort.cvarRegisterVariable(touch_size);

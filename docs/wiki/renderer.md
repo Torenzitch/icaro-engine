@@ -121,8 +121,10 @@ not planned).
 Options, Video has the **Renderer** choice: automatic, WebGPU or WebGL2
 (`icaro_renderer` in the browser's storage; `?renderer=` wins over it). A change
 applies after a reload. Automatic takes WebGL2 where the browser reports
-immersive VR, Android phones excepted (see [mobile](mobile.md#vr)), and WebGPU
-otherwise, where there is one.
+immersive VR, Android phones excepted (see [mobile](mobile.md#vr)), and in Safari
+(every browser on an iPhone or iPad is one), whose WebGPU can leave the 3D view
+blank from 26.4 ([WebKit 315186](https://bugs.webkit.org/show_bug.cgi?id=315186)).
+Otherwise it takes WebGPU, where there is one.
 
 ## Features
 

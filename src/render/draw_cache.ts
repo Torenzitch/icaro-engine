@@ -9,6 +9,7 @@
 
 import type * as THREE from "three";
 import type { AliasMaterial } from "./materials.ts";
+import type { BrushSettled } from "./brush_batch.ts";
 import type {
   BrushAnimSurface,
   BrushLiquid,
@@ -50,6 +51,8 @@ export class DrawCache {
   brushGroupFrame = -1;
   brushAnimSurfaces: BrushAnimSurface[] | null = null;
   brushLiquids: BrushLiquid[] | null = null;
+  // brush_batch.ts: its place among the entities that stand still
+  brushSettled: BrushSettled | null = null;
   // brush_draw.ts rDrawBrushSky
   brushSky: BrushSky | null = null;
   // entity_alpha.ts: a blended clone was put on the meshes last draw

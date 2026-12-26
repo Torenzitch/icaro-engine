@@ -7,6 +7,7 @@ import { URL_SAFE } from "../trust.ts";
 import { type InputDriver } from "../ports/input_port.ts";
 import { inWebPort } from "../ports/in_web_port.ts";
 import { touchArea } from "../ports/touch_port.ts";
+import { hostPageTopNow } from "./host_page.ts";
 import { padNav } from "./pad_nav.ts";
 import {
   ca_connected,
@@ -424,7 +425,7 @@ let gpTaken = false;
 let gpHoldOff = false;
 
 // Sony's USB vendor id (Chrome, Firefox) or the product name (Safari)
-const SONY_PAD = /054c|dualsense|dualshock/i;
+export const SONY_PAD = /054c|dualsense|dualshock/i;
 
 // The gamepad buttons gpPollButtons reads, each with the Quake key it sent down
 // (0 while up) in _gpPrev
@@ -1294,8 +1295,14 @@ export function inClearAllStates(): void {
   touchReleaseButtons();
   inXRReleaseAll(false);
 
-  // The gamepad edge state now matches "everything up"
-  _gpPrev = null;
+  // A pad's button that is still held is up for the game, and no new press at
+  // the next poll: Start opens a program's menu, the menu drops the pointer
+  // lock, that comes here, and Start would close the menu again
+  if (_gpPrev !== null) {
+    for (const name of GP_BUTTONS) {
+      if (_gpPrev[name] !== 0) _gpPrev[name] = GP_HELD_OFF;
+    }
+  }
 
   // the frame loop that would update the rumble may be about to stop
   gpStopRumble();
@@ -2747,6 +2754,8 @@ export function inUpdateTouch(): void {
 
   if (!touchMode) {
     touchArea.active = false;
+    // (asked each frame: a frame hears nothing when only the window grows)
+    touchArea.hostTop = hostPageTopNow();
     return;
   }
 

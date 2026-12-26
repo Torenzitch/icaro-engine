@@ -435,8 +435,8 @@ export const optionsScreen: MenuScreen = mScreen({
 //
 // C lists video modes here. A canvas fills its window, so the one choice is
 // what draws it (web-only, vid_state.ts vidRendererSetting): WebGPU takes
-// WebGPU where there is one, and so does automatic except where there is
-// immersive VR (platform/browser/video.ts vidChooseWebGL). A lost WebGPU device
+// WebGPU where there is one, and so does automatic except in Safari and where
+// there is immersive VR (platform/browser/video.ts vidChooseWebGL). A lost WebGPU device
 // sets WebGL2 by itself (platform/browser/context_loss.ts), and this undoes it.
 
 const VIDEO_RENDERER_NAMES: Record<VidRenderer, string> = {

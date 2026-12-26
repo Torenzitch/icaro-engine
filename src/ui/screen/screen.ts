@@ -34,7 +34,7 @@ import {
 import { drawFadeScreen, drawTileClear } from "../primitives.ts";
 import type { GLPic } from "../../platform/ports/draw2d_port.ts";
 import { cvarRegisterVariable } from "../../console/cvar.ts";
-import { cmdAddCommand } from "../../console/cmd.ts";
+import { cmdAddCommand, cmdArgc, cmdArgv } from "../../console/cmd.ts";
 import { keySetExternals } from "../../console/keys/keys.ts";
 import {
   glContextLossInit,
@@ -87,6 +87,7 @@ import {
   scr_fov,
   scr_gamma2d,
   scr_loadconsole,
+  scr_neticon,
   scr_printspeed,
   scr_showfps,
   scr_showpause,
@@ -154,6 +155,7 @@ export function scrInit(): void {
   cvarRegisterVariable(scr_conspeed);
   cvarRegisterVariable(scr_loadconsole);
   cvarRegisterVariable(scr_gamma2d);
+  cvarRegisterVariable(scr_neticon);
   cvarRegisterVariable(scr_showram);
   cvarRegisterVariable(scr_showturtle);
   cvarRegisterVariable(con_logcenterprint); //johnfitz
@@ -226,6 +228,9 @@ function scrDrawTurtle() {
 
 /** @see WinQuake/gl_screen.c SCR_DrawNet */
 function scrDrawNet() {
+  if (scr_neticon.value === 0) {
+    return;
+  }
   if (hostTiming.realtime - cl.lastReceivedMessage < 0.3) {
     return;
   }
@@ -287,9 +292,14 @@ function scrTileClear() {
 
 // scrScreenShotF
 let _screenshotPending = false;
+let _screenshotName = "quake_screenshot";
 
 /** @see WinQuake/gl_screen.c SCR_ScreenShot_f */
 function scrScreenShotF() {
+  // screenshot [name]: what the file is to be called, without its ending
+  _screenshotName =
+    (cmdArgc() > 1 ? cmdArgv(1).replace(/[^\w-]+/g, "_").slice(0, 64) : "") ||
+    "quake_screenshot";
   _screenshotPending = true;
   conPrintf("Capturing screenshot...\n");
 }
@@ -308,7 +318,7 @@ function scrDoScreenShot() {
     const dataURL = canvas!.toDataURL!("image/png");
 
     const link = document.createElement("a");
-    link.download = "quake_screenshot.png";
+    link.download = _screenshotName + ".png";
     link.href = dataURL;
     link.click();
 

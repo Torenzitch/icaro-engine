@@ -625,6 +625,34 @@ Deno.test("automatic picks WebGL2 only where there is immersive VR", async () =>
   assertEquals(await vidChooseWebGL(null, "auto", silent, quest, 1), false);
 });
 
+Deno.test("automatic picks WebGL2 in Safari, whose WebGPU can draw nothing", async () => {
+  const apple = (platform: string, end: string) =>
+    `Mozilla/5.0 (${platform}) AppleWebKit/605.1.15 (KHTML, like Gecko) ${end}`;
+  const iphone = "iPhone; CPU iPhone OS 18_7 like Mac OS X";
+  for (
+    const agent of [
+      apple(iphone, "Version/26.4 Mobile/15E148 Safari/604.1"),
+      apple(iphone, "CriOS/146.0.0.0 Mobile/15E148 Safari/604.1"),
+      apple(iphone, "FxiOS/148.0 Mobile/15E148 Safari/605.1.15"),
+      apple(iphone, "Mobile/15E148"), // an app's own page
+      apple(
+        "Macintosh; Intel Mac OS X 10_15_7",
+        "Version/26.4 Safari/605.1.15",
+      ),
+    ]
+  ) {
+    assertEquals(await vidChooseWebGL(null, "auto", undefined, agent), true);
+    // a choice stands
+    assertEquals(await vidChooseWebGL("webgpu", "auto", null, agent), false);
+  }
+  for (
+    const agent of [
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0",
+    ]
+  ) assertEquals(await vidChooseWebGL(null, "auto", undefined, agent), false);
+});
+
 Deno.test("rInitSky's flat colour is the front layer's opaque average", () => {
   const table = new Uint32Array(256);
   table[1] = 0xff000000 | 200; // red

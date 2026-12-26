@@ -801,6 +801,38 @@ Deno.test("while the page has the pad the game gets nothing, nor what is held as
   }
 });
 
+Deno.test("a button held as the input states are cleared is not pressed again", () => {
+  const { keyEvent } = inWebPort;
+  const sent = [];
+  const escape = keyStringToKeynum("ESCAPE");
+  const press = (isDown) =>
+    pad.buttons[9] = { pressed: isDown, value: isDown ? 1 : 0 };
+  const frame = () => {
+    sent.length = 0;
+    input.inCommands();
+    return sent.join(" ");
+  };
+  try {
+    withPad({}, () => {
+      inWebPort.keyEvent = (key, down) => sent.push((down ? "+" : "-") + key);
+      keyState.keyDest = keyCodes.key_game;
+      press(true);
+      assertEqual(frame(), "+" + escape, "Start");
+      // the program's menu opened and let the pointer go
+      input.inClearAllStates();
+      assertEqual(frame(), "", "still held");
+      press(false);
+      assertEqual(frame(), "", "let go");
+      press(true);
+      assertEqual(frame(), "+" + escape, "Start again");
+    });
+  } finally {
+    inWebPort.keyEvent = keyEvent;
+    press(false);
+    input.inClearAllStates();
+  }
+});
+
 Deno.test("joy_sensitivity_yaw sets the look speed, joy_swapmovelook swaps the sticks", () => {
   const sens = cvar.cvarFindVar("joy_sensitivity_yaw");
   const swap = cvar.cvarFindVar("joy_swapmovelook");

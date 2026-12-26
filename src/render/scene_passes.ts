@@ -35,7 +35,13 @@ import {
   rPostprocessEndView,
   rPostprocessPending,
 } from "./post_process.ts";
-import { r_bloom, r_bloom_threshold, r_fxaa, r_vignette } from "./bloom.ts";
+import {
+  r_bloom,
+  r_bloom_threshold,
+  r_fxaa,
+  r_grade,
+  r_vignette,
+} from "./bloom.ts";
 import { r_softemu, r_softemu_metric } from "./software_emulation.ts";
 import { rDrawDebugLines, rShowTris } from "./debug_view.ts";
 import { vidDynResFrame, vidDynResInit } from "./dynamic_resolution.ts";
@@ -52,7 +58,10 @@ import {
   rDrawWorld as rDrawWorldImpl,
   rHideWorld,
 } from "./world_surfaces.ts";
-import { rDrawBrushModel as rDrawBrushModelRsurf } from "./brush_draw.ts";
+import {
+  rDrawBrushModel as rDrawBrushModelRsurf,
+  rGlossHide,
+} from "./brush_draw.ts";
 import { rMirrorItems } from "./mirror_chain.ts";
 import { rMirrorCleanup, rMirrorPass } from "./mirror.ts";
 import {
@@ -1496,6 +1505,9 @@ function rMirror() {
     _mirrorBody.push(cache.aliasMesh, cache.aliasShadowMesh);
   }
 
+  // a polished floor's reflection is blurred: only what is big enough goes in
+  if (alpha >= 1) rGlossHide(_mirrorHide, threeScene.tables.view.origin);
+
   // brush entities that are only in reflections (instances.ts, skin 77)
   for (let i = 0; i < t.count; i++) {
     if (
@@ -1605,6 +1617,7 @@ export function rInit(): void {
   cvarRegisterVariable(r_bloom_threshold);
   cvarRegisterVariable(r_fxaa);
   cvarRegisterVariable(r_vignette);
+  cvarRegisterVariable(r_grade);
   vidDynResInit(); // web-only: vid_dynres; Ironwail's r_scale
   rGPUTimeInit(); // web-only: r_gputime
 

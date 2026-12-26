@@ -190,6 +190,12 @@ function svSetPaused(ctx: CmdExecutionContext, want: boolean | null) {
     // send notification to all clients
     msgWriteByte(sv.reliableDatagram, svc_setpause);
     msgWriteByte(sv.reliableDatagram, sv.paused ? 1 : 0);
+    // Not in C: who is still joining is told how it stands at spawn
+    if (sv.paused) {
+      for (const client of svs.clients) {
+        if (client.active && !client.spawned) client.signon.toldPaused = true;
+      }
+    }
   }
 }
 
