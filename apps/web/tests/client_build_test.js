@@ -89,7 +89,7 @@ import {
   LauncherArt_Build,
   LauncherArt_Paths,
 } from "../../../content/base/gen/launcher_art.js";
-import { Base_ReadSources } from "../../../content/base/gen/sources.js";
+import { Base_ReadSources } from "../../../content/base/gen/sources.ts";
 import { Pak_Write } from "../../../tools/formats/pak.js";
 import { COM_RESERVED_GAMEDIRS } from "../../../src/platform/sys.ts";
 import { quakeProducts } from "../../../src/games/quake/products.ts";
@@ -129,7 +129,7 @@ Deno.test("client build: allowlist takes the client and nothing else", () => {
       "apps/web/README.md",
       "tools/client-build/build.ts",
       "apps/web/dist/index.html",
-      "apps/edge/client/src/worker.js",
+      "apps/edge/client/src/worker.ts",
       "apps/edge/client/wrangler.jsonc",
     ]
   ) {
