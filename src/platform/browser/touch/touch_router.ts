@@ -149,8 +149,9 @@ function touchReleasePointer(id: number, e: PointerEvent | null): void {
   if (control === undefined) return;
   pointers.delete(id);
   control.up(id, e);
-  tapLift(id, e, control === lookControl || control === stickControl);
-  touchProgramLift(id, e, control === programControl);
+  const view = control === lookControl || control === stickControl;
+  tapLift(id, e, view);
+  touchProgramLift(id, e, view || control === programControl);
 }
 
 /** Lets go of everything (focus loss, a menu, the layout editor) */

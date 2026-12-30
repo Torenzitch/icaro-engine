@@ -92,13 +92,13 @@ export function filmPlay(opts: FilmOpts, doc: Document = document): void {
   v.setAttribute("aria-label", opts.text);
   const skip = doc.createElement("button");
   skip.type = "button";
-  skip.textContent = "Skip";
+  skip.textContent = "Skip \u203a\u203a";
   skip.className = "film-skip";
   skip.style.cssText = "position:absolute;" +
     "right:max(16px,env(safe-area-inset-right));" +
     "bottom:max(16px,env(safe-area-inset-bottom));" +
     "min-width:96px;min-height:48px;padding:0 20px;font:18px serif;" +
-    "color:#f3e4c8;background:#0009;border:1px solid #f3e4c866;" +
+    "color:#fff;background:#000d;border:2px solid #f3e4c8;" +
     "border-radius:26px;cursor:pointer";
   root.append(v, skip);
   doc.body.append(root);
@@ -153,7 +153,9 @@ export function filmPlay(opts: FilmOpts, doc: Document = document): void {
   const PRESSES = ["pointerdown", "mousedown"];
   const watch = setInterval(() => {
     const now = performance.now();
-    const says = doc.pointerLockElement === null ? "Skip" : "Click to skip";
+    const says = doc.pointerLockElement === null ?
+      "Skip \u203a\u203a" :
+      "Click to skip \u203a\u203a";
     if (skip.textContent !== says) skip.textContent = says;
     if (away || v.currentTime !== lastTime) {
       lastTime = v.currentTime;

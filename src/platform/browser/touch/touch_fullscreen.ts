@@ -33,9 +33,23 @@ export function onFullscreenChange(): void {
   }
 }
 
+/**
+ * iPhone, or iPad (which says it is a Mac). Safari there leaves a page's
+ * fullscreen at any drag downwards, and nothing on the page can stop that, so
+ * a player who looks down or walks back would be thrown out of it again and
+ * again. The page fills its window as it is.
+ */
+export function touchIsAppleMobile(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent ?? "";
+  return /iPhone|iPad|iPod/.test(ua) ||
+    /Macintosh/.test(ua) && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
 /** Request fullscreen and lock to landscape orientation on mobile */
 export async function touchRequestFullscreen(): Promise<void> {
   if (fullscreenActivated || fullscreenPending) return;
+  if (touchIsAppleMobile()) return;
 
   // Meta Quest browser has no page fullscreen (as in web_input.ts)
   if (

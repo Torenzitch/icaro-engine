@@ -70,7 +70,11 @@ Deno.test("a finger the program refuses is the touch control's", () =>
     assertEqual(touch.touchGetMoveInput().run, true, "the stick moves");
     assertEqual(take(told), "", "its moves aren't the program's");
     touched.up(1);
-    assertEqual(take(told), "up 1", "the press is let go of");
+    assertEqual(
+      take(told),
+      "at 1 150,200; up 1",
+      "the press is let go of, where it lifted first: it held the stick",
+    );
     assertEqual(touch.touchGetMoveInput().forward, 0, "and the stick");
   }));
 

@@ -36,6 +36,9 @@ const FIXED_SIDE = 48;
 const UPRIGHT_SIDE = 16; // the narrower gap upright
 const FIXED_BOTTOM = 72;
 
+// The least a thumb is asked to pull back, however low on the screen it landed
+const BACK_LEAST = 26; // px
+
 // Accumulated values for inMove
 let moveForward = 0;
 let moveRight = 0;
@@ -136,6 +139,15 @@ export function stickLayout(): void {
   else base.style.opacity = String(stickOpacity());
 }
 
+// Thumbs rest low, and the base goes where they land: with less than a radius of
+// screen under it, there is no room to pull all the way back. So what room there
+// is counts as all of it (1: there is enough, or the thumb is not below it)
+function stickBack(dy: number): number {
+  if (dy <= 0) return 1;
+  const room = window.innerHeight - touchArea.insetBottom - centreY - 8;
+  return radius / Math.min(radius, Math.max(room, BACK_LEAST));
+}
+
 // Moves the base, knob and view input for a thumb at (x, y)
 function stickTrack(x: number, y: number): void {
   let dx = x - centreX;
@@ -151,7 +163,7 @@ function stickTrack(x: number, y: number): void {
     }
   }
   placeKnob(dx, dy);
-  touchSetJoystick(dx / radius, dy / radius);
+  touchSetJoystick(dx / radius, dy / radius * stickBack(dy));
   if (moveForward !== 0 || moveRight !== 0) hintDid(HINT_MOVE);
   runLockTrack(moveRun, moveForward, x, y, centreX, centreY, radius);
 }

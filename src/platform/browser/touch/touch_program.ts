@@ -13,7 +13,9 @@
 //   touch_program 1. FTEQW always sends them, but then a program that takes
 //   K_MOUSE1 would stop the player looking;
 // - a finger the program refused sends its release and no moves: they are the
-//   touch control's.
+//   touch control's. If it held the stick or the view, where it lifted goes
+//   before the release, so a program can tell a tap on the view from a drag;
+//   a release with no position before it was a button's, or was lost.
 
 import { touchPort } from "../../ports/touch_port.ts";
 import type { TouchControl } from "./touch_state.ts";
@@ -50,18 +52,18 @@ export function touchProgramOffer(e: PointerEvent): boolean {
 
 /**
  * A pointer lifted (e: its pointerup) or was lost (null): the program hears of
- * the release if the finger was offered to it, taken or not. taken: its last
- * position goes first.
+ * the release if the finger was offered to it, taken or not. at: its last
+ * position goes first (it was the program's, or was on the view).
  */
 export function touchProgramLift(
   id: number,
   e: PointerEvent | null,
-  taken: boolean,
+  at: boolean,
 ): void {
   const i = devices.indexOf(id);
   if (i < 0) return;
   devices[i] = null;
-  if (taken && e !== null) sendPosition(i + 1, e);
+  if (at && e !== null) sendPosition(i + 1, e);
   touchPort.csqcPress(false, i + 1);
 }
 
