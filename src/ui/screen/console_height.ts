@@ -23,6 +23,7 @@ import {
 import { ca_connected, SIGNONS } from "../../host/client_port.ts";
 import { localServer, localServerLink } from "../../host/local_server.ts";
 import { sysError } from "../../platform/sys.ts";
+import { drawFill } from "../primitives.ts";
 import { scr_conspeed, scr_loadconsole } from "./cvars.ts";
 import { _vid } from "./view_size.ts";
 
@@ -120,9 +121,16 @@ export function scrSetUpToDrawConsole(): void {
   }
 }
 
-/** @see WinQuake/gl_screen.c SCR_DrawConsole */
+/**
+ * Icaro: with no level up and the engine's own console shut (con_enginemenu
+ * 0), as while a saved game loads, the screen is dark instead.
+ * @see WinQuake/gl_screen.c SCR_DrawConsole
+ */
 export function scrDrawConsole() {
-  if (scrState.scrConCurrent !== 0) {
+  if (conState.conForcedUp && con_enginemenu.value === 0) {
+    drawFill(0, 0, _vid.width, _vid.height, 0);
+    clearconsole = 0;
+  } else if (scrState.scrConCurrent !== 0) {
     conDrawConsole(scrState.scrConCurrent, true);
     clearconsole = 0;
   } else {

@@ -44,7 +44,7 @@ import {
   cvarSetTransient,
   cvarWriteVariables,
 } from "../../../src/console/cvar.ts";
-import { conPrintf } from "../../../src/console/console.ts";
+import { con_enginemenu, conPrintf } from "../../../src/console/console.ts";
 import { volume as sndVolume } from "../../../src/audio/channels.ts";
 import {
   COM_ENGINE_PAK_URL,
@@ -452,21 +452,33 @@ export function engineParseURL(params: URLSearchParams): URLCfgConfig {
   return urlCfgParse(params);
 }
 
+// The frames the game has had. Behind a film it has far fewer than the screen
+let engineFramesRun = 0;
+
 /**
  * Takes the loading screen away: at once, or with scr_loadconsole 0 when the
  * first level has started. The game's config sets that in the first frames, so
  * it stays for those either way; and never for good, in case nothing starts.
+ * A game with the engine's console shut (con_enginemenu 0) has nothing to show
+ * then: it says that it stopped.
+ * The frames are the game's own: a film skipped early would leave the console
+ * on the screen if they were the page's.
  */
 function engineRemoveLoading(overlay: HTMLElement): void {
   const start = performance.now();
-  let frames = 0;
+  let since = engineFramesRun;
   const check = (): void => {
     const started = cls.signon === SIGNONS && cl.worldmodel !== null;
+    const shut = con_enginemenu.value === 0;
+    const late = performance.now() - start >= (shut ? 180000 : 60000);
     const waits = scr_loadconsole.value === 0 && started === false &&
-      keyModalActive() === false && // a question must be seen
-      performance.now() - start < 60000;
-    if (waits || ++frames < 4) requestAnimationFrame(check);
-    else overlay.remove();
+      keyModalActive() === false; // a question must be seen
+    if (waits) since = engineFramesRun;
+    if (engineFramesRun - since < 4 && !late) requestAnimationFrame(check);
+    else {
+      overlay.remove();
+      if (late && waits && shut) sysError("The game didn't start");
+    }
   };
   check();
 }
@@ -848,7 +860,10 @@ export async function engineStart(
 
     // In lockstep the agent runs the frames
     // (apps/headless/agent/observe.ts agentStep)
-    if (agentLockstep()) return false;
+    if (agentLockstep()) {
+      engineFramesRun++;
+      return false;
+    }
 
     // nobody sees the game behind a film: it only loads, and gets ready
     if (filmName() !== "" && time < FILM_FRAME_SECONDS) {
@@ -857,6 +872,7 @@ export async function engineStart(
     }
 
     const ran = guardedHostFrame(time);
+    engineFramesRun++;
     // after a frame, so quake.rc and the saved config have run
     if (startMapPending && ran !== false) {
       const step = engineStartMapStep();
